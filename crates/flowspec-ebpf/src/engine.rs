@@ -1,13 +1,17 @@
 use flowspec_common::eval::rule_matches;
 use flowspec_common::fib::{
     FsRuleEntry, StatsKind, ACTION_MARKING, ACTION_RATE_BYTES, ACTION_RATE_PACKETS,
-    ACTION_REDIRECT, ACTION_TRAFFIC_ACTION, CHUNK_COUNT, MAX_ACTIONS, RULES_PER_CHUNK,
+    ACTION_REDIRECT, ACTION_TRAFFIC_ACTION, MAX_ACTIONS,
 };
 use flowspec_common::wire::{TA_SAMPLE, TA_TERMINAL};
 
+use aya_ebpf::helpers::bpf_loop;
+
+use core::ffi::c_void;
+
 use crate::maps::{
     active_generation, bump, bump_global, read_state, rules_for_generation, write_state, REDIR,
-    TOKENS,
+    RULE_SLOTS, STATE, TOKENS,
 };
 use crate::packet::PktIo;
 use crate::parse::{apply_dscp, parse, Parsed};
@@ -23,14 +27,6 @@ pub enum Verdict {
     Pass,
     Drop,
     Redirect(u32),
-}
-
-/// The chunk's exit: tail_call the next chunk program in the chain, or end
-/// the chain here (the last chunk, a stop, or a failed tail call — the
-/// scratch state holds the final verdict either way).
-pub enum Exit {
-    Tail(u32),
-    Done,
 }
 
 enum Outcome {
@@ -67,17 +63,31 @@ pub struct RuleRef<'a> {
     entry: &'a FsRuleEntry,
 }
 
-/// The per-packet scan state carried across the chunk chain in the per-CPU
-/// scratch: the parsed packet view (the chunks re-parse nothing), the
-/// generation the packet pinned at entry (a commit flipping ACTIVE mid-chain
-/// must not tear one packet's scan across two rule sets), the collected
-/// redirect, and the scan stop flag.
+/// Interfering DSCP marks collect here during the walk and apply once per
+/// packet in the entry: a `bpf_loop` callback cannot reach the packet
+/// context, and RFC 8955 §7.3 leaves interfering marks to the
+/// implementation — the last mark in evaluation order wins, so the packet
+/// sees exactly what sequential writes would have left, and Marked counts
+/// only the write that lands (E14).
 #[derive(Clone, Copy)]
-pub struct ChunkState {
+pub struct PendingMark {
+    pub active: bool,
+    pub dscp: u8,
+    pub rule_id: u32,
+}
+
+/// The per-packet scan state carried through the interpreter walk in the
+/// per-CPU scratch: the parsed packet view (the walk re-parses nothing), the
+/// generation the packet pinned at entry (a commit flipping ACTIVE mid-walk
+/// must not tear one packet's scan across two rule sets), the collected
+/// redirect, the pending mark, and the scan stop flag.
+#[derive(Clone, Copy)]
+pub struct ScanState {
     pub parsed: Parsed,
     pub generation: u32,
     pub redirect: RedirectState,
     pub matched: bool,
+    pub pending: PendingMark,
     pub stop: Stop,
 }
 
@@ -97,10 +107,10 @@ pub fn begin<P: PktIo>(io: &P) -> bool {
     match parse(io) {
         Some(parsed) => {
             // The generation is pinned at entry: a commit flipping ACTIVE
-            // mid-chain must not tear one packet's scan across two rule
+            // mid-walk must not tear one packet's scan across two rule
             // sets (the design review's HIGH blocker).
             let generation = active_generation();
-            write_state(&ChunkState {
+            write_state(&ScanState {
                 parsed,
                 generation,
                 redirect: RedirectState {
@@ -108,6 +118,11 @@ pub fn begin<P: PktIo>(io: &P) -> bool {
                     active: false,
                 },
                 matched: false,
+                pending: PendingMark {
+                    active: false,
+                    dscp: 0,
+                    rule_id: 0,
+                },
                 stop: Stop::Keep,
             });
             true
@@ -119,58 +134,62 @@ pub fn begin<P: PktIo>(io: &P) -> bool {
     }
 }
 
-// The chunk: evaluates RULES_PER_CHUNK rules of the generation the packet
-// pinned, updates the scratch, and reports whether the chain continues.
-// Each chunk program is verified independently (~2k processed instructions
-// for a 2-rule chunk), so the rule count no longer competes for the
-// single-program verifier budget (measured: the bounded-loop scan hit the
-// 1M-insn limit at 5 slots; bpf_loop re-walks a state-writing callback per
-// iteration and hit it at 64).
-pub fn chunk<P: PktIo>(io: &P, chunk_index: u32) -> Exit {
-    let base = chunk_index * RULES_PER_CHUNK as u32;
-    if scan_span::<P, RULES_PER_CHUNK>(io, base) && chunk_index + 1 < CHUNK_COUNT as u32 {
-        Exit::Tail(chunk_index + 1)
-    } else {
-        Exit::Done
+/// The interpreter walk: `bpf_loop` over the ACTIVE rule table with the
+/// callback running the shipped per-rule body. The loop is verified once —
+/// the callback's carried state lives in the map scratch, not in the loop
+/// frame — so the rule count scales with the map instead of the verifier
+/// budget: measured on kernel 7.2.11, 1024 real-entry iterations verify at
+/// 437,581 processed instructions (43.8% of the 1M budget) where the plain
+/// bounded loop over the same body is rejected at the wall.
+pub fn scan() {
+    // SAFETY: bpf_loop (helper 181) is available to XDP and TC programs on
+    // the kernels this data plane targets; the callback is a static function
+    // of the same object and the context is NULL — the measured
+    // stack-context variant re-walked the callback per iteration
+    // (peak_states 131319 at 64 slots), so the walk carries everything in
+    // map scratch instead.
+    unsafe {
+        bpf_loop(RULE_SLOTS, scan_cb as *mut c_void, core::ptr::null_mut(), 0);
     }
 }
 
-/// Probe-only entry point: walks `N` rules from the first slot with the same
-/// per-rule body the shipped chunk uses, and never tail calls. The probe
-/// programs are load-only, so this exists purely so the verifier measures a
-/// chunk width other than RULES_PER_CHUNK; production verdicts always come
-/// through [`chunk`].
-pub fn probe_scan<P: PktIo, const N: usize>(io: &P) {
-    let _ = scan_span::<P, N>(io, 0);
+/// Applies the pending mark after the walk, where the packet context is
+/// live: a `bpf_loop` callback cannot store into the packet, so the walk
+/// records the last mark in evaluation order and this applies exactly one
+/// DSCP write per packet, bumping Marked only when the rewrite lands (E14).
+/// A dropped packet applies no mark: the verdict is already Drop and the
+/// packet never reaches the wire.
+pub fn finish<P: PktIo>(io: &P) {
+    let Some(state) = read_state() else {
+        return;
+    };
+    if !state.pending.active {
+        return;
+    }
+    if apply_dscp(io, &state.parsed, state.pending.dscp) {
+        bump(state.pending.rule_id, StatsKind::Marked);
+    }
 }
 
-/// Probe-only single-rule step: the body of [`scan_span`]'s loop applied to
-/// one slot of a table the caller walks.
+/// One interpreter step: the shipped per-rule body applied to one slot of
+/// the ACTIVE table, with the rule and the scan state read through their map
+/// pointers (no rule copy and no scan-state copy in the callback frame —
+/// 512 B BPF stack cap). Production verdicts come through [`scan`]; the
+/// load-only capacity probe reuses this step to measure the shipped
+/// configuration's verifier cost.
 ///
-/// The M1 probe (`flowspec_probe_real`) uses this so the verifier walks the
-/// same `rule_matches` + `apply_actions` call graph the shipped chunk uses,
-/// including the token-bucket refill, the stats bumps, the redirect
-/// collection and the DSCP rewrite. `entry` and `state` are references into
-/// map memory: the probe reads the 168 B rule and the 78 B [`ChunkState`]
-/// through their map pointers instead of copying either into the `bpf_loop`
-/// callback frame (512 B BPF stack cap). Production verdicts always come
-/// through [`chunk`].
-///
-/// Returns whether the scan stops at this rule (a drop or a terminal-CLEAR
-/// match), mirroring the `break` in [`scan_span`].
-pub fn probe_real_step<P: PktIo>(
-    io: &P,
-    rule_id: u32,
-    entry: &FsRuleEntry,
-    state: &mut ChunkState,
-) -> bool {
+/// Returns whether the walk stops at this rule (a drop or a terminal-CLEAR
+/// match). Matching is branch-light by construction: rule_matches() returns
+/// false for disabled/empty slots, so every slot is evaluated
+/// unconditionally — no data-dependent bound for the verifier to range.
+pub fn scan_step(rule_id: u32, entry: &FsRuleEntry, state: &mut ScanState) -> bool {
     if !rule_matches(entry, &state.parsed.view) {
         return false;
     }
     state.matched = true;
     bump(rule_id, StatsKind::Matched);
     let rule = RuleRef { id: rule_id, entry };
-    match apply_actions(io, &state.parsed, rule, &mut state.redirect) {
+    match apply_actions(&state.parsed, rule, &mut state.redirect, &mut state.pending) {
         Outcome::Drop => {
             bump(rule_id, StatsKind::Dropped);
             state.stop = Stop::Drop;
@@ -190,59 +209,37 @@ pub fn probe_real_step<P: PktIo>(
     }
 }
 
-// The shared per-rule scan behind [`chunk`] and [`probe_scan`]. `N` is a
-// compile-time width: each probe program instantiates its own bounded walk
-// (the shipped chunk passes RULES_PER_CHUNK), so a probe never turns the
-// loop bound into a runtime scalar the verifier cannot range.
-//
-// Returns whether the scan may continue: false when the scratch is missing
-// (the chain was entered out of order) or a rule already stopped the scan.
-fn scan_span<P: PktIo, const N: usize>(io: &P, base: u32) -> bool {
-    let Some(mut state) = read_state() else {
-        // The entry always initializes the scratch; a missing state means
-        // the chain was entered out of order, and the packet passes.
-        return false;
+/// One `bpf_loop` iteration: fetch the rule through the generation-pinned
+/// table and the scan state through the scratch, both by map pointer, and
+/// run one step. Returns 0 to continue the walk and 1 to stop (the only
+/// values the verifier accepts from a `bpf_loop` callback).
+unsafe extern "C" fn scan_cb(index: u64, _ctx: u64) -> u64 {
+    // SAFETY: bpf_loop passes the zero-indexed loop counter; the walk count
+    // is RULE_SLOTS, so the u64-to-u32 narrowing is lossless.
+    let index = index as u32;
+    let Some(state_ptr) = STATE.get_ptr_mut(0) else {
+        return 0;
     };
+    // SAFETY: the pointer references the live map value owned by this CPU; a
+    // bpf_loop walk stays in one softirq context, so it never migrates
+    // between CPUs.
+    let state = unsafe { &mut *state_ptr };
     if state.stop != Stop::Keep {
-        // A previous chunk stopped the scan: the scratch holds the verdict.
-        return false;
+        return 1;
     }
-    let rules = rules_for_generation(state.generation);
-    // Branch-light per-rule steps: rule_matches() returns false for
-    // disabled/empty slots, so every slot is evaluated unconditionally (no
-    // data-dependent break per slot), and each chunk program is verified
-    // independently, so the per-chunk state space stays linear.
-    for k in 0..N as u32 {
-        let rule_id = base + k;
-        let entry = match rules.get(rule_id) {
-            Some(entry) => entry,
-            None => continue,
-        };
-        if !rule_matches(entry, &state.parsed.view) {
-            continue;
-        }
-        state.matched = true;
-        bump(rule_id, StatsKind::Matched);
-        let rule = RuleRef { id: rule_id, entry };
-        match apply_actions(io, &state.parsed, rule, &mut state.redirect) {
-            Outcome::Drop => {
-                bump(rule_id, StatsKind::Dropped);
-                state.stop = Stop::Drop;
-                break;
-            }
-            Outcome::Pass { terminal } => {
-                bump(rule_id, StatsKind::Passed);
-                // RFC 8955 §7.3: terminal SET keeps evaluating subsequent
-                // rules; CLEAR stops at this rule.
-                if !terminal {
-                    state.stop = Stop::Terminal;
-                    break;
-                }
-            }
-        }
+    // The generation pinned at entry selects the table for EVERY step: a
+    // commit flipping ACTIVE mid-walk must not tear one packet's scan
+    // across two rule sets (the design review's HIGH blocker, I7).
+    let Some(rule_ptr) = rules_for_generation(state.generation).get_ptr(index) else {
+        return 0;
+    };
+    // SAFETY: the pointer references the live map value for this slot.
+    let entry = unsafe { &*rule_ptr };
+    if scan_step(index, entry, state) {
+        1
+    } else {
+        0
     }
-    write_state(&state);
-    state.stop == Stop::Keep
 }
 
 // The final verdict from the scratch state: the global row is the no-match
@@ -269,10 +266,10 @@ pub fn hook_verdict() -> Verdict {
 
 #[inline(never)]
 fn apply_actions(
-    io: &impl PktIo,
     parsed: &Parsed,
     rule: RuleRef<'_>,
     redirect: &mut RedirectState,
+    pending: &mut PendingMark,
 ) -> Outcome {
     let rule_id = rule.id;
     let entry = rule.entry;
@@ -331,10 +328,16 @@ fn apply_actions(
                 terminal = action.flags & TA_TERMINAL != 0;
             }
             ACTION_MARKING => {
-                // Marked counts rewrites that landed, not attempts (E14).
-                if apply_dscp(io, parsed, action.dscp) {
-                    bump(rule_id, StatsKind::Marked);
-                }
+                // Marking is deferred to the end of the walk: a bpf_loop
+                // callback cannot reach the packet context, and RFC 8955
+                // §7.3 leaves interfering marks to the implementation — the
+                // last mark in evaluation order wins, so the packet sees
+                // exactly what sequential writes would have left. Marked
+                // counts only the write that lands, applied once per packet
+                // in the entry (E14).
+                pending.active = true;
+                pending.dscp = action.dscp;
+                pending.rule_id = rule_id;
             }
             ACTION_REDIRECT => {
                 // Defer the redirect to the end of the action list: redirect
