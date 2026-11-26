@@ -2017,6 +2017,12 @@ scenario_s41() {
     sleep 1
     ctl dump >/tmp/s41-before.txt 2>/dev/null
     slot_before=$(awk -v r="$id_r" '/"rule_id":/ { id = $2; sub(/,.*/, "", id); if (id == r) print n; n += 1 }' /tmp/s41-before.txt)
+    # A transient ctl failure produces an empty dump; one retry keeps the
+    # scenario from failing on the dump read instead of the migration.
+    if [ -z "$slot_before" ] && [ ! -s /tmp/s41-before.txt ]; then
+        ctl dump >/tmp/s41-before.txt 2>/dev/null
+        slot_before=$(awk -v r="$id_r" '/"rule_id":/ { id = $2; sub(/,.*/, "", id); if (id == r) print n; n += 1 }' /tmp/s41-before.txt)
+    fi
     # Phase A drains the 200-packet burst: 1,200 packets at 1,200 pps to an
     # unlistened port, so the bucket ends in steady state (~0 tokens).
     send_flow --port 7401 --count 1200 --pps 1200 >/tmp/s41-a.log 2>&1
@@ -2040,7 +2046,7 @@ scenario_s41() {
 
     reason=""
     [ -n "$id_h" ] || reason="$reason the-higher-precedence-rule-was-rejected"
-    [ "$slot_before" = 0 ] || reason="$reason slot-before=${slot_before:-missing}-want=0"
+    [ "$slot_before" = 0 ] || reason="$reason slot-before=${slot_before:-missing}-want=0 dump=$(head -c 400 /tmp/s41-before.txt 2>/dev/null | tr '\n' ' ')"
     [ "$slot_after" = 1 ] || reason="$reason slot-after=${slot_after:-missing}-want=1"
     [ "$matched_a" = 1200 ] || reason="$reason matched-before-shift=$matched_a-want=1200"
     [ "$matched_shift" = "$matched_a" ] || reason="$reason matched-after-shift=$matched_shift-want=$matched_a (the slot move reset the counters?)"
