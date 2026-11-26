@@ -1,14 +1,17 @@
-use aya_ebpf::helpers::bpf_ktime_get_ns;
 use flowspec_common::eval::rule_matches;
 use flowspec_common::fib::{
     FsRuleEntry, StatsKind, ACTION_MARKING, ACTION_RATE_BYTES, ACTION_RATE_PACKETS,
-    ACTION_REDIRECT, ACTION_TRAFFIC_ACTION, MAX_ACTIONS,
+    ACTION_REDIRECT, ACTION_TRAFFIC_ACTION, CHUNK_COUNT, MAX_ACTIONS, RULES_PER_CHUNK,
 };
 use flowspec_common::wire::{TA_SAMPLE, TA_TERMINAL};
 
-use crate::maps::{bump, bump_global, selected_rules, REDIR, RULE_SLOTS, TOKENS};
+use crate::maps::{
+    active_generation, bump, bump_global, read_state, rules_for_generation, write_state, REDIR,
+    TOKENS,
+};
 use crate::packet::PktIo;
 use crate::parse::{apply_dscp, parse, Parsed};
+use aya_ebpf::helpers::bpf_ktime_get_ns;
 
 const NS_PER_SEC: u64 = 1_000_000_000;
 const MIN_BYTE_BURST: u64 = 64 * 1024;
@@ -20,6 +23,14 @@ pub enum Verdict {
     Pass,
     Drop,
     Redirect(u32),
+}
+
+/// The chunk's exit: tail_call the next chunk program in the chain, or end
+/// the chain here (the last chunk, a stop, or a failed tail call — the
+/// scratch state holds the final verdict either way).
+pub enum Exit {
+    Tail(u32),
+    Done,
 }
 
 enum Outcome {
@@ -35,99 +46,159 @@ enum Outcome {
     },
 }
 
-/// The first redirect in evaluation order, shared by `run` and
+/// The first redirect in evaluation order, shared by the chunk scan and
 /// `apply_actions` through one pointer: two separate `&mut` scalars pushed
 /// the call past the five-register BPF calling convention and the spilled
 /// sixth argument became an invalid stack-arg read in the callee (E21).
-struct RedirectState {
+#[derive(Clone, Copy)]
+pub struct RedirectState {
     id: u32,
     active: bool,
 }
 
-struct Rate {
+pub struct Rate {
     per_sec: u64,
     cost: u64,
     burst: u64,
 }
 
-struct RuleRef<'a> {
+pub struct RuleRef<'a> {
     id: u32,
     entry: &'a FsRuleEntry,
 }
 
-#[inline(never)]
-pub fn run(io: &impl PktIo) -> Verdict {
-    let parsed = match parse(io) {
-        Some(parsed) => parsed,
-        None => {
-            // Malformed and unsupported frames pass like a no-match packet
-            // and are counted in the global (no-match) row: the data plane
-            // cannot attribute them to a rule, so no per-rule counter can
-            // hold them (E5).
-            bump_global(StatsKind::Passed);
-            return Verdict::Pass;
+/// The per-packet scan state carried across the chunk chain in the per-CPU
+/// scratch: the parsed packet view (the chunks re-parse nothing), the
+/// generation the packet pinned at entry (a commit flipping ACTIVE mid-chain
+/// must not tear one packet's scan across two rule sets), the collected
+/// redirect, and the scan stop flag.
+#[derive(Clone, Copy)]
+pub struct ChunkState {
+    pub parsed: Parsed,
+    pub generation: u32,
+    pub redirect: RedirectState,
+    pub matched: bool,
+    pub stop: Stop,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Stop {
+    Keep,
+    /// RFC 8955 §7.3: a rule whose terminal bit is CLEAR stops the scan.
+    Terminal,
+    Drop,
+}
+
+// The entry hook: parse, initialize the scratch, and tell the caller to
+// tail_call chunk 0. A packet the parser cannot attribute passes now and is
+// counted in the global (no-match) row: the data plane cannot attribute it
+// to a rule, so no per-rule counter can hold it (E5).
+pub fn begin<P: PktIo>(io: &P) -> bool {
+    match parse(io) {
+        Some(parsed) => {
+            // The generation is pinned at entry: a commit flipping ACTIVE
+            // mid-chain must not tear one packet's scan across two rule
+            // sets (the design review's HIGH blocker).
+            let generation = active_generation();
+            write_state(&ChunkState {
+                parsed,
+                generation,
+                redirect: RedirectState {
+                    id: 0,
+                    active: false,
+                },
+                matched: false,
+                stop: Stop::Keep,
+            });
+            true
         }
+        None => {
+            bump_global(StatsKind::Passed);
+            false
+        }
+    }
+}
+
+// The chunk: evaluates RULES_PER_CHUNK rules of the generation the packet
+// pinned, updates the scratch, and reports whether the chain continues.
+// Each chunk program is verified independently (~2k processed instructions
+// for a 2-rule chunk), so the rule count no longer competes for the
+// single-program verifier budget (measured: the bounded-loop scan hit the
+// 1M-insn limit at 5 slots; bpf_loop re-walks a state-writing callback per
+// iteration and hit it at 64).
+pub fn chunk<P: PktIo>(io: &P, chunk_index: u32) -> Exit {
+    let Some(mut state) = read_state() else {
+        // The entry always initializes the scratch; a missing state means
+        // the chain was entered out of order, and the packet passes.
+        return Exit::Done;
     };
-    let rules = selected_rules();
-    // Branch-light scan: rule_matches() returns false for disabled/empty
-    // slots, so every slot is evaluated unconditionally (no data-dependent
-    // break per slot). The per-hit branches below are linear in the rule
-    // count, which keeps the verifier's state space linear.
-    let mut matched = false;
-    // First redirect in evaluation order wins; a T=1 rule keeps the scan
-    // going so its redirect and the later rules' actions are collected
-    // together (RFC 8955 §7.3, E2). Plain scalars behind one pointer: an
-    // Option made LLVM pack the value with `<<= 32` into a register the
-    // verifier still types as a pointer (E20), and separate &mut scalars
-    // pushed apply_actions past the five-register BPF calling convention so
-    // the sixth argument spilled to the stack, which a callee may not read
-    // (invalid read from stack arg). One pointer stays inside the budget.
-    let mut redirect = RedirectState {
-        id: 0,
-        active: false,
-    };
-    for rule_id in 0..RULE_SLOTS {
+    if state.stop != Stop::Keep {
+        // A previous chunk stopped the scan: the scratch holds the verdict.
+        return Exit::Done;
+    }
+    let rules = rules_for_generation(state.generation);
+    let base = chunk_index * RULES_PER_CHUNK as u32;
+    // Branch-light per-rule steps: rule_matches() returns false for
+    // disabled/empty slots, so every slot is evaluated unconditionally (no
+    // data-dependent break per slot), and each chunk program is verified
+    // independently, so the per-chunk state space stays linear.
+    for k in 0..RULES_PER_CHUNK as u32 {
+        let rule_id = base + k;
         let entry = match rules.get(rule_id) {
             Some(entry) => entry,
-            None => break,
+            None => continue,
         };
-        if !rule_matches(entry, &parsed.view) {
+        if !rule_matches(entry, &state.parsed.view) {
             continue;
         }
-        matched = true;
+        state.matched = true;
         bump(rule_id, StatsKind::Matched);
         let rule = RuleRef { id: rule_id, entry };
-        match apply_actions(io, &parsed, rule, &mut redirect) {
+        match apply_actions(io, &state.parsed, rule, &mut state.redirect) {
             Outcome::Drop => {
                 bump(rule_id, StatsKind::Dropped);
-                return Verdict::Drop;
+                state.stop = Stop::Drop;
+                break;
             }
             Outcome::Pass { terminal } => {
                 bump(rule_id, StatsKind::Passed);
                 // RFC 8955 §7.3: terminal SET keeps evaluating subsequent
                 // rules; CLEAR stops at this rule.
                 if !terminal {
+                    state.stop = Stop::Terminal;
                     break;
                 }
             }
         }
     }
-    // The global row is the no-match row (maps.rs, store/mod.rs): a packet
-    // any rule matched is already charged to that rule, so the global
-    // counter advances only when the scan matched nothing (E5).
-    if !matched {
+    write_state(&state);
+    if state.stop == Stop::Keep && chunk_index + 1 < CHUNK_COUNT as u32 {
+        Exit::Tail(chunk_index + 1)
+    } else {
+        Exit::Done
+    }
+}
+
+// The final verdict from the scratch state: the global row is the no-match
+// row (E5), a dropped packet wins, and a collected redirect resolves
+// through REDIR — an id without an entry fails open as a pass (visible as
+// the rule's passed counter).
+pub fn hook_verdict() -> Verdict {
+    let Some(state) = read_state() else {
+        return Verdict::Pass;
+    };
+    if !state.matched {
         bump_global(StatsKind::Passed);
     }
-    if redirect.active {
-        // An id without a REDIR entry fails open: the packet keeps its
-        // normal path (visible as the rule's passed counter).
-        match redirect_ifindex(redirect.id) {
-            Some(ifindex) => Verdict::Redirect(ifindex),
-            None => Verdict::Pass,
-        }
-    } else {
-        Verdict::Pass
+    if state.stop == Stop::Drop {
+        return Verdict::Drop;
     }
+    if state.redirect.active {
+        if let Some(ifindex) = redirect_ifindex(state.redirect.id) {
+            return Verdict::Redirect(ifindex);
+        }
+    }
+    Verdict::Pass
 }
 
 #[inline(never)]

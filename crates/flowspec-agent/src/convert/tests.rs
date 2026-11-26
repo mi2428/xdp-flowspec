@@ -355,6 +355,21 @@ fn flow_label_pairs_use_the_four_octet_operand() {
 }
 
 #[test]
+fn a_family_less_flow_label_rule_infers_ipv6() {
+    let entry = entry_of(&rule(vec![numeric("flow-label", Op::Eq, 5)]));
+    assert_eq!(entry.entry.family, 1, "flow-label infers IPv6");
+    assert_eq!(entry.entry.components[0].len, 4, "RFC 8956 §3.7 width");
+}
+
+#[test]
+fn a_flow_label_rule_declared_ipv4_is_rejected_as_ipv6_only() {
+    let mut flow = rule(vec![numeric("flow-label", Op::Eq, 5)]);
+    flow.family = Some("ipv4".to_owned());
+    let err = prepare_rule(&flow).unwrap_err();
+    assert!(err.to_string().contains("IPv6-only"), "{err}");
+}
+
+#[test]
 fn a_not_match_op_spelling_is_accepted() {
     for spelling in ["not_match", "not-match"] {
         let json = format!(r#"{{"type":"tcp-flags","op":"{spelling}","mask":2}}"#);

@@ -3,6 +3,20 @@
 All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-11-26
+
+### Added
+
+- The chunked tail-call chain scales the enforced rule table from 2 to 64 rules: the data plane walks the table through 32 chunk programs of 2 rules each, and every chunk program is verified on its own, so the rule count no longer competes for the single-program verifier budget.
+- `flowspec-common`: the rule capacity contract (`MAX_RULES`, `RULES_PER_CHUNK`, `CHUNK_COUNT`) and the chunk program array names.
+- `flowspec-ebpf`: the XDP and TC chunk programs that continue the scan across the chain, with the per-packet scan state carried in a per-CPU scratch map.
+- `flowspec-agent`: loads every chunk program and wires the chunk program arrays before the entry programs attach, so a chunk that fails to verify aborts startup instead of silently passing traffic.
+- `qa/`: the capacity scenarios S32 (per-rule stats isolation across all 64 slots) and S33 (the 65th add is rejected with `rule_table_full`), and a 4 GiB QA VM for the scaled verifier workload.
+
+### Fixed
+
+- Nothing user-facing this release beyond the S12 battery rework (a validation-battery premise fix, not a product fix).
+
 ## [0.1.0] - 2026-11-26
 
 ### Added
