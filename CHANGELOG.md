@@ -3,6 +3,23 @@
 All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-11-26
+
+### Added
+
+- The table-driven interpreter walk scales the enforced rule table from 64 to 1024 rules: one `bpf_loop` per packet runs the shipped per-rule body with every scan value in map scratch, so the walk verifies once — 437,581 processed instructions at 1024 entries, 43.8% of the verifier budget — instead of paying per-chunk programs.
+- `flowspec-agent`: the load-only verifier probe mode (`FLOWSPEC_PROBE=<program-name>`), which measures a single program's verifier cost inside the QA VM without attaching it.
+- `qa/`: the capacity scenarios S34 (the sustained delivered rate at a full table, published as a measurement) and the 1024-slot S32/S33 analogs.
+
+### Changed
+
+- DSCP marking defers to the end of the packet's walk (a `bpf_loop` callback cannot reach the packet context): the last mark in evaluation order wins and only that rule's Marked counter advances, a dropped packet applies no mark, and a later dscp-match rule sees the packet's original TOS — RFC 8955 §7.3 leaves interfering marks to the implementation.
+- The REDIR map matches the rule table (1024 redirect targets), and the gobgp sync test's full-table fill spans four /24s for its 1022 distinct /32 prefixes.
+
+### Removed
+
+- The chunked tail-call chain: the CHUNKS program arrays, the generated chunk programs, and the loader's two-phase chunk wiring.
+
 ## [0.2.0] - 2026-11-26
 
 ### Added
