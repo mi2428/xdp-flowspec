@@ -11,22 +11,19 @@ use crate::wire::*;
 use core::cmp::Ordering;
 
 // The data plane matches rules with a linear scan whose body must fit the
-// BPF verifier's 1M-instruction complexity budget. That budget caps the
-// flattened component slots per rule (MAX_COMPONENTS in wire.rs): on
-// kernel 7.2.11 a 16-slot walk exceeded the budget even with two rules.
-// The rule COUNT scales through the chunked tail-call chain below: each
-// chunk program is verified independently, so the budget no longer caps it.
+// BPF verifier's 1M-instruction complexity budget. Two measured walls shaped
+// the design: a bounded loop over the full per-rule body dies between 4 and
+// 8 slots (the verifier's state space multiplies per iteration), and the
+// rule COUNT scales through a table-driven interpreter walk instead (see
+// below).
 /// Maximum rule entries the data plane stores at once. The scan walks the
-/// ACTIVE rule array through a chunked tail-call chain whose chunk programs
-/// are verified independently (~2k processed instructions per 2-rule chunk),
-/// so the count scales with the map size instead of the verifier budget.
-pub const MAX_RULES: usize = 64;
-/// Rules scanned per chunk program in the tail-call chain. A chunk's whole
-/// scan stays far below the 1M-instruction budget that the single-program
-/// bounded loop exhausted at 5 slots.
-pub const RULES_PER_CHUNK: usize = 2;
-/// Number of chunk programs in the tail-call chain per hook.
-pub const CHUNK_COUNT: usize = MAX_RULES / RULES_PER_CHUNK;
+/// ACTIVE rule array through a `bpf_loop` interpreter whose callback runs the
+/// shipped per-rule body with all carried state in map scratch, so the walk
+/// is verified once and the count scales with the map size. Measured on
+/// kernel 7.2.11 at the 0.3.0 count: 437,581 processed instructions (43.8%
+/// of the 1M budget, ~427 per iteration), which also makes 1024 the last
+/// doubling that fits - 2048 would sit at ~87%.
+pub const MAX_RULES: usize = 1024;
 /// Maximum actions per rule ([`FsActionSpec`] slots); one more action fails
 /// installation with [`FibError::TooManyActions`].
 pub const MAX_ACTIONS: usize = 4;
@@ -46,12 +43,8 @@ pub const MAP_TOKENS: &str = "TOKENS";
 /// Name of the pinned redirect-target map (REDIR map key -> ifindex).
 pub const MAP_REDIR: &str = "REDIR";
 /// Name of the per-CPU scratch carrying one packet's parse result and scan
-/// state across the chunk chain.
+/// state across the interpreter walk.
 pub const MAP_STATE: &str = "STATE";
-/// Name of the XDP chunk program array.
-pub const MAP_CHUNKS_XDP: &str = "CHUNKS_XDP";
-/// Name of the TC chunk program array.
-pub const MAP_CHUNKS_TC: &str = "CHUNKS_TC";
 
 /// [`FsActionSpec::kind`] for "no action".
 pub const ACTION_NONE: u8 = 0;
@@ -523,8 +516,7 @@ mod tests {
         assert_eq!(core::mem::size_of::<FsActionSpec>(), 20);
         assert!(core::mem::size_of::<FsRuleEntry>() <= 4096);
         assert_eq!(MAX_COMPONENTS, 4);
-        assert_eq!(MAX_RULES, 64);
-        assert_eq!(CHUNK_COUNT * RULES_PER_CHUNK, MAX_RULES);
+        assert_eq!(MAX_RULES, 1024);
     }
 
     #[test]
@@ -536,8 +528,6 @@ mod tests {
         assert_eq!(MAP_TOKENS, "TOKENS");
         assert_eq!(MAP_REDIR, "REDIR");
         assert_eq!(MAP_STATE, "STATE");
-        assert_eq!(MAP_CHUNKS_XDP, "CHUNKS_XDP");
-        assert_eq!(MAP_CHUNKS_TC, "CHUNKS_TC");
     }
 
     // Conversion: pairs flatten into same-typ runs terminated by OP_END.

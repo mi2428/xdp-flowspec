@@ -1,10 +1,10 @@
 use aya_ebpf::{
     macros::map,
-    maps::{Array, HashMap, PerCpuArray, ProgramArray},
+    maps::{Array, HashMap, PerCpuArray},
 };
-use flowspec_common::fib::{FsRuleEntry, StatsKind, CHUNK_COUNT, MAX_RULES};
+use flowspec_common::fib::{FsRuleEntry, StatsKind, MAX_RULES};
 
-use crate::engine::ChunkState;
+use crate::engine::ScanState;
 
 pub const RULE_SLOTS: u32 = MAX_RULES as u32;
 
@@ -39,19 +39,12 @@ pub struct TokenBucket {
 pub static TOKENS: PerCpuArray<TokenBucket> = PerCpuArray::with_max_entries(RULE_SLOTS, 0);
 
 #[map]
-pub static REDIR: HashMap<u32, u32> = HashMap::with_max_entries(64, 0);
+pub static REDIR: HashMap<u32, u32> = HashMap::with_max_entries(1024, 0);
 
-// One slot per CPU: the entry hook fills it and the chunk chain reads and
-// rewrites it on the same CPU (a tail-call chain never migrates).
+// One slot per CPU: the entry hook fills it and the interpreter walk reads
+// and rewrites it on the same CPU (a bpf_loop walk never migrates).
 #[map]
-pub static STATE: PerCpuArray<ChunkState> = PerCpuArray::with_max_entries(1, 0);
-
-// The chunk jump tables: one entry per chunk program per hook.
-#[map]
-pub static CHUNKS_XDP: ProgramArray = ProgramArray::with_max_entries(CHUNK_COUNT as u32, 0);
-
-#[map]
-pub static CHUNKS_TC: ProgramArray = ProgramArray::with_max_entries(CHUNK_COUNT as u32, 0);
+pub static STATE: PerCpuArray<ScanState> = PerCpuArray::with_max_entries(1, 0);
 
 pub fn active_generation() -> u32 {
     ACTIVE.get(0).copied().unwrap_or(0)
@@ -65,11 +58,11 @@ pub fn rules_for_generation(generation: u32) -> &'static Array<FsRuleEntry> {
     }
 }
 
-pub fn read_state() -> Option<ChunkState> {
+pub fn read_state() -> Option<ScanState> {
     STATE.get(0).copied()
 }
 
-pub fn write_state(state: &ChunkState) {
+pub fn write_state(state: &ScanState) {
     if let Some(slot) = STATE.get_ptr_mut(0) {
         // SAFETY: the slot belongs to the current CPU and XDP/TC programs do
         // not preempt each other on the same CPU.

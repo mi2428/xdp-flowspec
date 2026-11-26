@@ -240,7 +240,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_full_table_is_reported_as_a_table_full_outcome() {
-        let full = "{\"ok\":false,\"error\":\"rule_table_full\",\"message\":\"the rule table already holds 64 rules\"}\n";
+        let full = "{\"ok\":false,\"error\":\"rule_table_full\",\"message\":\"the rule table already holds 1024 rules\"}\n";
 
         let path = socket_path();
         let server = serve_once(&path, full);

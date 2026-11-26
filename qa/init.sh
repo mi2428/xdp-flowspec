@@ -21,4 +21,11 @@ done
 
 mount -t bpf bpf /sys/fs/bpf || echo "init: cannot mount the bpf filesystem"
 
+# A probe run names one program on the kernel command line; it loads that
+# program and never builds the QA topology, so it needs no qdisc or veth.
+probe=$(tr ' ' '\n' < /proc/cmdline | grep '^flowspec\.probe=' | cut -d= -f2 | head -n1)
+if [ -n "$probe" ]; then
+    exec /app/probe-run.sh "$probe"
+fi
+
 exec /app/qa-run.sh

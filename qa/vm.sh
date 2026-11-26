@@ -7,6 +7,13 @@ here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/.." && pwd)
 cd "$root"
 
+# A probe round reuses the same build/pack/boot steps but checks the
+# PROBE_RESULT line instead of the QA_RESULT verdict, so `PROBE=<name>
+# qa/vm.sh` delegates to the probe driver.
+if [ -n "${PROBE:-}" ]; then
+    exec bash "$here/probe.sh"
+fi
+
 kernel=${KERNEL:-/boot/vmlinuz-linux-aurora}
 out=qa/out
 serial=$out/serial.log
