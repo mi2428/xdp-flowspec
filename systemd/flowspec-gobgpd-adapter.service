@@ -1,0 +1,20 @@
+[Unit]
+Description=xdp-flowspec gobgpd adapter: reconciles the agent rule set from gobgpd's FlowSpec table
+Documentation=https://github.com/mi2428/xdp-flowspec
+After=network-online.target flowspec-agent.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Set FLOWSPEC_GOBGP, FLOWSPEC_FAMILY (v4 or v6), FLOWSPEC_POLL_SECS and
+# FLOWSPEC_OPTS (e.g. --neighbor NAME --redirect-ifindex N; the ifindex is
+# required for redirect actions) in /etc/conf.d/flowspec-gobgpd.
+EnvironmentFile=/etc/conf.d/flowspec-gobgpd
+ExecStart=/usr/bin/flowspec-gobgpd --gobgp ${FLOWSPEC_GOBGP} --agent /run/flowspec/agent.sock --family ${FLOWSPEC_FAMILY} --poll-secs ${FLOWSPEC_POLL_SECS} ${FLOWSPEC_OPTS}
+# The adapter polls in full-snapshot cycles, so a restart cannot leave stale
+# rules behind: every poll reconciles the agent against gobgpd from scratch.
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
