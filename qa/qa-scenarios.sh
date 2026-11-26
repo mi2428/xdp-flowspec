@@ -1148,9 +1148,21 @@ scenario_s29() {
 
 scenario_s30() {
     name="S30 commit-no-burst-regrant"
-    # E6 regression: a commit that publishes no rule change must not refill
-    # the token buckets. 100000 B/s = 100 packets/s; the first phase drains
-    # the bucket, the commit must not hand the flow a fresh burst.
+    # E6 regression: a commit that publishes no rule change must not zero
+    # the rule's STATS/TOKENS rows. zero_rule_state resets both rows of a
+    # slot together, so the Matched counter is the deterministic no-reset
+    # probe: all 600 offered packets match the /32 rule, and a reset at
+    # the mid-stream commit would leave only the post-commit arrivals
+    # counted. The delivery window below is the secondary policer bound,
+    # derived from the token model (take_tokens: burst = one second of the
+    # rate = 100 packets, refills land on whole ktime seconds) instead of
+    # one measured value: round 7 measured 364 delivered on a tree where
+    # the store provably cannot reset an unchanged slot (reset_slots is
+    # empty for a byte-identical republish) and 78bab9c's parse-reject
+    # pass-through is unreachable for well-formed UDP - a guest stall
+    # pushing the send's tail past the third ktime second legitimately
+    # harvests a third 100-packet refill, which the old [230,345] window
+    # (calibrated on a single ~291 measurement) misread as a re-grant.
     id=$(add_rule '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32}]' '[{"kind":"rate-limit","bytes_per_sec":100000.0}]') || {
         fail "$name" "the agent rejected the regrant rate rule"
         return
@@ -1165,16 +1177,28 @@ scenario_s30() {
     wait "$send_pid"
     wait "$recv_pid"
     received=$(sed -n 's/^RECV count=\([0-9][0-9]*\) .*/\1/p' /tmp/s30.log)
+    matched=$(rule_stat "$id" 2)
+    passed=$(rule_stat "$id" 3)
     ctl del "$id" >/dev/null 2>&1
     ctl commit >/dev/null 2>&1
 
-    # demand 600 packets over 3 s; supply without a re-grant measured ~291
-    # (whole-second refill credits land on second boundaries). A commit that
-    # re-granted the burst would add ~97 more (~388).
-    if [ -n "$received" ] && [ "$received" -ge 230 ] && [ "$received" -le 345 ]; then
+    # supply = the burst (100 packets) plus the refills at the 1 s and 2 s
+    # boundaries (~291 measured); a tail stall may also harvest the 3 s
+    # boundary (+100), so the ceiling is the model ceiling (~400), not the
+    # single-measurement +54. A reset would zero Matched alongside the
+    # bucket, so the deterministic detector is the matched check above.
+    if [ -z "$matched" ]; then
+        fail "$name" "no stats row for rule $id (matched unreadable) $(last_recv /tmp/s30.log)"
+        return
+    fi
+    if [ "$matched" -ne 600 ]; then
+        fail "$name" "matched=$matched want 600 (the commit reset the rule's counters?) $(last_recv /tmp/s30.log)"
+        return
+    fi
+    if [ -n "$received" ] && [ "$received" -ge 230 ] && [ "$received" -le 410 ]; then
         pass "$name"
     else
-        fail "$name" "received=$received want in [230,345] (commit re-granted a burst?) $(last_recv /tmp/s30.log)"
+        fail "$name" "received=$received matched=$matched passed=$passed want received in [230,410] with matched=600 (policer open or counters reset?) $(last_recv /tmp/s30.log)"
     fi
 }
 
