@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use flowspec_common::nlri::parse_nlri_frame;
+use flowspec_common::nlri::{parse_nlri_frame, parse_vpn_nlri_frame};
 use flowspec_common::proto::ActionJson;
 use flowspec_common::wire::Family;
 use flowspec_gobgp::agent_client::AgentClient;
@@ -26,13 +26,32 @@ use support::{attributes, communities_from_actions, decode_hex, to_hex};
 enum FamilyArg {
     V4,
     V6,
+    /// L3VPN Flow Specs: AFI 1, SAFI 134 (RFC 8955 §8, RD-framed NLRI).
+    VpnV4,
+    /// L3VPN IPv6 Flow Specs: AFI 2, SAFI 134.
+    VpnV6,
 }
 
 impl FamilyArg {
+    /// The address family of the NLRI's components.
     fn family(self) -> Family {
         match self {
-            Self::V4 => Family::Ipv4,
-            Self::V6 => Family::Ipv6,
+            Self::V4 | Self::VpnV4 => Family::Ipv4,
+            Self::V6 | Self::VpnV6 => Family::Ipv6,
+        }
+    }
+
+    /// SAFI 134 frames the components behind a route distinguisher.
+    fn is_vpn(self) -> bool {
+        matches!(self, Self::VpnV4 | Self::VpnV6)
+    }
+
+    /// The gRPC family of the table this NLRI lives in.
+    fn api_family(self) -> api::Family {
+        if self.is_vpn() {
+            convert::api_vpn_family(self.family())
+        } else {
+            convert::api_family(self.family())
         }
     }
 }
@@ -75,7 +94,7 @@ enum Command {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    let family = args.family.family();
+    let family = args.family;
     match &args.command {
         Command::Add {
             nlri,
@@ -88,14 +107,26 @@ async fn main() -> Result<()> {
 
 async fn add(
     gobgp: &str,
-    family: Family,
+    family: FamilyArg,
     nlri: &str,
     action: &str,
     agent: Option<&Path>,
 ) -> Result<()> {
     let frame = decode_hex(nlri)?;
-    let (_, consumed) =
-        parse_nlri_frame(&frame, family).context("the NLRI hex is not a framed FlowSpec NLRI")?;
+    let consumed = if family.is_vpn() {
+        let (_, consumed) = parse_vpn_nlri_frame(&frame, family.family())
+            .context("the NLRI hex is not a framed VPN FlowSpec NLRI (RFC 8955 §8)")?;
+        if agent.is_some() {
+            bail!(
+                "a VPN FlowSpec is scoped to its route distinguisher and the data plane has no VRF-scoped table, so it cannot be installed in an agent; inject it without --agent"
+            );
+        }
+        consumed
+    } else {
+        parse_nlri_frame(&frame, family.family())
+            .context("the NLRI hex is not a framed FlowSpec NLRI")?
+            .1
+    };
     if consumed != frame.len() {
         bail!(
             "{} octets follow the framed NLRI; the hex must hold exactly one rule",
@@ -106,9 +137,9 @@ async fn add(
         serde_json::from_str(action).context("--action must be a JSON array of actions")?;
     let communities = communities_from_actions(&actions)?;
     let path = api::Path {
-        family: Some(convert::api_family(family)),
+        family: Some(family.api_family()),
         nlri_binary: frame.clone(),
-        pattrs: attributes(family, communities),
+        pattrs: attributes(family.family(), communities),
         ..api::Path::default()
     };
     let mut client = connect(gobgp).await?;
@@ -123,6 +154,8 @@ async fn add(
     let installed = read_back(gobgp, family, &to_hex(&frame)).await?;
     match agent {
         Some(socket) => {
+            let installed = installed
+                .context("a SAFI-133 rule reads back as the converted rule the agent installs")?;
             let rule_id = AgentClient::new(socket)
                 .add_rule(installed.rule.clone())
                 .await?;
@@ -132,20 +165,35 @@ async fn add(
                 socket.display()
             );
         }
-        None => println!("INJECTED nlri_hex={} gobgp={gobgp}", installed.nlri_hex),
+        None => println!(
+            "INJECTED nlri_hex={} family={family:?} gobgp={gobgp}",
+            to_hex(&frame)
+        ),
     }
     Ok(())
 }
 
-async fn list(gobgp: &str, family: Family) -> Result<()> {
+async fn list(gobgp: &str, family: FamilyArg) -> Result<()> {
     let paths = list_paths(gobgp, family).await?;
     let mut shown = 0usize;
     for path in &paths {
-        match convert::rule_from_path(path, family) {
+        if family.is_vpn() {
+            match convert::vpn_rule_from_path(path, family.family()) {
+                Ok(vpn) => {
+                    let actions =
+                        serde_json::to_string(&vpn.actions).context("rendering the actions")?;
+                    println!("rd={} {} {actions}", vpn.rd, vpn.nlri_hex);
+                    shown += 1;
+                }
+                Err(err) => eprintln!("skipping a non-VPN-FlowSpec path: {err}"),
+            }
+            continue;
+        }
+        match convert::rule_from_path(path, family.family()) {
             Ok(converted) => {
                 let actions = serde_json::to_string(&converted.rule.actions)
                     .context("rendering the actions")?;
-                println!("{} {}", converted.nlri_hex, actions);
+                println!("{} {actions}", converted.nlri_hex);
                 shown += 1;
             }
             Err(err) => eprintln!("skipping a non-FlowSpec path: {err}"),
@@ -155,17 +203,28 @@ async fn list(gobgp: &str, family: Family) -> Result<()> {
     Ok(())
 }
 
-async fn read_back(gobgp: &str, family: Family, wanted: &str) -> Result<convert::ConvertedRule> {
+/// Find `wanted` in the polled table.
+/// A SAFI-133 path comes back as the converted rule the agent installs; a
+/// SAFI-134 path only proves gobgpd holds it, because the data plane has no
+/// VRF-scoped table to install it in.
+async fn read_back(
+    gobgp: &str,
+    family: FamilyArg,
+    wanted: &str,
+) -> Result<Option<convert::ConvertedRule>> {
     for path in list_paths(gobgp, family).await? {
-        let converted = match convert::rule_from_path(&path, family) {
-            Ok(converted) => converted,
-            Err(err) => {
-                eprintln!("skipping a non-FlowSpec path: {err}");
-                continue;
+        if family.is_vpn() {
+            match convert::vpn_rule_from_path(&path, family.family()) {
+                Ok(vpn) if vpn.nlri_hex == wanted => return Ok(None),
+                Ok(_) => {}
+                Err(err) => eprintln!("skipping a non-VPN-FlowSpec path: {err}"),
             }
-        };
-        if converted.nlri_hex == wanted {
-            return Ok(converted);
+            continue;
+        }
+        match convert::rule_from_path(&path, family.family()) {
+            Ok(converted) if converted.nlri_hex == wanted => return Ok(Some(converted)),
+            Ok(_) => {}
+            Err(err) => eprintln!("skipping a non-FlowSpec path: {err}"),
         }
     }
     bail!("gobgpd did not hold the injected NLRI {wanted} after AddPath");
@@ -178,11 +237,11 @@ async fn connect(gobgp: &str) -> Result<api::go_bgp_service_client::GoBgpService
         .with_context(|| format!("connecting to gobgpd at {url}"))
 }
 
-async fn list_paths(gobgp: &str, family: Family) -> Result<Vec<api::Path>> {
+async fn list_paths(gobgp: &str, family: FamilyArg) -> Result<Vec<api::Path>> {
     let mut client = connect(gobgp).await?;
     let request = api::ListPathRequest {
         table_type: i32::from(api::TableType::Global),
-        family: Some(convert::api_family(family)),
+        family: Some(family.api_family()),
         ..api::ListPathRequest::default()
     };
     let mut responses = client
@@ -201,4 +260,39 @@ async fn list_paths(gobgp: &str, family: Family) -> Result<Vec<api::Path>> {
         }
     }
     Ok(paths)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_vpn_families_poll_safi_134() {
+        assert_eq!(
+            FamilyArg::VpnV4.api_family(),
+            api::Family { afi: 1, safi: 134 }
+        );
+        assert_eq!(FamilyArg::VpnV4.family(), Family::Ipv4);
+        assert_eq!(
+            FamilyArg::VpnV6.api_family(),
+            api::Family { afi: 2, safi: 134 }
+        );
+        assert_eq!(FamilyArg::VpnV6.family(), Family::Ipv6);
+        assert!(FamilyArg::VpnV4.is_vpn());
+        assert!(FamilyArg::VpnV6.is_vpn());
+    }
+
+    #[test]
+    fn the_plain_families_stay_safi_133() {
+        assert_eq!(
+            FamilyArg::V4.api_family(),
+            api::Family { afi: 1, safi: 133 }
+        );
+        assert_eq!(
+            FamilyArg::V6.api_family(),
+            api::Family { afi: 2, safi: 133 }
+        );
+        assert!(!FamilyArg::V4.is_vpn());
+        assert!(!FamilyArg::V6.is_vpn());
+    }
 }
