@@ -1373,23 +1373,26 @@ scenario_s34() {
     recv_pid=$!
     sleep 1
     # Offer far above what the walk sustains for the whole window: the qdisc
-    # then drops what the walk cannot take, so the delivered count over the
-    # window measures the walk rate instead of the sender's burst being
-    # absorbed by socket buffers (a 40,000-packet burst fits the buffers and
-    # reported the offered rate, not the walk rate).
+    # drops what the walk cannot take, so the sample rule's Sampled counter
+    # counts only the packets the walk actually processed. The delivered
+    # count alone cannot measure the walk rate (a 500,000-packet offer fits
+    # the socket buffers, and the count reported the offered rate, not the
+    # walk rate — 0.3.0's 8,000 pps had the same artifact).
     send_flow --port 18383 --count 500000 --pps 100000 >/tmp/s34-send.log 2>&1
     # The expectation deliberately exceeds what the walk sustains, so the
     # receiver runs its full window and reports the delivered count at exit.
     wait "$recv_pid" 2>/dev/null || true
     delivered=$(last_recv /tmp/s34-recv.log | sed -n 's/^RECV count=\([0-9][0-9]*\).*$/\1/p')
+    sampled=$(rule_stat "$id" 4)
     ctl flush >/dev/null 2>&1
     ctl commit >/dev/null 2>&1
 
-    pps=$((delivered / 5))
-    hint "S34 sustained delivered rate at 16384 rules: $pps pps ($delivered packets in 5 s)"
+    pps=$((sampled / 5))
+    hint "S34 sustained walked rate at 16384 rules: $pps pps ($sampled packets walked and sampled in 5 s; $delivered delivered)"
     reason=""
     [ "$installed" = 16384 ] || reason="$reason installed=$installed"
-    [ "$delivered" -ge 1000 ] 2>/dev/null || reason="$reason delivered=$delivered below the 200 pps floor (1000 packets in 5 s)"
+    [ "$sampled" -ge 1000 ] 2>/dev/null || reason="$reason sampled=$sampled below the 200 pps floor (1,000 walked packets in 5 s)"
+    [ "$delivered" -ge 1000 ] 2>/dev/null || reason="$reason delivered=$delivered below the receiver sanity floor"
     if [ -z "$reason" ]; then
         pass "$name"
     else
