@@ -175,6 +175,7 @@ Further boundaries, each rooted in the bounds above or in the BGP-speaker split 
 - **Redirect to distinct VRFs per route target** needs an operator-side target→interface table; today one `--redirect-ifindex` maps every BGP-learned redirect target to one egress interface, and the JSON API's explicit (`redirect_id`, `ifindex`) pairs remain the general mechanism.
 - **TC egress filters survive an agent crash on kernels without TCX** (< 6.6): TC attachments made via netlink are not file-backed.
   On TCX kernels (≥ 6.6) and for XDP the attachment dies with the process.
+  The next agent start replaces the stale filter; see the Availability subsection.
 - **DSCP marking defers to the end of the packet's walk** (a `bpf_loop` callback cannot reach the packet context): when several marking rules match one packet, the last mark in evaluation order wins and only that rule's Marked counter advances (RFC 8955 §7.3 leaves interfering marks to the implementation); a dropped packet applies no mark, and a later dscp-match rule in the same table sees the packet's original TOS.
 - **Redirect ids cap at 16,384** (the REDIR map matches the rule table): the 16,385th distinct redirect target fails its commit while rule slots remain.
 

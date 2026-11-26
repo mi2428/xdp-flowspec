@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use aya::maps::ProgramArray;
-use aya::programs::tc::{self, TcAttachType, TcError};
+use aya::programs::tc::{self, TcAttachType, TcError, TcHandle};
 use aya::programs::{SchedClassifier, Xdp, XdpMode};
 use aya::{Ebpf, EbpfLoader, VerifierLogLevel};
 use flowspec_common::fib::{MAP_TIERS_TC, MAP_TIERS_XDP, TIER_COUNT};
@@ -111,6 +111,7 @@ fn attach_xdp(bpf: &mut Ebpf, interface: &CStr, choice: XdpModeChoice) -> Result
 
 fn attach_tc(bpf: &mut Ebpf, interface: &CStr) -> Result<()> {
     ensure_clsact(interface)?;
+    detach_stale_filter(interface)?;
     let program: &mut SchedClassifier = bpf
         .program_mut(TC_PROGRAM)
         .ok_or_else(|| anyhow!("the eBPF object has no {TC_PROGRAM} program"))?
@@ -140,6 +141,36 @@ fn ensure_clsact(interface: &CStr) -> Result<()> {
         Err(TcError::NetlinkError(err)) if err.raw_os_error() == Some(libc::EEXIST) => Ok(()),
         Err(err) => Err(err).context("adding the clsact qdisc"),
     }
+}
+
+// On kernels without TCX (< 6.6) the TC attachment is a netlink cls_bpf
+// filter that survives the process that attached it, so a crashed prior
+// agent leaves its filter on the egress hook and a plain re-attach would
+// run two flowspec_tc filters side by side (double counting, double
+// policing). Detaching by name before the attach replaces it.
+//
+// What the scan can and cannot detect: aya records the program name
+// (TCA_BPF_NAME = "flowspec_tc") on the filters it attaches, so the scan
+// finds exactly what an aya-attached prior agent left. It cannot tell that
+// filter's owner from a filter a second, still-running agent attached (the
+// replacement takes over the hook), it cannot see filters attached under
+// any other name, and it cannot tell whether the stale filter carries a
+// different program build. On TCX kernels (>= 6.6) the attachment is a BPF
+// link that dies with the process, so the scan finds nothing and this is a
+// harmless no-op.
+fn detach_stale_filter(interface: &CStr) -> Result<()> {
+    match tc::qdisc_detach_program(interface, TcHandle::from(TcAttachType::Egress), TC_PROGRAM) {
+        Ok(()) => tracing::warn!(
+            program = TC_PROGRAM,
+            iface = %interface.to_string_lossy(),
+            "detached a stale egress filter left by a prior agent; it is replaced below"
+        ),
+        Err(TcError::IoError(err)) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(anyhow!(err)).context("scanning the egress hook for a stale filter")
+        }
+    }
+    Ok(())
 }
 
 fn start_log_flusher(bpf: &mut Ebpf) {
