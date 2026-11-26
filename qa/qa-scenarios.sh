@@ -5,6 +5,7 @@
 ADAPTER=/app/flowspec-gobgpd
 INJECT=/app/flowspec-gobgp-inject
 GOBGPD=/app/gobgpd
+METRICS=/app/flowspec-metrics
 SAMPLE_ID=""
 
 # receiver in the root namespace (the netns receiver crosses into fsb)
@@ -33,6 +34,15 @@ pair_counts() {
         $1 == b { sampled = $4 }
         END { printf "%s %s\n", (dropped == "" ? 0 : dropped), (sampled == "" ? 0 : sampled) }
     ' "$3"
+}
+
+# Stop the running agent and start a fresh process on the same pinned maps.
+# A scenario that needs different daemon flags uses this; the restart itself is
+# what the pinning scenario (S36) verifies, so the helpers stay separate.
+restart_agent() {
+    kill "$AGENT_PID" 2>/dev/null
+    wait "$AGENT_PID" 2>/dev/null
+    start_agent "$@"
 }
 
 scenario_s3() {
@@ -342,9 +352,15 @@ scenario_s12() {
     # a prefix slot plus four pairs exceeds the flattened-slot budget
     ctl add --match '[{"type":"dst-prefix","addr":"192.0.2.0","prefix_len":24},{"type":"port","pairs":[{"op":"eq","value":1},{"op":"eq","value":2},{"op":"eq","value":3},{"op":"eq","value":4}]}]' \
         --action '[{"kind":"discard"}]' >/tmp/s12-5.log 2>&1 && reason="$reason five-slots-accepted"
-    # a redirect action without an ifindex cannot resolve
+    # RFC 8955 7.4: a redirect target carries no local interface. Since the
+    # route-target table landed (073bc4b) an ifindex-less redirect is accepted
+    # at staging and resolves at commit; with no --redirect-table the commit
+    # must skip it instead of publishing a redirect to a guessed link.
     ctl add --match '[{"type":"dst-prefix","addr":"192.0.2.4","prefix_len":32}]' \
-        --action '[{"kind":"redirect","redirect_id":1}]' >/tmp/s12-7.log 2>&1 && reason="$reason ifindexless-redirect-accepted"
+        --action '[{"kind":"redirect","redirect_id":1}]' >/tmp/s12-7.log 2>&1 || reason="$reason ifindexless-redirect-refused-at-staging"
+    ctl commit >/dev/null 2>&1
+    pending_published=$(ctl dump 2>/dev/null | grep -c '"redirect_id": 1' || true)
+    [ "$pending_published" = 0 ] || reason="$reason unresolved-redirect-published"
     # a DSCP value above 63 cannot be encoded
     ctl add --match '[{"type":"dst-prefix","addr":"192.0.2.5","prefix_len":32}]' \
         --action '[{"kind":"mark","dscp":64}]' >/tmp/s12-8.log 2>&1 && reason="$reason dscp-64-accepted"
@@ -1568,6 +1584,347 @@ scenario_s35() {
     [ "$sampled_window" = "$sampled_before" ] || reason="$reason rule-b-sampled-in-the-drop-window=$sampled_before-->$sampled_window"
     [ "$sampled_after" = "$((sampled_before + send_n))" ] || reason="$reason rule-b-sampled=$sampled_before-->$sampled_after want=+$send_n"
     [ "$d5001" = ok ] || reason="$reason port-5001-lost:$(last_recv /tmp/s35-recv.log)"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s36() {
+    name="S36 pinned-restart"
+    # Pinning regression (8308b7d): RULES0/RULES1/ACTIVE/STATS/TOKENS/REDIR are
+    # pinned under /sys/fs/bpf/flowspec, so a restarted agent reuses the maps a
+    # stopped predecessor left live. A fresh process writes nothing to the
+    # store at startup (RuleStore::new leaves the backend alone), so a drop
+    # after the restart can only come from the pinned table.
+    id=$(add_rule '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32}]' '[{"kind":"discard"}]') || {
+        fail "$name" "the agent rejected the discard rule"
+        return
+    }
+    if [ -z "$id" ]; then
+        fail "$name" "the agent returned no rule id"
+        return
+    fi
+    # The publish itself must be enforced before the restart, otherwise the
+    # post-restart drop would prove nothing.
+    recv_in_netns --port 7360 --timeout 3 --expect 0 >/tmp/s36-pre.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 7360 --count 20 >/tmp/s36-pre-send.log 2>&1
+    if wait "$recv_pid"; then pre=ok; else pre=bad; fi
+    dropped_before=$(rule_stat "$id" 5)
+
+    # STATS is a PerCpuArray whose trailing row (slot MAX_RULES) counts the
+    # no-match packets (flowspec-ebpf/src/engine.rs bump_global), and it is
+    # pinned with the rest of the FS-FIB. An IPv6 flow matches no rule here
+    # (the only rule is IPv4), so these 20 packets move exactly that row; the
+    # README (Capacity and Boundaries, Availability) says it stays cumulative
+    # across a restart. Per-rule rows are only listed for the active set, which
+    # a restarted store does not have, so the global row is the observable.
+    "$QA" send --dst "$B_IP6" --bind "$A_IP6" --port 7360 --count 20 --pps 100 >/tmp/s36-global.log 2>&1
+    ctl stats >/tmp/s36-before.txt 2>/dev/null
+    global_before=$(awk '$1 == "GLOBAL" { print $3; exit }' /tmp/s36-before.txt)
+
+    if ! restart_agent; then
+        fail "$name" "the agent did not come back after the restart: $(tail -2 "$AGENT_LOG")"
+        return
+    fi
+    pins=$(log_count 'restart: reusing the pinned FS-FIB maps' "$AGENT_LOG")
+
+    recv_in_netns --port 7360 --timeout 3 --expect 0 >/tmp/s36-post.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 7360 --count 20 >/tmp/s36-post-send.log 2>&1
+    if wait "$recv_pid"; then post=ok; else post=bad; fi
+    ctl stats >/tmp/s36-after.txt 2>/dev/null
+    global_after=$(awk '$1 == "GLOBAL" { print $3; exit }' /tmp/s36-after.txt)
+    rules_after=$(dump_count)
+
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    reason=""
+    [ "$pre" = ok ] || reason="$reason pre-restart-discard-leaked:$(last_recv /tmp/s36-pre.log)"
+    case "$dropped_before" in
+    '' | 0) reason="$reason dropped-before=$dropped_before" ;;
+    esac
+    [ -n "$pins" ] && [ "$pins" -ge 1 ] 2>/dev/null || reason="$reason pin-reuse-not-logged=${pins:-unreadable}"
+    [ "$post" = ok ] || reason="$reason post-restart-discard-leaked:$(last_recv /tmp/s36-post.log)"
+    [ "$rules_after" = 0 ] || reason="$reason dump-after-restart=$rules_after (a fresh store must list no rule)"
+    case "$global_before" in
+    '' | 0) reason="$reason global-passed-before=$global_before (the no-match row never moved)" ;;
+    esac
+    if [ -n "$global_before" ] && [ -n "$global_after" ] && [ "$global_after" -lt "$global_before" ]; then
+        reason="$reason global-passed=$global_before-->$global_after (the pinned STATS row was reset)"
+    fi
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s37() {
+    name="S37 redirect-table"
+    # Route-target redirect table (073bc4b, RFC 8955 7.4): a redirect action
+    # names a route target, which has no local interface, so the operator's
+    # table maps each target's local-administrator value (the REDIR key) to an
+    # egress ifindex. Two listed targets must resolve to two distinct links
+    # while a third, unlisted target stays unpublished instead of inheriting
+    # someone else's interface.
+    $IP link add fs-e type veth peer name fs-f || {
+        fail "$name" "cannot create the second redirect pair"
+        return
+    }
+    $IP link set fs-e up || {
+        $IP link del fs-e 2>/dev/null
+        fail "$name" "cannot bring fs-e up"
+        return
+    }
+    $IP link set fs-f netns "$NETNS" || {
+        $IP link del fs-e 2>/dev/null
+        fail "$name" "cannot move fs-f into $NETNS"
+        return
+    }
+    $IP netns exec "$NETNS" $IP link set fs-f up
+    FS_E_IFINDEX=$(cat /sys/class/net/fs-e/ifindex 2>/dev/null)
+    FS_F_IFINDEX=$($IP netns exec "$NETNS" cat /sys/class/net/fs-f/ifindex 2>/dev/null)
+    FS_B_IFINDEX=$($IP netns exec "$NETNS" cat /sys/class/net/fs-b/ifindex 2>/dev/null)
+    if [ -z "$FS_E_IFINDEX" ] || [ -z "$FS_F_IFINDEX" ] || [ -z "$FS_B_IFINDEX" ]; then
+        $IP link del fs-e 2>/dev/null
+        fail "$name" "ifindex unavailable (fs-e=[$FS_E_IFINDEX] fs-f=[$FS_F_IFINDEX] fs-b=[$FS_B_IFINDEX])"
+        return
+    fi
+    cat >/tmp/s37-table.json <<EOF
+[
+  {"target-as2": {"asn": 65000, "local": 1}, "ifindex": $FS_C_IFINDEX},
+  {"target-as2": {"asn": 65000, "local": 2}, "ifindex": $FS_E_IFINDEX}
+]
+EOF
+    if ! restart_agent --redirect-table /tmp/s37-table.json; then
+        $IP link del fs-e 2>/dev/null
+        fail "$name" "the agent did not start with --redirect-table: $(tail -2 "$AGENT_LOG")"
+        return
+    fi
+
+    match_a='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":7361}]'
+    match_b='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":7362}]'
+    match_c='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":7363}]'
+    id_a=$(ctl add --match "$match_a" --action '[{"kind":"redirect","redirect_id":1}]' 2>/tmp/s37-a.err | sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+    id_b=$(ctl add --match "$match_b" --action '[{"kind":"redirect","redirect_id":2}]' 2>/tmp/s37-b.err | sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+    id_c=$(ctl add --match "$match_c" --action '[{"kind":"redirect","redirect_id":3}]' 2>/tmp/s37-c.err | sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+    ctl commit >/tmp/s37-commit.log 2>&1
+    ctl dump >/tmp/s37-dump.txt 2>/dev/null
+    published=$(dump_count)
+    on_c=$(grep -c "\"ifindex\": $FS_C_IFINDEX" /tmp/s37-dump.txt || true)
+    on_e=$(grep -c "\"ifindex\": $FS_E_IFINDEX" /tmp/s37-dump.txt || true)
+    unlisted=$(grep -c '"redirect_id": 3' /tmp/s37-dump.txt || true)
+    warned=$(log_count 'skipping a staged rule' "$AGENT_LOG")
+
+    recv_in_netns --port 7361 --timeout 4 --expect 20 >/tmp/s37-a.log 2>&1 &
+    recv_a=$!
+    recv_in_netns --port 7362 --timeout 4 --expect 20 >/tmp/s37-b.log 2>&1 &
+    recv_b=$!
+    recv_in_netns --port 7363 --timeout 4 --expect 20 >/tmp/s37-c-leg.log 2>&1 &
+    recv_c=$!
+    sleep 1
+    send_flow --port 7361 --count 20 >/tmp/s37-send-a.log 2>&1
+    send_flow --port 7362 --count 20 >/tmp/s37-send-b.log 2>&1
+    send_flow --port 7363 --count 20 >/tmp/s37-send-c.log 2>&1
+    if wait "$recv_a"; then da=ok; else da=bad; fi
+    if wait "$recv_b"; then db=ok; else db=bad; fi
+    if wait "$recv_c"; then dc=ok; else dc=bad; fi
+    arrived_a=$(sed -n 's/^RECV count=[0-9][0-9]* tos_first=[^ ]* tos_set=[^ ]* in_ifindex=\([0-9]*\).*/\1/p' /tmp/s37-a.log)
+    arrived_b=$(sed -n 's/^RECV count=[0-9][0-9]* tos_first=[^ ]* tos_set=[^ ]* in_ifindex=\([0-9]*\).*/\1/p' /tmp/s37-b.log)
+    arrived_c=$(sed -n 's/^RECV count=[0-9][0-9]* tos_first=[^ ]* tos_set=[^ ]* in_ifindex=\([0-9]*\).*/\1/p' /tmp/s37-c-leg.log)
+
+    ctl del "$id_c" >/dev/null 2>&1
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    $IP link del fs-e 2>/dev/null
+
+    reason=""
+    [ -n "$id_a" ] || reason="$reason target-1-rejected:$(cat /tmp/s37-a.err)"
+    [ -n "$id_b" ] || reason="$reason target-2-rejected:$(cat /tmp/s37-b.err)"
+    [ -n "$id_c" ] || reason="$reason target-3-rejected:$(cat /tmp/s37-c.err)"
+    [ "$published" = 2 ] || reason="$reason published=$published want=2"
+    [ "$on_c" = 1 ] || reason="$reason fs-c-ifindex-lines=$on_c want=1"
+    [ "$on_e" = 1 ] || reason="$reason fs-e-ifindex-lines=$on_e want=1"
+    [ "$unlisted" = 0 ] || reason="$reason unlisted-target-published=$unlisted"
+    [ -n "$warned" ] && [ "$warned" -ge 1 ] 2>/dev/null || reason="$reason skip-warning-not-logged=${warned:-unreadable}"
+    [ "$da" = ok ] || reason="$reason target-1-lost:$(last_recv /tmp/s37-a.log)"
+    [ "$arrived_a" = "$FS_D_IFINDEX" ] || reason="$reason target-1-arrived-on=$arrived_a want=$FS_D_IFINDEX"
+    [ "$db" = ok ] || reason="$reason target-2-lost:$(last_recv /tmp/s37-b.log)"
+    [ "$arrived_b" = "$FS_F_IFINDEX" ] || reason="$reason target-2-arrived-on=$arrived_b want=$FS_F_IFINDEX"
+    [ "$dc" = ok ] || reason="$reason unlisted-rule-blocked-traffic:$(last_recv /tmp/s37-c-leg.log)"
+    [ "$arrived_c" = "$FS_B_IFINDEX" ] || reason="$reason unlisted-arrived-on=$arrived_c want=$FS_B_IFINDEX"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s38() {
+    name="S38 metrics-endpoint"
+    # Metrics regression (683aa48): flowspec-metrics polls the same stats API
+    # flowspecctl reads and serves the counters as Prometheus text, so a
+    # per-rule series must equal the flowspecctl row it was rendered from. The
+    # sample action passes traffic (RFC 8955 7.3), which keeps the receiver as
+    # a delivery check on top of the counter comparison.
+    "$METRICS" --listen 127.0.0.1:9106 --socket "$SOCK" --poll-secs 1 >/tmp/s38-metrics.log 2>&1 &
+    metrics_pid=$!
+    up=no
+    tries=0
+    while [ "$tries" -lt 15 ]; do
+        if wget -q -O /tmp/s38-metrics.txt http://127.0.0.1:9106/metrics 2>/dev/null &&
+            grep -q '^flowspec_agent_up 1$' /tmp/s38-metrics.txt; then
+            up=yes
+            break
+        fi
+        kill -0 "$metrics_pid" 2>/dev/null || break
+        tries=$((tries + 1))
+        sleep 1
+    done
+    if [ "$up" != yes ]; then
+        kill "$metrics_pid" 2>/dev/null
+        wait "$metrics_pid" 2>/dev/null
+        fail "$name" "the metrics endpoint never reported a successful poll: $(tail -1 /tmp/s38-metrics.log 2>/dev/null)"
+        return
+    fi
+
+    id=$(add_rule '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":7364}]' \
+        '[{"kind":"traffic-action","sample":true}]') || {
+        kill "$metrics_pid" 2>/dev/null
+        fail "$name" "the agent rejected the sample rule"
+        return
+    }
+    if [ -z "$id" ]; then
+        kill "$metrics_pid" 2>/dev/null
+        fail "$name" "the agent returned no rule id"
+        return
+    fi
+    recv_in_netns --port 7364 --timeout 3 --expect 20 >/tmp/s38-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 7364 --count 20 >/tmp/s38-send.log 2>&1
+    if wait "$recv_pid"; then delivered=ok; else delivered=bad; fi
+    ctl stats >/tmp/s38-stats.txt 2>/dev/null
+    matched=$(awk -v id="$id" '$1 == id { print $2; exit }' /tmp/s38-stats.txt)
+    sampled=$(awk -v id="$id" '$1 == id { print $4; exit }' /tmp/s38-stats.txt)
+
+    # The poll interval is one second, so scrape again until the snapshot is
+    # the one taken after the traffic (a scrape can only be newer, never
+    # older, than the poll that rendered it).
+    metric_matched=""
+    metric_sampled=""
+    tries=0
+    while [ "$tries" -lt 5 ]; do
+        wget -q -O /tmp/s38-metrics.txt http://127.0.0.1:9106/metrics 2>/dev/null
+        metric_matched=$(sed -n 's/^flowspec_rule_matched_packets{rule_id="'"$id"'"} \([0-9][0-9]*\)$/\1/p' /tmp/s38-metrics.txt)
+        metric_sampled=$(sed -n 's/^flowspec_rule_sampled_packets{rule_id="'"$id"'"} \([0-9][0-9]*\)$/\1/p' /tmp/s38-metrics.txt)
+        if [ -n "$metric_matched" ] && [ "$metric_matched" = "$matched" ] && [ "$metric_sampled" = "$sampled" ]; then
+            break
+        fi
+        tries=$((tries + 1))
+        sleep 1
+    done
+    kill "$metrics_pid" 2>/dev/null
+    wait "$metrics_pid" 2>/dev/null
+    ctl del "$id" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    reason=""
+    [ "$delivered" = ok ] || reason="$reason delivery-gap:$(last_recv /tmp/s38-recv.log)"
+    case "$matched" in
+    '' | 0) reason="$reason ctl-matched=$matched (no traffic reached the rule)" ;;
+    esac
+    [ "$sampled" = "$matched" ] || reason="$reason ctl-sampled=$sampled ctl-matched=$matched"
+    [ "$metric_matched" = "$matched" ] || reason="$reason metric-matched=${metric_matched:-missing} ctl-matched=$matched"
+    [ "$metric_sampled" = "$sampled" ] || reason="$reason metric-sampled=${metric_sampled:-missing} ctl-sampled=$sampled"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s39() {
+    name="S39 safi-134-codec"
+    # SAFI 134 codec (d3283f6 + fd00134, RFC 8955 section 8): a VPN Flow Spec
+    # is a route distinguisher followed by the section 4.2 components, framed
+    # by the outer length. gobgpd v4.11.0 carries the family (AFI 1, SAFI 134)
+    # on the same calls as SAFI 133, so the scenario injects one and reads it
+    # back through the daemon. The adapter refuses to install it because this
+    # data plane keys one global rule table with no RD/VRF dimension, and that
+    # refusal is pinned here rather than claiming enforcement the plane cannot
+    # scope.
+    cat >/tmp/s39-gobgpd.conf <<'EOF'
+[global.config]
+  as = 65001
+  router-id = "192.168.100.1"
+  port = 179
+
+[[global.afi-safis]]
+  [global.afi-safis.config]
+    afi-safi-name = "l3vpn-ipv4-flowspec"
+EOF
+    "$GOBGPD" -f /tmp/s39-gobgpd.conf --api-hosts 127.0.0.1:50051 --pprof-disable \
+        --metrics-path= >/tmp/s39-gobgpd.log 2>&1 &
+    gobgpd_pid=$!
+    ready=no
+    tries=0
+    while [ "$tries" -lt 15 ]; do
+        if "$INJECT" --gobgp 127.0.0.1:50051 --family vpn-v4 list >/tmp/s39-boot-list.log 2>&1; then
+            ready=yes
+            break
+        fi
+        kill -0 "$gobgpd_pid" 2>/dev/null || break
+        tries=$((tries + 1))
+        sleep 1
+    done
+    if [ "$ready" != yes ]; then
+        kill "$gobgpd_pid" 2>/dev/null
+        wait "$gobgpd_pid" 2>/dev/null
+        fail "$name" "the gobgpd SAFI-134 table never answered: $(tail -1 /tmp/s39-gobgpd.log 2>/dev/null)"
+        return
+    fi
+
+    # RD type 0 (2-octet AS 65000, assigned 1) + dst-prefix 192.0.2.0/24 +
+    # ip-protocol tcp: frames as 0x10 = 16 octets, the same NLRI the converter
+    # unit test pins (crates/flowspec-gobgp/src/convert/tests.rs).
+    vpn_nlri=100000fde8000000010118c00002038106
+    "$INJECT" --gobgp 127.0.0.1:50051 --family vpn-v4 add --nlri "$vpn_nlri" >/tmp/s39-inject.log 2>&1
+    injected=$?
+    "$INJECT" --gobgp 127.0.0.1:50051 --family vpn-v4 list >/tmp/s39-list.log 2>&1
+    listed=$?
+    rd_line=$(grep "rd=65000:1" /tmp/s39-list.log | head -1)
+    hex_seen=$(printf '%s\n' "$rd_line" | grep -c "$vpn_nlri" || true)
+
+    before=$(dump_count)
+    "$INJECT" --gobgp 127.0.0.1:50051 --family vpn-v4 add --nlri "$vpn_nlri" --agent "$SOCK" >/tmp/s39-agent.log 2>&1
+    agent_status=$?
+    after=$(dump_count)
+    # The flat control path has no RD field either: the same frame offered as a
+    # SAFI-133 NLRI must be rejected instead of being read as a different rule.
+    ctl add-nlri --nlri "$vpn_nlri" --family ipv4 >/tmp/s39-ctl.log 2>&1
+    ctl_status=$?
+
+    kill "$gobgpd_pid" 2>/dev/null
+    wait "$gobgpd_pid" 2>/dev/null
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    reason=""
+    [ "$injected" -eq 0 ] || reason="$reason vpn-inject-failed:$(tail -1 /tmp/s39-inject.log)"
+    [ "$listed" -eq 0 ] || reason="$reason vpn-list-failed:$(tail -1 /tmp/s39-list.log)"
+    [ -n "$rd_line" ] || reason="$reason rd-not-listed:$(tail -3 /tmp/s39-list.log | tr '\n' ' ')"
+    [ "$hex_seen" = 1 ] || reason="$reason nlri-hex-not-listed-in:$rd_line"
+    [ "$agent_status" -ne 0 ] || reason="$reason vpn-rule-was-installed-into-the-agent"
+    grep -q 'VRF-scoped' /tmp/s39-agent.log || reason="$reason refusal-reason-missing:[$(tail -1 /tmp/s39-agent.log)]"
+    [ "$before" = "$after" ] || reason="$reason dump-count-changed:$before->$after"
+    [ "$ctl_status" -ne 0 ] || reason="$reason flat-control-path-accepted-an-rd-framed-nlri"
     if [ -z "$reason" ]; then
         pass "$name"
     else
