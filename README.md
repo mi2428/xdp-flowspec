@@ -155,7 +155,7 @@ A rule may use up to 4 flattened match slots (component types plus their {op, va
 Further boundaries, each rooted in the bounds above or in the BGP-speaker split of responsibilities.
 
 > [!CAUTION]
-> Packets the parser does not model — three or more VLAN tags, MPLS, PPPoE — pass unfiltered: the data plane cannot classify them, so they bypass FlowSpec policy rather than being dropped.
+> Packets the parser does not model — three or more VLAN tags, MPLS multicast (0x8848) and multi-label stacks, PPPoE discovery (0x8863), non-IP MPLS payloads (for example a pseudowire control word), and non-IP PPP protocols — pass unfiltered: the data plane cannot classify them, so they bypass FlowSpec policy rather than being dropped.
 
 > [!WARNING]
 > Rate limiting is a per-CPU token bucket with a 64 KiB minimum burst and whole-second refill granularity; on an N-CPU box the aggregate rate can reach N times the configured value.
