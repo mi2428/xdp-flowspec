@@ -12,10 +12,10 @@ if [ -z "$name" ]; then
     poweroff -f
 fi
 
-result=$(FLOWSPEC_PROBE="$name" FLOWSPEC_VERIFIER_LOG=debug /app/flowspec-agent 2>/dev/null)
+output=$(FLOWSPEC_PROBE="$name" FLOWSPEC_VERIFIER_LOG=debug /app/flowspec-agent 2>&1)
 rc=$?
-if [ -n "$result" ]; then
-    printf '%s\n' "$result" > /dev/console
+if [ -n "$output" ]; then
+    printf '%s\n' "$output" > /dev/console
 else
     printf 'PROBE_RESULT=%s outcome=error reason=the agent printed nothing (rc=%s)\n' "$name" "$rc" > /dev/console
 fi
