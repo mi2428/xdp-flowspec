@@ -3,6 +3,20 @@
 All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-11-26
+
+### Added
+
+- The tiered interpreter walk scales the enforced rule table from 1,024 to 16,384 rules: the table splits into 16 precedence-contiguous tiers of 1,024 slots, each tier its own eBPF program chained by tail calls with the scan state in the per-CPU scratch, so the count scales with the tier count (the tail-call budget allows up to 32 tiers) instead of any single program's budget.
+- `qa/`: the cross-tier stop scenario S35 (a tier-0 discard silences a tier-15 sample rule through the scratch carry) and the S34 redesign that derives the sustained walked rate from the sample counter over a saturated window (the delivered count reported the offered rate: the socket buffers absorb a burst).
+- `flowspec-agent`: the staged-set rollback through an undo log (the per-request whole-set clone cost n²/2 rule copies over a fill) and the load-only verifier probe mode.
+- `flowspec-gobgp`: the reconciler stages a cycle's changes and lands one commit, repairing a crashed cycle's staged rules on the next poll.
+
+### Changed
+
+- The kernel's check_btf hardening accepts `bpf_tail_call` only in functions whose BTF return is `int`; the tail-calling entry and tier programs are declared with manual entries returning `i32` (the `#[xdp]`/`#[classifier]` wrappers record `unsigned int` and are rejected on kernel 7.2.11).
+- The gobgp adapter's full-table reconcile lands one commit instead of one per rule (a 1,024-rule reconcile took ~205 s of sequential flips).
+
 ## [0.3.0] - 2026-11-26
 
 ### Added

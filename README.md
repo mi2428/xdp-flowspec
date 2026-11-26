@@ -131,9 +131,9 @@ A learned action the adapter cannot represent (for example `traffic-rate-packets
 
 ## Capacity and Boundaries
 
-The rule table holds 1024 rule slots.
-The data plane evaluates them through a table-driven interpreter walk: the entry program parses the packet once into a per-CPU scratch, and one `bpf_loop` call walks the ACTIVE table running the shipped per-rule body, with every scan value carried in map scratch — the walk is verified once, so the rule count scales with the map (measured on kernel 7.2.11: 437,581 processed verifier instructions at 1024 entries, 43.8% of the 1M budget; a plain bounded loop over the same body is rejected at that wall).
-At 1024 rules the sustained delivered rate measured 8,000 pps in the QA VM (scenario S34): the table is a policy-capacity boundary, not a line-rate claim — 10 Gbps small-frame line rate would need ~14.9 Mpps.
+The rule table holds 16,384 rule slots.
+The data plane evaluates them through a 16-tier interpreter walk: the table splits into 16 precedence-contiguous tiers of 1,024 slots, each tier its own eBPF program walked by one `bpf_loop` with every scan value carried in map scratch, and the tiers chain by tail calls with the entry pinned to one generation — each tier verifies independently, so the rule count scales with the tier count and the tail-call budget allows up to 33 tiers (measured on kernel 7.2.11: a tier with the parse in its head verifies at ~407k processed verifier instructions, 41% of the 1M budget; the kernel's check_btf hardening requires tail-calling functions to declare an `int` BTF return, which the `#[xdp]` wrapper's `unsigned int` violates, so the tail-calling entries are declared manually).
+At 16,384 rules the sustained walked rate measured ~100,000 pps in the QA VM (scenario S34 counts the packets walked and matched at the table's last slot over a saturated 5 s window): the table is a policy-capacity boundary, not a line-rate claim — 10 Gbps small-frame line rate would need ~14.9 Mpps.
 A rule may use up to 4 flattened match slots (component types plus their {op, value} pairs) and 4 actions; a rule needing more fails at install time with an error instead of silently matching less.
 
 Further boundaries, each rooted in the bounds above or in the BGP-speaker split of responsibilities.
@@ -161,8 +161,8 @@ Further boundaries, each rooted in the bounds above or in the BGP-speaker split 
 - **TC egress filters survive an agent crash on kernels without TCX** (< 6.6): TC attachments made via netlink are not file-backed.
   On TCX kernels (≥ 6.6) and for XDP the attachment dies with the process.
 - **DSCP marking defers to the end of the packet's walk** (a `bpf_loop` callback cannot reach the packet context): when several marking rules match one packet, the last mark in evaluation order wins and only that rule's Marked counter advances (RFC 8955 §7.3 leaves interfering marks to the implementation); a dropped packet applies no mark, and a later dscp-match rule in the same table sees the packet's original TOS.
-- **Redirect ids cap at 1024** (the REDIR map matches the rule table): the 1025th distinct redirect target fails its commit while rule slots remain.
-- **The gobgp adapter commits one rule at a time**: a full 1024-rule reconcile takes ~3.5 minutes of sequential commits over the gRPC/agent round trip (measured at the 0.3.0 count); batching the reconcile is future work.
+- **Redirect ids cap at 16,384** (the REDIR map matches the rule table): the 16,385th distinct redirect target fails its commit while rule slots remain.
+
 
 ## QA
 
