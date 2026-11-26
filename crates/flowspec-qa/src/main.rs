@@ -8,14 +8,14 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use clap::Parser;
 use flowspec_qa::{
-    build_ipv4_icmp_packet, build_ipv4_tcp_packet, build_ipv4_udp_fragments, build_ipv4_udp_packet,
-    build_ipv6_udp_packet, build_ipv6_udp_packet_ext, icmp_type_after_ipv4, packet_interval,
-    reached_expect, tos_text, verdict, Cli, Command, FragSendArgs, IcmpRecvArgs, IcmpSendArgs,
-    Raw6SendArgs, RawSendArgs, RecvArgs, SendArgs, TcpSendArgs, FRAG_ID_BASE, RAW_NOP_OPTIONS,
-    RAW_SOURCE_PORT,
+    build_encap_ipv4_udp_frame, build_ipv4_icmp_packet, build_ipv4_tcp_packet,
+    build_ipv4_udp_fragments, build_ipv4_udp_packet, build_ipv6_udp_packet,
+    build_ipv6_udp_packet_ext, icmp_type_after_ipv4, packet_interval, reached_expect, tos_text,
+    verdict, Cli, Command, ForgeSendArgs, FragSendArgs, IcmpRecvArgs, IcmpSendArgs, Raw6SendArgs,
+    RawSendArgs, RecvArgs, SendArgs, TcpSendArgs, FRAG_ID_BASE, RAW_NOP_OPTIONS, RAW_SOURCE_PORT,
 };
 
-use crate::udp::{Datagram, IcmpReceiver, RawSocket, Receiver};
+use crate::udp::{Datagram, IcmpReceiver, L2Socket, RawSocket, Receiver};
 
 const MAX_DATAGRAM: usize = 65_536;
 const PAYLOAD_BYTE: u8 = 0x5a;
@@ -41,6 +41,7 @@ fn run(command: &Command) -> Result<()> {
         Command::TcpSend(args) => tcp_send(args),
         Command::FragSend(args) => frag_send(args),
         Command::Raw6Send(args) => raw6_send(args),
+        Command::ForgeSend(args) => forge_send(args),
     }
 }
 
@@ -244,6 +245,34 @@ fn raw6_send(args: &Raw6SendArgs) -> Result<()> {
     println!(
         "RAW6SEND count={} dst={dst} sport={} dport={} flow_label=0x{:05x} ext_hdr={}",
         args.count, RAW_SOURCE_PORT, args.port, args.flow_label, args.ext_hdr
+    );
+    Ok(())
+}
+
+fn forge_send(args: &ForgeSendArgs) -> Result<()> {
+    if args.size == 0 {
+        bail!("--size must be at least 1");
+    }
+    let interval = packet_interval(args.pps).map_err(|err| anyhow!(err))?;
+    let payload = vec![PAYLOAD_BYTE; args.size];
+    let frame = build_encap_ipv4_udp_frame(
+        args.encap,
+        args.bind,
+        args.dst,
+        RAW_SOURCE_PORT,
+        args.port,
+        &payload,
+    )
+    .map_err(|err| anyhow!(err))?;
+    let socket = L2Socket::bind(&args.iface)?;
+    paced(args.count, interval, |index| {
+        socket
+            .send(&frame)
+            .with_context(|| format!("sending forged frame {index} on {}", args.iface))
+    })?;
+    println!(
+        "FORGESEND count={} iface={} encap={:?} dst={} sport={} dport={}",
+        args.count, args.iface, args.encap, args.dst, RAW_SOURCE_PORT, args.port
     );
     Ok(())
 }

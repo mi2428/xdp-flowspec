@@ -19,6 +19,10 @@ icmp_recv_local() { "$QA" icmp-recv "$@"; }
 tcp_send() { "$QA" tcp-send --dst "$B_IP" --bind "$A_IP" "$@"; }
 frag_send() { "$QA" frag-send --dst "$B_IP" --bind "$A_IP" "$@"; }
 raw6_send() { "$QA" raw6-send --dst "$B_IP6" --bind "$A_IP6" "$@"; }
+# Hand-built L2 frames (QinQ / MPLS / PPPoE): the QA initramfs ships no
+# 8021q/MPLS/PPPoE kernel module, so the parser's encapsulation coverage is
+# driven by forged Ethernet frames sent raw out the hooked interface (fs-a).
+forge_send() { "$QA" forge-send --iface fs-a --dst "$B_IP" --bind "$A_IP" "$@"; }
 
 # capture a rule id from a staged (non-committing) `ctl add` output
 staged_id() { printf '%s\n' "$1" | sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p'; }
@@ -1170,15 +1174,16 @@ scenario_s30() {
     # probe: all 600 offered packets match the /32 rule, and a reset at
     # the mid-stream commit would leave only the post-commit arrivals
     # counted. The delivery window below is the secondary policer bound,
-    # derived from the token model (take_tokens: burst = one second of the
-    # rate = 100 packets, refills land on whole ktime seconds) instead of
-    # one measured value: round 7 measured 364 delivered on a tree where
-    # the store provably cannot reset an unchanged slot (reset_slots is
-    # empty for a byte-identical republish) and 78bab9c's parse-reject
-    # pass-through is unreachable for well-formed UDP - a guest stall
-    # pushing the send's tail past the third ktime second legitimately
-    # harvests a third 100-packet refill, which the old [230,345] window
-    # (calibrated on a single ~291 measurement) misread as a re-grant.
+    # derived from the fractional-refill model (flowspec-common/src/rate.rs):
+    # the burst is one second of the rate = 100 packets and the refill is now
+    # continuous at 100 packets/s, so the 600-packet, 3 s offer delivers the
+    # burst plus ~100 packets/s against the 200 pps demand, i.e. ~400 from the
+    # [340, 480] band below (the old whole-second model delivered ~300). The
+    # floor sits under the old whole-second delivery; the ceiling stays under
+    # the ~500 a mid-stream re-grant would reach (a fresh 100-packet burst on
+    # top of the steady stream) while leaving room for a scheduling stall.
+    # Matched==600 remains the deterministic reset detector, and S41 is the
+    # controlled bucket-migration test.
     id=$(add_rule '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32}]' '[{"kind":"rate-limit","bytes_per_sec":100000.0}]') || {
         fail "$name" "the agent rejected the regrant rate rule"
         return
@@ -1198,11 +1203,10 @@ scenario_s30() {
     ctl del "$id" >/dev/null 2>&1
     ctl commit >/dev/null 2>&1
 
-    # supply = the burst (100 packets) plus the refills at the 1 s and 2 s
-    # boundaries (~291 measured); a tail stall may also harvest the 3 s
-    # boundary (+100), so the ceiling is the model ceiling (~400), not the
-    # single-measurement +54. A reset would zero Matched alongside the
-    # bucket, so the deterministic detector is the matched check above.
+    # supply = the 100-packet burst plus the continuous 100 packets/s refill
+    # over the ~3 s offer (~400). A reset would zero Matched alongside the
+    # bucket, so the deterministic detector is the matched check above; this
+    # band only catches a re-grant large enough to leave the model ceiling.
     if [ -z "$matched" ]; then
         fail "$name" "no stats row for rule $id (matched unreadable) $(last_recv /tmp/s30.log)"
         return
@@ -1211,10 +1215,10 @@ scenario_s30() {
         fail "$name" "matched=$matched want 600 (the commit reset the rule's counters?) $(last_recv /tmp/s30.log)"
         return
     fi
-    if [ -n "$received" ] && [ "$received" -ge 230 ] && [ "$received" -le 410 ]; then
+    if [ -n "$received" ] && [ "$received" -ge 340 ] && [ "$received" -le 480 ]; then
         pass "$name"
     else
-        fail "$name" "received=$received matched=$matched passed=$passed want received in [230,410] with matched=600 (policer open or counters reset?) $(last_recv /tmp/s30.log)"
+        fail "$name" "received=$received matched=$matched passed=$passed want received in [340,480] with matched=600 (policer open or counters reset?) $(last_recv /tmp/s30.log)"
     fi
 }
 
@@ -1929,5 +1933,163 @@ EOF
         pass "$name"
     else
         fail "$name" "$reason"
+    fi
+}
+
+# --- S40/S41/S43: the Phase 1 data-plane changes that shipped (parser
+# coverage, counter migration, rate refinement). S42 is intentionally absent:
+# the dp-dscp change was rejected at the verifier wall and reverted, so DSCP
+# semantics are unchanged (S5b/S8/S21 cover the existing behaviour) ---
+
+scenario_s40() {
+    name="S40 parser-coverage"
+    # Parser expansion (ac7874e): the version-dispatch resolves QinQ (two VLAN
+    # tags), MPLS unicast (single label, bottom-of-stack set) and PPPoE session
+    # (code 0, PPP proto 0x0021) to the same IP offset+version scalars. Before
+    # the change those ethertypes returned None, so the packet bumped the
+    # global no-match row and bypassed every rule; now each must resolve its
+    # inner IPv4 header, so a dst-prefix discard rule on $B_IP counts every
+    # forged frame as Dropped. The per-rule Dropped counter is the proof: a
+    # parse that failed cannot produce a PacketView, so it can never match the
+    # dst-prefix component.
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    match='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32}]'
+    reason=""
+    for spec in "qinq 7401" "mpls 7402" "pppoe 7403"; do
+        set -- $spec
+        encap=$1
+        port=$2
+        id=$(add_rule "$match" '[{"kind":"discard"}]') || {
+            reason="$reason $encap-rule-rejected"
+            continue
+        }
+        if [ -z "$id" ]; then
+            reason="$reason $encap-rule-not-installed"
+            continue
+        fi
+        if ! forge_send --port "$port" --count 20 --pps 100 --encap "$encap" >/tmp/s40-$encap-send.log 2>&1; then
+            reason="$reason $encap-forge-failed:$(tail -1 /tmp/s40-$encap-send.log)"
+            ctl del "$id" >/dev/null 2>&1
+            ctl commit >/dev/null 2>&1
+            continue
+        fi
+        dropped=$(rule_stat "$id" 5)
+        matched=$(rule_stat "$id" 2)
+        ctl del "$id" >/dev/null 2>&1
+        ctl commit >/dev/null 2>&1
+        [ "$dropped" = 20 ] || reason="$reason $encap-dropped=$dropped-want=20"
+        [ "$matched" = 20 ] || reason="$reason $encap-matched=$matched-want=20"
+    done
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s41() {
+    name="S41 counter-migration"
+    # c5da532: STATS/TOKENS are slot-indexed, so inserting a higher-precedence
+    # rule shifts the target rule to a new slot. The commit must copy the rule's
+    # per-CPU STATS row and TOKENS bucket to the new slot before the ACTIVE
+    # flip: Matched must include the pre-shift packets and the bucket must not
+    # be re-granted to a fresh burst. The policed rule spans /24 so the /32 rule
+    # sorts ahead of it (a longer prefix wins precedence, wire.rs cmp_prefix),
+    # and the ip-protocol udp component keeps the peer's ICMP port-unreachable
+    # replies out of its bucket. The phase-B receiver is started before phase A
+    # so the shift is measured with a minimal quiet gap after the bucket drains
+    # (a long idle refills any bucket to its burst and would mask a re-grant).
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    match_r='[{"type":"dst-prefix","addr":"192.168.100.0","prefix_len":24},{"type":"ip-protocol","op":"eq","value":17}]'
+    match_h='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"ip-protocol","op":"eq","value":17}]'
+    id_r=$(add_rule "$match_r" '[{"kind":"rate-limit-packets","pps":200.0}]') || {
+        fail "$name" "the agent rejected the policed rule"
+        return
+    }
+    if [ -z "$id_r" ]; then
+        fail "$name" "no rule id for the policed rule"
+        return
+    fi
+    recv_in_netns --port 7402 --timeout 6 --expect 200 >/tmp/s41-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    ctl dump >/tmp/s41-before.txt 2>/dev/null
+    slot_before=$(awk -v r="$id_r" '/"rule_id":/ { id = $2; sub(/,.*/, "", id); if (id == r) print n; n += 1 }' /tmp/s41-before.txt)
+    # Phase A drains the 200-packet burst: 1,200 packets at 1,200 pps to an
+    # unlistened port, so the bucket ends in steady state (~0 tokens).
+    send_flow --port 7401 --count 1200 --pps 1200 >/tmp/s41-a.log 2>&1
+    matched_a=$(rule_stat "$id_r" 2)
+    # Insert the higher-precedence rule and publish: the policed rule moves
+    # from slot 0 to slot 1.
+    id_h=$(add_rule "$match_h" '[{"kind":"traffic-action","sample":true,"terminal":true}]') || id_h=""
+    matched_shift=$(rule_stat "$id_r" 2)
+    ctl dump >/tmp/s41-after.txt 2>/dev/null
+    slot_after=$(awk -v r="$id_r" '/"rule_id":/ { id = $2; sub(/,.*/, "", id); if (id == r) print n; n += 1 }' /tmp/s41-after.txt)
+    # Phase B offers 200 packets right after the shift: a carried-over steady
+    # bucket admits only the refill (~200 pps * the 0.2 s offer, plus whatever
+    # refilled in the short gap), while a re-granted bucket admits a fresh
+    # 200-packet burst on top and delivers the whole offer.
+    send_flow --port 7402 --count 200 --pps 1000 >/tmp/s41-b.log 2>&1
+    wait "$recv_pid"
+    delivered=$(sed -n 's/^RECV count=\([0-9][0-9]*\) .*/\1/p' /tmp/s41-recv.log)
+    matched_final=$(rule_stat "$id_r" 2)
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    reason=""
+    [ -n "$id_h" ] || reason="$reason the-higher-precedence-rule-was-rejected"
+    [ "$slot_before" = 0 ] || reason="$reason slot-before=${slot_before:-missing}-want=0"
+    [ "$slot_after" = 1 ] || reason="$reason slot-after=${slot_after:-missing}-want=1"
+    [ "$matched_a" = 1200 ] || reason="$reason matched-before-shift=$matched_a-want=1200"
+    [ "$matched_shift" = "$matched_a" ] || reason="$reason matched-after-shift=$matched_shift-want=$matched_a (the slot move reset the counters?)"
+    [ "$matched_final" = "$((matched_a + 200))" ] || reason="$reason matched-final=$matched_final-want=$((matched_a + 200))"
+    if [ -z "$delivered" ] || [ "$delivered" -lt 1 ] || [ "$delivered" -gt 130 ]; then
+        reason="$reason phase-b-delivered=$delivered-want-in[1,130] (a re-granted burst delivers ~200)"
+    fi
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s43() {
+    name="S43 rate-burst-floor"
+    # Fractional refill (b38fcdf, d50f197) drops the minimum byte burst from
+    # 64 KiB to one 1500-octet frame: a byte-rate bucket is clamped to
+    # max(rate, MIN_BYTE_BURST), so a 2000 B/s rule admits only max(2000,1500) =
+    # 2000 octets of burst (= 2 packets of the 1000-octet cost) and then refills
+    # continuously at 2000 B/s. Over a ~1 s, 100-packet offer at 100 pps the
+    # model therefore admits roughly the 2-packet burst plus ~2 packets of
+    # refill (~4), where the old 64 KiB floor admitted ~65 upfront. The [1, 10]
+    # window is derived from the documented model constants (MIN_BYTE_BURST =
+    # one frame, the 2000 B/s rate, the 1000-octet cost) and stays far under the
+    # ~65 the retired floor would have delivered.
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    id=$(add_rule '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32}]' '[{"kind":"rate-limit","bytes_per_sec":2000.0}]') || {
+        fail "$name" "the agent rejected the burst-floor rate rule"
+        return
+    }
+    if [ -z "$id" ]; then
+        fail "$name" "the agent returned no rule id"
+        return
+    fi
+    recv_in_netns --port 7412 --timeout 4 >/tmp/s43-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 7412 --count 100 --size 1000 --pps 100 >/tmp/s43-send.log 2>&1
+    wait "$recv_pid"
+    received=$(sed -n 's/^RECV count=\([0-9][0-9]*\) .*/\1/p' /tmp/s43-recv.log)
+    dropped=$(rule_stat "$id" 5)
+    ctl del "$id" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    if [ -n "$received" ] && [ "$received" -ge 1 ] && [ "$received" -le 10 ]; then
+        pass "$name"
+    else
+        fail "$name" "received=$received dropped=$dropped want received in [1,10] (the 64 KiB floor would deliver ~65) $(last_recv /tmp/s43-recv.log)"
     fi
 }
