@@ -155,13 +155,25 @@ pub fn begin<P: PktIo>(io: &P) -> bool {
 /// `Keep` after the walk — the caller tail-calls the next tier in that case
 /// (it owns the raw context the tail call needs), and otherwise applies the
 /// pending mark and maps the verdict from the scratch.
-pub fn tier_walk<P: PktIo>(io: &P, tier: u32) -> bool {
+/// The result of one tier's walk: `BeginFailed` means the parse rejected
+/// the packet and the scratch was never written (the caller must pass the
+/// packet unfiltered and skip the finish/verdict — the scratch still holds
+/// the previous packet's state on this CPU), `Stopped` means a rule in this
+/// tier stopped the scan (the collected state applies), `Keep` means the
+/// walk reached the tier's end with no stop (the caller continues the chain).
+pub enum TierOutcome {
+    BeginFailed,
+    Stopped,
+    Keep,
+}
+
+pub fn tier_walk<P: PktIo>(io: &P, tier: u32) -> TierOutcome {
     if tier == 0 && !begin(io) {
-        return false;
+        return TierOutcome::BeginFailed;
     }
     let first = tier * TIER_SLOTS as u32;
     let Some(state_ptr) = STATE.get_ptr_mut(0) else {
-        return false;
+        return TierOutcome::BeginFailed;
     };
     // SAFETY: the slot belongs to the current CPU and XDP/TC programs do not
     // preempt each other on the same CPU.
@@ -178,7 +190,11 @@ pub fn tier_walk<P: PktIo>(io: &P, tier: u32) -> bool {
             bpf_loop(TIER_SLOTS, scan_cb as *mut c_void, core::ptr::null_mut(), 0);
         }
     }
-    state.stop == Stop::Keep
+    if state.stop == Stop::Keep {
+        TierOutcome::Keep
+    } else {
+        TierOutcome::Stopped
+    }
 }
 
 /// Applies the pending mark after the walk, where the packet context is
