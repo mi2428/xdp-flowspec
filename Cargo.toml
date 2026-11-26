@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/flowspec-common", "crates/flowspec-ebpf", "crates/flowspec-agent", "crates/flowspec-ctl", "crates/flowspec-gobgp", "crates/flowspec-qa"]
+members = ["crates/flowspec-common", "crates/flowspec-ebpf", "crates/flowspec-agent", "crates/flowspec-ctl", "crates/flowspec-gobgp", "crates/flowspec-qa", "crates/flowspec-metrics"]
 resolver = "2"
 
 [profile.release]
