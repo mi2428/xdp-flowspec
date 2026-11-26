@@ -1,6 +1,6 @@
 use aya_ebpf::{
     macros::map,
-    maps::{Array, HashMap, PerCpuArray, ProgramArray},
+    maps::{Array, HashMap, LpmTrie, PerCpuArray, ProgramArray},
 };
 use flowspec_common::fib::{FsRuleEntry, StatsKind, MAX_RULES, TIER_COUNT};
 
@@ -57,6 +57,78 @@ pub static TIERS_XDP: ProgramArray = ProgramArray::with_max_entries(TIER_COUNT a
 #[map]
 pub static TIERS_TC: ProgramArray = ProgramArray::with_max_entries(TIER_COUNT as u32, 0);
 
+// The containment decomposition spike, candidate E' of
+// `.omo/study-050/candidate-e-design.md`: generation A only. The B-side
+// mirrors every map here and the control-plane population lands with Phase
+// 1; the probe ladder measures verifier cost, which does not depend on map
+// contents (§3.4), so one generation answers the spike's question.
+
+// One cap over the candidate list as a whole, and one over the parent
+// chain: a packet past either takes the whole-or-nothing fallback into the
+// shipped tier chain (§2.1).
+pub const MAX_CANDIDATES: u32 = 64;
+
+pub const MAX_DEPTH: u32 = 8;
+
+/// One bucket: the contiguous run of the family-major sorted table whose
+/// rules share one type-1 `(len, offset, pattern)` component (§1.5, C1).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Bucket {
+    /// First slot of the run; ascending slot ids from here are the run's
+    /// rules in rank order.
+    pub first: u32,
+    /// Number of slots in the run.
+    pub count: u32,
+    /// Bucket id of the longest proper containing prefix, plus one, so 0
+    /// ends the chain and bucket id 0 stays usable (C3).
+    pub parent_plus1: u32,
+    /// Longest containing chain length, for the operator-facing readout.
+    pub depth: u32,
+}
+
+/// One generation's family boundaries (§3.4 step 1): each family occupies
+/// `[family_start, family_end)`, and `always_start` is where its always
+/// suffix — the rules the trie never holds — begins (§1.6).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ContainCfg {
+    pub v4_family_start: u32,
+    pub v4_family_end: u32,
+    pub v4_always_start: u32,
+    pub v6_family_start: u32,
+    pub v6_family_end: u32,
+    pub v6_always_start: u32,
+}
+
+// Two tries, not one: a v4 `/0` node in a 16-octet-key trie matches every v6
+// lookup, so a shared tree would leak the wrong family's bucket into the
+// chain and break C3 (§3.2).
+#[map]
+pub static LPM4A: LpmTrie<[u8; 4], u32> = LpmTrie::with_max_entries(RULE_SLOTS, 0);
+
+#[map]
+pub static LPM6A: LpmTrie<[u8; 16], u32> = LpmTrie::with_max_entries(RULE_SLOTS, 0);
+
+#[map]
+pub static BUCKETSA: Array<Bucket> = Array::with_max_entries(RULE_SLOTS, 0);
+
+#[map]
+pub static CONTAIN_CFG: Array<ContainCfg> = Array::with_max_entries(2, 0);
+
+// The packet's candidate slot ids, rebuilt inside the packet's own softirq
+// context: per CPU rather than per generation, like STATE.
+#[map]
+pub static CAND: PerCpuArray<u32> = PerCpuArray::with_max_entries(MAX_CANDIDATES, 0);
+
+// CONTAIN_STATS rows, read by QA and by the operator.
+pub const CONTAIN_CAPPED: u32 = 0;
+pub const CONTAIN_FALLBACKS: u32 = 1;
+pub const CONTAIN_CANDIDATES: u32 = 2;
+
+#[map]
+pub static CONTAIN_STATS: PerCpuArray<u64> = PerCpuArray::with_max_entries(3, 0);
+
 pub fn active_generation() -> u32 {
     ACTIVE.get(0).copied().unwrap_or(0)
 }
@@ -89,6 +161,18 @@ pub fn bump(rule_id: u32, kind: StatsKind) {
 
 pub fn bump_global(kind: StatsKind) {
     bump_at(GLOBAL_STATS_BASE + u32::from(kind.as_u8()));
+}
+
+/// Advances one `CONTAIN_STATS` row on the current CPU by `value`: the rows
+/// count capped walks, fallbacks and the candidate total that produced them.
+pub fn contain_add(row: u32, value: u64) {
+    if let Some(counter) = CONTAIN_STATS.get_ptr_mut(row) {
+        // SAFETY: the slot belongs to the current CPU and XDP/TC programs do
+        // not preempt each other on the same CPU.
+        unsafe {
+            *counter = (*counter).wrapping_add(value);
+        }
+    }
 }
 
 fn bump_at(index: u32) {

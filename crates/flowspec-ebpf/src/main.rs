@@ -905,7 +905,9 @@ pub extern "C" fn flowspec_tc_tier15(ctx: *mut aya_ebpf::bindings::__sk_buff) ->
     }
 }
 
-fn map_xdp_i32(verdict: Verdict) -> i32 {
+// The XDP verdict mapping, shared by the shipped entries and the
+// containment probes (a probe measures the same verdict path it measures).
+pub(crate) fn map_xdp_i32(verdict: Verdict) -> i32 {
     match verdict {
         Verdict::Pass => xdp_action::XDP_PASS as i32,
         Verdict::Drop => xdp_action::XDP_DROP as i32,
