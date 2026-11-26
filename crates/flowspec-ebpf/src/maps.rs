@@ -60,7 +60,7 @@ pub static TIERS_TC: ProgramArray = ProgramArray::with_max_entries(TIER_COUNT as
 // The containment decomposition spike, candidate E' of
 // `.omo/study-050/candidate-e-design.md`: generation A only. The B-side
 // mirrors every map here and the control-plane population lands with Phase
-// 1; the probe ladder measures verifier cost, which does not depend on map
+// 1; the probe measures verifier cost, which does not depend on map
 // contents (§3.4), so one generation answers the spike's question.
 
 // One cap over the candidate list as a whole, and one over the parent
@@ -115,11 +115,6 @@ pub static BUCKETSA: Array<Bucket> = Array::with_max_entries(RULE_SLOTS, 0);
 
 #[map]
 pub static CONTAIN_CFG: Array<ContainCfg> = Array::with_max_entries(2, 0);
-
-// The packet's candidate slot ids, rebuilt inside the packet's own softirq
-// context: per CPU rather than per generation, like STATE.
-#[map]
-pub static CAND: PerCpuArray<u32> = PerCpuArray::with_max_entries(MAX_CANDIDATES, 0);
 
 // CONTAIN_STATS rows, read by QA and by the operator.
 pub const CONTAIN_CAPPED: u32 = 0;
