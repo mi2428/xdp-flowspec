@@ -331,10 +331,6 @@ scenario_s12() {
     # a prefix slot plus four pairs exceeds the flattened-slot budget
     ctl add --match '[{"type":"dst-prefix","addr":"192.0.2.0","prefix_len":24},{"type":"port","pairs":[{"op":"eq","value":1},{"op":"eq","value":2},{"op":"eq","value":3},{"op":"eq","value":4}]}]' \
         --action '[{"kind":"discard"}]' >/tmp/s12-5.log 2>&1 && reason="$reason five-slots-accepted"
-    # a third staged rule exceeds the rule-table budget
-    ctl add --match '[{"type":"dst-prefix","addr":"192.0.2.1","prefix_len":32}]' --action '[{"kind":"discard"}]' >/dev/null 2>&1
-    ctl add --match '[{"type":"dst-prefix","addr":"192.0.2.2","prefix_len":32}]' --action '[{"kind":"discard"}]' >/dev/null 2>&1
-    ctl add --match '[{"type":"dst-prefix","addr":"192.0.2.3","prefix_len":32}]' --action '[{"kind":"discard"}]' >/tmp/s12-6.log 2>&1 && reason="$reason third-rule-accepted"
     # a redirect action without an ifindex cannot resolve
     ctl add --match '[{"type":"dst-prefix","addr":"192.0.2.4","prefix_len":32}]' \
         --action '[{"kind":"redirect","redirect_id":1}]' >/tmp/s12-7.log 2>&1 && reason="$reason ifindexless-redirect-accepted"
@@ -343,8 +339,14 @@ scenario_s12() {
         --action '[{"kind":"mark","dscp":64}]' >/tmp/s12-8.log 2>&1 && reason="$reason dscp-64-accepted"
     # a component-less rule would match every packet
     ctl add --match '[]' --action '[{"kind":"discard"}]' >/tmp/s12-9.log 2>&1 && reason="$reason empty-match-accepted"
-    # the flow label is IPv6-only (RFC 8956 §3.7)
-    ctl add --match '[{"type":"flow-label","op":"eq","value":5}]' --action '[{"kind":"discard"}]' >/tmp/s12-10.log 2>&1 && reason="$reason v4-flow-label-accepted"
+    # The flow label is IPv6-only (RFC 8956 §3.7), but the family must be
+    # pinned to ipv4 for that rule to be rejected: detect_family
+    # (crates/flowspec-agent/src/convert/mod.rs) infers IPv6 from a
+    # flow-label component, so without --family this same rule installs as a
+    # legitimate IPv6 rule and the rejection never runs (the sub-test used to
+    # fail against the correct inference). With --family ipv4,
+    # validate_type_family (convert/component.rs) refuses it.
+    ctl add --family ipv4 --match '[{"type":"flow-label","op":"eq","value":5}]' --action '[{"kind":"discard"}]' >/tmp/s12-10.log 2>&1 && reason="$reason v4-flow-label-accepted"
     # a rate below 1 B/s decodes to discard on the data plane and is refused
     ctl add --match '[{"type":"dst-prefix","addr":"192.0.2.6","prefix_len":32}]' \
         --action '[{"kind":"rate-limit","bytes_per_sec":0.5}]' >/tmp/s12-11.log 2>&1 && reason="$reason sub-byte-rate-accepted"
@@ -1218,6 +1220,151 @@ scenario_s31() {
     [ "$injected" -eq 0 ] || reason="$reason inject-failed:$(tail -1 /tmp/s31-inject.log)"
     [ "$shown" = yes ] || reason="$reason adapter-never-installed:$(tail -1 /tmp/s31-adapter.log)"
     [ "$delivered" = ok ] || reason="$reason discard-not-applied:$(last_recv /tmp/s31-recv.log)"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s32() {
+    name="S32 rule-capacity"
+    # Capacity regression (MAX_RULES=64, flowspec-common/src/fib.rs): the
+    # chunk chain scans the table two rules at a time, so all 64 slots must
+    # install, match independently and keep their per-rule counters apart.
+    # dst-port 2000/2021/2042/2063 put the targeted rules in slots 0, 21, 42
+    # and 63 — the first chunk, two middle chunks and the final chunk — so a
+    # dropped tail call or a slot alias shows as a short sample on a targeted
+    # rule or a non-zero sample on an untargeted one. The sample action
+    # passes traffic (RFC 8955 §7.5), so the receiver proves the matched flow
+    # is still delivered.
+    send_n=25
+    staged=0
+    ids=""
+    t0=""
+    t21=""
+    t42=""
+    t63=""
+    i=0
+    while [ "$i" -lt 64 ]; do
+        port=$((2000 + i))
+        match='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":'"$port"'}]'
+        id=$(ctl add --match "$match" --action '[{"kind":"traffic-action","sample":true}]' 2>/dev/null |
+            sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+        if [ -z "$id" ]; then
+            fail "$name" "the agent rejected capacity rule $i (dst-port $port)"
+            ctl flush >/dev/null 2>&1
+            ctl commit >/dev/null 2>&1
+            return
+        fi
+        staged=$((staged + 1))
+        ids="$ids $id"
+        case "$i" in
+        0) t0=$id ;;
+        21) t21=$id ;;
+        42) t42=$id ;;
+        63) t63=$id ;;
+        esac
+        i=$((i + 1))
+    done
+    ctl commit >/dev/null 2>&1
+    installed=$(dump_count)
+
+    recv_in_netns --port 2000 --timeout 5 --expect "$send_n" >/tmp/s32-recv-2000.log 2>&1 &
+    recv0=$!
+    recv_in_netns --port 2021 --timeout 5 --expect "$send_n" >/tmp/s32-recv-2021.log 2>&1 &
+    recv21=$!
+    recv_in_netns --port 2042 --timeout 5 --expect "$send_n" >/tmp/s32-recv-2042.log 2>&1 &
+    recv42=$!
+    recv_in_netns --port 2063 --timeout 5 --expect "$send_n" >/tmp/s32-recv-2063.log 2>&1 &
+    recv63=$!
+    sleep 1
+    send_flow --port 2000 --count "$send_n" >/tmp/s32-send-2000.log 2>&1
+    send_flow --port 2021 --count "$send_n" >/tmp/s32-send-2021.log 2>&1
+    send_flow --port 2042 --count "$send_n" >/tmp/s32-send-2042.log 2>&1
+    send_flow --port 2063 --count "$send_n" >/tmp/s32-send-2063.log 2>&1
+    if wait "$recv0"; then d0=ok; else d0=bad; fi
+    if wait "$recv21"; then d21=ok; else d21=bad; fi
+    if wait "$recv42"; then d42=ok; else d42=bad; fi
+    if wait "$recv63"; then d63=ok; else d63=bad; fi
+
+    s0=$(rule_stat "$t0" 4)
+    s21=$(rule_stat "$t21" 4)
+    s42=$(rule_stat "$t42" 4)
+    s63=$(rule_stat "$t63" 4)
+    orphans=""
+    for id in $ids; do
+        case "$id" in
+        "$t0" | "$t21" | "$t42" | "$t63") continue ;;
+        esac
+        s=$(rule_stat "$id" 4)
+        [ "$s" = 0 ] || orphans="$orphans rule-$id-sampled=$s"
+    done
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    reason=""
+    [ "$staged" -eq 64 ] || reason="$reason staged=$staged"
+    [ "$installed" = 64 ] || reason="$reason installed=$installed"
+    [ "$d0" = ok ] || reason="$reason port-2000-lost:$(last_recv /tmp/s32-recv-2000.log)"
+    [ "$d21" = ok ] || reason="$reason port-2021-lost:$(last_recv /tmp/s32-recv-2021.log)"
+    [ "$d42" = ok ] || reason="$reason port-2042-lost:$(last_recv /tmp/s32-recv-2042.log)"
+    [ "$d63" = ok ] || reason="$reason port-2063-lost:$(last_recv /tmp/s32-recv-2063.log)"
+    [ "$s0" = "$send_n" ] || reason="$reason slot0-sampled=$s0 want=$send_n"
+    [ "$s21" = "$send_n" ] || reason="$reason slot21-sampled=$s21 want=$send_n"
+    [ "$s42" = "$send_n" ] || reason="$reason slot42-sampled=$s42 want=$send_n"
+    [ "$s63" = "$send_n" ] || reason="$reason slot63-sampled=$s63 want=$send_n"
+    [ -z "$orphans" ] || reason="$reason untargeted-sampled:$orphans"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s33() {
+    name="S33 rule-table-full"
+    # Capacity boundary: with MAX_RULES (64 slots, flowspec-common/src/fib.rs)
+    # rules staged, the store's add path refuses the next one with
+    # StoreError::TableFull. The CLI renders that on stderr as
+    # "error: rule_table_full: the rule table already holds 64 rules"
+    # (flowspec-common/src/proto.rs Response::err plus the ctl error_line
+    # renderer) and exits non-zero, so both the code and the Display text are
+    # the observable. The 65th rule is valid and not a duplicate on purpose:
+    # the store validates a rule and rejects duplicates before it checks the
+    # table, so anything else would make invalid_rule fire first.
+    i=0
+    while [ "$i" -lt 64 ]; do
+        port=$((2100 + i))
+        match='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":'"$port"'}]'
+        id=$(ctl add --match "$match" --action '[{"kind":"discard"}]' 2>/dev/null |
+            sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+        if [ -z "$id" ]; then
+            fail "$name" "the agent rejected fill rule $i (dst-port $port)"
+            ctl flush >/dev/null 2>&1
+            ctl commit >/dev/null 2>&1
+            return
+        fi
+        i=$((i + 1))
+    done
+    ctl commit >/dev/null 2>&1
+    installed=$(dump_count)
+    ctl add --match '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":2164}]' \
+        --action '[{"kind":"discard"}]' >/tmp/s33-65.log 2>&1
+    status=$?
+    overflow=$(cat /tmp/s33-65.log 2>/dev/null)
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    empty=$(dump_count)
+
+    reason=""
+    [ "$installed" = 64 ] || reason="$reason installed=$installed"
+    [ "$status" -ne 0 ] || reason="$reason the-65th-rule-was-accepted"
+    case "$overflow" in
+    *"error: rule_table_full: the rule table already holds 64 rules"*) ;;
+    *) reason="$reason table-full-error-missing:[$overflow]" ;;
+    esac
+    [ "$empty" = 0 ] || reason="$reason dump-after-flush=$empty"
     if [ -z "$reason" ]; then
         pass "$name"
     else
