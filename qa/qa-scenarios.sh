@@ -1191,7 +1191,7 @@ scenario_s30() {
     recv_in_netns --port 7354 --timeout 6 --expect 600 >/tmp/s30.log 2>&1 &
     recv_pid=$!
     sleep 1
-    send_flow --port 7354 --count 600 --size 1000 --pps 200 >/tmp/s30-send.log 2>&1 &
+    send_flow --cpu 1 --port 7354 --count 600 --size 1000 --pps 200 >/tmp/s30-send.log 2>&1 &
     send_pid=$!
     sleep 2
     ctl commit >/dev/null 2>&1
@@ -2040,7 +2040,7 @@ scenario_s41() {
     sleep 1
     # Phase A drains the 200-packet burst: 1,200 packets at 1,200 pps to an
     # unlistened port, so the bucket ends in steady state (~0 tokens).
-    send_flow --port 7401 --count 1200 --pps 1200 >/tmp/s41-a.log 2>&1
+    send_flow --cpu 1 --port 7401 --count 1200 --pps 1200 >/tmp/s41-a.log 2>&1
     matched_a=$(rule_stat "$id_r" 2)
     # Insert the higher-precedence rule and publish: the policed rule moves
     # from slot 0 to slot 1.
@@ -2052,7 +2052,7 @@ scenario_s41() {
     # fresh 200-packet burst and delivers the whole offer. No console I/O in
     # this gap - the post-shift layout is dumped after phase B instead (the
     # layout persists).
-    send_flow --port 7402 --count 200 --pps 1000 >/tmp/s41-b.log 2>&1
+    send_flow --cpu 1 --port 7402 --count 200 --pps 1000 >/tmp/s41-b.log 2>&1
     wait "$recv_pid"
     delivered=$(sed -n 's/^RECV count=\([0-9][0-9]*\) .*/\1/p' /tmp/s41-recv.log)
     matched_final=$(rule_stat "$id_r" 2)
@@ -2103,7 +2103,7 @@ scenario_s43() {
     recv_in_netns --port 7412 --timeout 4 >/tmp/s43-recv.log 2>&1 &
     recv_pid=$!
     sleep 1
-    send_flow --port 7412 --count 100 --size 1000 --pps 100 >/tmp/s43-send.log 2>&1
+    send_flow --cpu 1 --port 7412 --count 100 --size 1000 --pps 100 >/tmp/s43-send.log 2>&1
     wait "$recv_pid"
     received=$(sed -n 's/^RECV count=\([0-9][0-9]*\) .*/\1/p' /tmp/s43-recv.log)
     dropped=$(rule_stat "$id" 5)

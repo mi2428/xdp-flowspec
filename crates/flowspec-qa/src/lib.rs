@@ -100,6 +100,10 @@ pub struct SendArgs {
     /// Source address; defaults to the wildcard address of the destination family.
     #[arg(long, value_name = "IP")]
     pub bind: Option<IpAddr>,
+    /// Pin the sending thread to this guest CPU, so a per-CPU policer sees one
+    /// bucket instead of an unmigrated fresh grant on every scheduler hop.
+    #[arg(long, value_name = "N")]
+    pub cpu: Option<usize>,
 }
 
 #[derive(Debug, Args)]
@@ -267,6 +271,10 @@ pub struct ForgeSendArgs {
     /// Encapsulation to wrap the inner datagram in.
     #[arg(long, value_enum, value_name = "KIND")]
     pub encap: Encap,
+    /// Pin the sending thread to this guest CPU, so a per-CPU policer sees one
+    /// bucket instead of an unmigrated fresh grant on every scheduler hop.
+    #[arg(long, value_name = "N")]
+    pub cpu: Option<usize>,
 }
 
 #[derive(Debug, Args)]

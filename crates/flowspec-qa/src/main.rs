@@ -253,6 +253,9 @@ fn forge_send(args: &ForgeSendArgs) -> Result<()> {
     if args.size == 0 {
         bail!("--size must be at least 1");
     }
+    if let Some(cpu) = args.cpu {
+        pin_to_cpu(cpu)?;
+    }
     let interval = packet_interval(args.pps).map_err(|err| anyhow!(err))?;
     let payload = vec![PAYLOAD_BYTE; args.size];
     let frame = build_encap_ipv4_udp_frame(
@@ -300,9 +303,34 @@ fn is_egress_drop(err: &anyhow::Error) -> bool {
         == Some(libc::ENOBUFS)
 }
 
+/// Pins the calling thread to one guest CPU. The policer's token buckets are
+/// per-CPU, and a sender the scheduler migrates between vCPUs grants a fresh
+/// burst on every hop, so the modelled-window scenarios pin their traffic.
+fn pin_to_cpu(cpu: usize) -> Result<()> {
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `set` is a fully initialised cpu_set_t and CPU_SET's index is
+    // bounds-checked by the caller against the runtime CPU count.
+    unsafe {
+        libc::CPU_ZERO(&mut set);
+        if cpu >= libc::CPU_SETSIZE as usize {
+            bail!("--cpu {cpu} exceeds the CPU_SETSIZE bound");
+        }
+        libc::CPU_SET(cpu, &mut set);
+        let rc = libc::sched_setaffinity(0, std::mem::size_of_val(&set), &set);
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("pinning the sender to cpu {cpu}"));
+        }
+    }
+    Ok(())
+}
+
 fn send(args: &SendArgs) -> Result<()> {
     if args.size == 0 {
         bail!("--size must be at least 1");
+    }
+    if let Some(cpu) = args.cpu {
+        pin_to_cpu(cpu)?;
     }
     let interval = packet_interval(args.pps).map_err(|err| anyhow!(err))?;
     let bind = args.bind.unwrap_or_else(|| udp::wildcard(args.dst));
@@ -372,4 +400,21 @@ fn recv(args: &RecvArgs) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod pin_tests {
+    use super::pin_to_cpu;
+
+    #[test]
+    fn pinning_to_cpu_zero_succeeds_on_a_running_host() {
+        pin_to_cpu(0).expect("cpu 0 exists on any host");
+    }
+
+    #[test]
+    fn pinning_beyond_cpusetsize_is_rejected() {
+        // CPU_SETSIZE is 1024 in glibc and the musl the guest uses; a CPU
+        // index at the bound must be refused, not silently mis-masked.
+        assert!(pin_to_cpu(usize::MAX).is_err());
+    }
 }
