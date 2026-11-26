@@ -131,11 +131,12 @@ A learned action the adapter cannot represent (for example `traffic-rate-packets
 
 ## Capacity and Boundaries
 
-The rule table holds 2 rule slots, and a rule may use up to 4 flattened match slots (component types plus their {op, value} pairs).
-The data plane evaluates rules with a linear scan whose explored state must fit the BPF verifier's budgets (1M instructions, 512 bytes of call-chained stack); both numbers cap how far the scan can grow, and a rule needing more match slots fails at install time with an error instead of silently matching less.
-Scaling through a prefilter, chunked tables, or tail-call chains is future work.
+The rule table holds 64 rule slots.
+The data plane scans it through a chunked `bpf_tail_call` chain: 32 chunk programs, each evaluating 2 rules, so every chunk program is verified on its own — roughly 2k processed instructions per chunk against the verifier's 1M-instruction budget — and the rule count scales with the map instead of the single-program budget.
+One packet crosses at most 31 tail calls (entry to chunk 1, then chunk to chunk), inside the kernel's `MAX_TAIL_CALL_CNT` limit of 33.
+A rule may use up to 4 flattened match slots (component types plus their {op, value} pairs) and 4 actions; a rule needing more fails at install time with an error instead of silently matching less.
 
-Further boundaries, each rooted in the same verifier budgets or in the BGP-speaker split of responsibilities.
+Further boundaries, each rooted in the bounds above or in the BGP-speaker split of responsibilities.
 
 > [!CAUTION]
 > Packets the parser does not model — three or more VLAN tags, MPLS, PPPoE — pass unfiltered: the data plane cannot classify them, so they bypass FlowSpec policy rather than being dropped.
@@ -167,7 +168,7 @@ bash qa/vm.sh
 ```
 
 This builds release binaries, packs a custom initramfs, and boots a `qemu-system-aarch64` VM (KVM when available, TCG otherwise; `KERNEL=...` overrides the kernel, `QA_TIMEOUT=...` the timeout).
-The agent runs as root on a veth topology whose peer sits in a separate network namespace, so traffic actually crosses the hooked interface, and the scenario driver exercises every RFC 8955 and RFC 8956 match type and action over the wire — one scenario per behavior, S3 through S31.
+The agent runs as root on a veth topology whose peer sits in a separate network namespace, so traffic actually crosses the hooked interface, and the scenario driver exercises every RFC 8955 and RFC 8956 match type and action over the wire — one scenario per behavior, S3 through S33 (S32 fills all 64 slots and checks per-rule stats isolation across the chain, S33 checks that the 65th add is refused with `rule_table_full`).
 Each scenario's premise and its RFC reference are documented next to its implementation in [`qa/qa-scenarios.sh`](qa/qa-scenarios.sh).
 
 The harness prints one `SCENARIO <name> PASS/FAIL` line per scenario and a final `QA_RESULT pass=N fail=M`; the guest's ELF identity (`FLOWSPEC_ELF_MD5`) must match the host build or the round fails even when every scenario passes.
