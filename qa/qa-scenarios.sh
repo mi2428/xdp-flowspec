@@ -1341,8 +1341,8 @@ scenario_s34() {
     # 16-tier walk over all 16,384 slots. The receiver counts what the walk
     # delivered over a fixed 5 s window, so the sustained packet rate the
     # README cites is a measured number, not a derivation. The floor is
-    # deliberately loose (the walk is 16x the 0.3.0 walk, measured near 500
-    # pps under KVM, and TCG fallback must still pass).
+    # deliberately loose (the walk spans 16 tiers — 16x the 0.3.0 walk — and
+    # TCG fallback must still pass).
     i=0
     while [ "$i" -lt 16383 ]; do
         port=$((2000 + i))

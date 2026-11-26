@@ -11,7 +11,6 @@ use crate::maps::{TIERS_TC, TIERS_XDP};
 use aya_ebpf::{
     bindings::{xdp_action, TC_ACT_OK, TC_ACT_SHOT},
     helpers::{bpf_redirect, bpf_redirect_neigh},
-    macros::classifier,
     programs::{TcContext, XdpContext},
 };
 use engine::Verdict;
@@ -36,15 +35,25 @@ pub extern "C" fn flowspec_xdp(ctx: *mut aya_ebpf::bindings::xdp_md) -> i32 {
 #[inline(never)]
 pub extern "C" fn flowspec_xdp_tier00(ctx: *mut aya_ebpf::bindings::xdp_md) -> i32 {
     let packet = XdpPacket::new(&XdpContext::new(ctx));
-    if engine::tier_walk(&packet, 0) {
-        // SAFETY: a tail call never returns on success; on failure control
-        // falls through and this tier's collected state still applies.
-        unsafe {
-            let _ = TIERS_XDP.tail_call(&XdpContext::new(ctx), 1);
+    match engine::tier_walk(&packet, 0) {
+        engine::TierOutcome::Keep => {
+            // SAFETY: a tail call never returns on success; on failure control
+            // falls through and this tier's collected state still applies.
+            unsafe {
+                let _ = TIERS_XDP.tail_call(&XdpContext::new(ctx), 1);
+            }
+            engine::finish(&packet);
+            map_xdp_i32(engine::hook_verdict())
         }
+        // A rule in this tier stopped the scan: the collected state applies.
+        engine::TierOutcome::Stopped => {
+            engine::finish(&packet);
+            map_xdp_i32(engine::hook_verdict())
+        }
+        // The parse rejected the packet and the scratch was never written:
+        // pass unfiltered without consulting the previous packet's state.
+        engine::TierOutcome::BeginFailed => xdp_action::XDP_PASS as i32,
     }
-    engine::finish(&packet);
-    map_xdp_i32(engine::hook_verdict())
 }
 
 #[unsafe(no_mangle)]
@@ -57,14 +66,24 @@ pub extern "C" fn flowspec_tc_tier00(ctx: *mut aya_ebpf::bindings::__sk_buff) ->
         core::ptr::NonNull::new_unchecked(ctx)
     });
     let packet = TcPacket::new(&tc_ctx);
-    if engine::tier_walk(&packet, 0) {
-        // SAFETY: as in the XDP tier.
-        unsafe {
-            let _ = TIERS_TC.tail_call(&tc_ctx, 1);
+    match engine::tier_walk(&packet, 0) {
+        engine::TierOutcome::Keep => {
+            // SAFETY: as in the XDP tier.
+            unsafe {
+                let _ = TIERS_TC.tail_call(&tc_ctx, 1);
+            }
+            engine::finish(&packet);
+            map_classifier(engine::hook_verdict())
         }
+        // A rule in this tier stopped the scan: the collected state applies.
+        engine::TierOutcome::Stopped => {
+            engine::finish(&packet);
+            map_classifier(engine::hook_verdict())
+        }
+        // The parse rejected the packet and the scratch was never written:
+        // pass unfiltered without consulting the previous packet's state.
+        engine::TierOutcome::BeginFailed => TC_ACT_OK,
     }
-    engine::finish(&packet);
-    map_classifier(engine::hook_verdict())
 }
 
 #[unsafe(no_mangle)]
@@ -72,15 +91,25 @@ pub extern "C" fn flowspec_tc_tier00(ctx: *mut aya_ebpf::bindings::__sk_buff) ->
 #[inline(never)]
 pub extern "C" fn flowspec_xdp_tier01(ctx: *mut aya_ebpf::bindings::xdp_md) -> i32 {
     let packet = XdpPacket::new(&XdpContext::new(ctx));
-    if engine::tier_walk(&packet, 1) {
-        // SAFETY: a tail call never returns on success; on failure control
-        // falls through and this tier's collected state still applies.
-        unsafe {
-            let _ = TIERS_XDP.tail_call(&XdpContext::new(ctx), 2);
+    match engine::tier_walk(&packet, 1) {
+        engine::TierOutcome::Keep => {
+            // SAFETY: a tail call never returns on success; on failure control
+            // falls through and this tier's collected state still applies.
+            unsafe {
+                let _ = TIERS_XDP.tail_call(&XdpContext::new(ctx), 2);
+            }
+            engine::finish(&packet);
+            map_xdp_i32(engine::hook_verdict())
         }
+        // A rule in this tier stopped the scan: the collected state applies.
+        engine::TierOutcome::Stopped => {
+            engine::finish(&packet);
+            map_xdp_i32(engine::hook_verdict())
+        }
+        // The parse rejected the packet and the scratch was never written:
+        // pass unfiltered without consulting the previous packet's state.
+        engine::TierOutcome::BeginFailed => xdp_action::XDP_PASS as i32,
     }
-    engine::finish(&packet);
-    map_xdp_i32(engine::hook_verdict())
 }
 
 #[unsafe(no_mangle)]
@@ -93,14 +122,24 @@ pub extern "C" fn flowspec_tc_tier01(ctx: *mut aya_ebpf::bindings::__sk_buff) ->
         core::ptr::NonNull::new_unchecked(ctx)
     });
     let packet = TcPacket::new(&tc_ctx);
-    if engine::tier_walk(&packet, 1) {
-        // SAFETY: as in the XDP tier.
-        unsafe {
-            let _ = TIERS_TC.tail_call(&tc_ctx, 2);
+    match engine::tier_walk(&packet, 1) {
+        engine::TierOutcome::Keep => {
+            // SAFETY: as in the XDP tier.
+            unsafe {
+                let _ = TIERS_TC.tail_call(&tc_ctx, 2);
+            }
+            engine::finish(&packet);
+            map_classifier(engine::hook_verdict())
         }
+        // A rule in this tier stopped the scan: the collected state applies.
+        engine::TierOutcome::Stopped => {
+            engine::finish(&packet);
+            map_classifier(engine::hook_verdict())
+        }
+        // The parse rejected the packet and the scratch was never written:
+        // pass unfiltered without consulting the previous packet's state.
+        engine::TierOutcome::BeginFailed => TC_ACT_OK,
     }
-    engine::finish(&packet);
-    map_classifier(engine::hook_verdict())
 }
 
 #[unsafe(no_mangle)]
@@ -108,15 +147,25 @@ pub extern "C" fn flowspec_tc_tier01(ctx: *mut aya_ebpf::bindings::__sk_buff) ->
 #[inline(never)]
 pub extern "C" fn flowspec_xdp_tier02(ctx: *mut aya_ebpf::bindings::xdp_md) -> i32 {
     let packet = XdpPacket::new(&XdpContext::new(ctx));
-    if engine::tier_walk(&packet, 2) {
-        // SAFETY: a tail call never returns on success; on failure control
-        // falls through and this tier's collected state still applies.
-        unsafe {
-            let _ = TIERS_XDP.tail_call(&XdpContext::new(ctx), 3);
+    match engine::tier_walk(&packet, 2) {
+        engine::TierOutcome::Keep => {
+            // SAFETY: a tail call never returns on success; on failure control
+            // falls through and this tier's collected state still applies.
+            unsafe {
+                let _ = TIERS_XDP.tail_call(&XdpContext::new(ctx), 3);
+            }
+            engine::finish(&packet);
+            map_xdp_i32(engine::hook_verdict())
         }
+        // A rule in this tier stopped the scan: the collected state applies.
+        engine::TierOutcome::Stopped => {
+            engine::finish(&packet);
+            map_xdp_i32(engine::hook_verdict())
+        }
+        // The parse rejected the packet and the scratch was never written:
+        // pass unfiltered without consulting the previous packet's state.
+        engine::TierOutcome::BeginFailed => xdp_action::XDP_PASS as i32,
     }
-    engine::finish(&packet);
-    map_xdp_i32(engine::hook_verdict())
 }
 
 #[unsafe(no_mangle)]
@@ -129,14 +178,24 @@ pub extern "C" fn flowspec_tc_tier02(ctx: *mut aya_ebpf::bindings::__sk_buff) ->
         core::ptr::NonNull::new_unchecked(ctx)
     });
     let packet = TcPacket::new(&tc_ctx);
-    if engine::tier_walk(&packet, 2) {
-        // SAFETY: as in the XDP tier.
-        unsafe {
-            let _ = TIERS_TC.tail_call(&tc_ctx, 3);
+    match engine::tier_walk(&packet, 2) {
+        engine::TierOutcome::Keep => {
+            // SAFETY: as in the XDP tier.
+            unsafe {
+                let _ = TIERS_TC.tail_call(&tc_ctx, 3);
+            }
+            engine::finish(&packet);
+            map_classifier(engine::hook_verdict())
         }
+        // A rule in this tier stopped the scan: the collected state applies.
+        engine::TierOutcome::Stopped => {
+            engine::finish(&packet);
+            map_classifier(engine::hook_verdict())
+        }
+        // The parse rejected the packet and the scratch was never written:
+        // pass unfiltered without consulting the previous packet's state.
+        engine::TierOutcome::BeginFailed => TC_ACT_OK,
     }
-    engine::finish(&packet);
-    map_classifier(engine::hook_verdict())
 }
 
 #[unsafe(no_mangle)]
@@ -144,15 +203,25 @@ pub extern "C" fn flowspec_tc_tier02(ctx: *mut aya_ebpf::bindings::__sk_buff) ->
 #[inline(never)]
 pub extern "C" fn flowspec_xdp_tier03(ctx: *mut aya_ebpf::bindings::xdp_md) -> i32 {
     let packet = XdpPacket::new(&XdpContext::new(ctx));
-    if engine::tier_walk(&packet, 3) {
-        // SAFETY: a tail call never returns on success; on failure control
-        // falls through and this tier's collected state still applies.
-        unsafe {
-            let _ = TIERS_XDP.tail_call(&XdpContext::new(ctx), 4);
+    match engine::tier_walk(&packet, 3) {
+        engine::TierOutcome::Keep => {
+            // SAFETY: a tail call never returns on success; on failure control
+            // falls through and this tier's collected state still applies.
+            unsafe {
+                let _ = TIERS_XDP.tail_call(&XdpContext::new(ctx), 4);
+            }
+            engine::finish(&packet);
+            map_xdp_i32(engine::hook_verdict())
         }
+        // A rule in this tier stopped the scan: the collected state applies.
+        engine::TierOutcome::Stopped => {
+            engine::finish(&packet);
+            map_xdp_i32(engine::hook_verdict())
+        }
+        // The parse rejected the packet and the scratch was never written:
+        // pass unfiltered without consulting the previous packet's state.
+        engine::TierOutcome::BeginFailed => xdp_action::XDP_PASS as i32,
     }
-    engine::finish(&packet);
-    map_xdp_i32(engine::hook_verdict())
 }
 
 #[unsafe(no_mangle)]
@@ -165,14 +234,24 @@ pub extern "C" fn flowspec_tc_tier03(ctx: *mut aya_ebpf::bindings::__sk_buff) ->
         core::ptr::NonNull::new_unchecked(ctx)
     });
     let packet = TcPacket::new(&tc_ctx);
-    if engine::tier_walk(&packet, 3) {
-        // SAFETY: as in the XDP tier.
-        unsafe {
-            let _ = TIERS_TC.tail_call(&tc_ctx, 4);
+    match engine::tier_walk(&packet, 3) {
+        engine::TierOutcome::Keep => {
+            // SAFETY: as in the XDP tier.
+            unsafe {
+                let _ = TIERS_TC.tail_call(&tc_ctx, 4);
+            }
+            engine::finish(&packet);
+            map_classifier(engine::hook_verdict())
         }
+        // A rule in this tier stopped the scan: the collected state applies.
+        engine::TierOutcome::Stopped => {
+            engine::finish(&packet);
+            map_classifier(engine::hook_verdict())
+        }
+        // The parse rejected the packet and the scratch was never written:
+        // pass unfiltered without consulting the previous packet's state.
+        engine::TierOutcome::BeginFailed => TC_ACT_OK,
     }
-    engine::finish(&packet);
-    map_classifier(engine::hook_verdict())
 }
 
 #[unsafe(no_mangle)]
@@ -180,15 +259,25 @@ pub extern "C" fn flowspec_tc_tier03(ctx: *mut aya_ebpf::bindings::__sk_buff) ->
 #[inline(never)]
 pub extern "C" fn flowspec_xdp_tier04(ctx: *mut aya_ebpf::bindings::xdp_md) -> i32 {
     let packet = XdpPacket::new(&XdpContext::new(ctx));
-    if engine::tier_walk(&packet, 4) {
-        // SAFETY: a tail call never returns on success; on failure control
-        // falls through and this tier's collected state still applies.
-        unsafe {
-            let _ = TIERS_XDP.tail_call(&XdpContext::new(ctx), 5);
+    match engine::tier_walk(&packet, 4) {
+        engine::TierOutcome::Keep => {
+            // SAFETY: a tail call never returns on success; on failure control
+            // falls through and this tier's collected state still applies.
+            unsafe {
+                let _ = TIERS_XDP.tail_call(&XdpContext::new(ctx), 5);
+            }
+            engine::finish(&packet);
+            map_xdp_i32(engine::hook_verdict())
         }
+        // A rule in this tier stopped the scan: the collected state applies.
+        engine::TierOutcome::Stopped => {
+            engine::finish(&packet);
+            map_xdp_i32(engine::hook_verdict())
+        }
+        // The parse rejected the packet and the scratch was never written:
+        // pass unfiltered without consulting the previous packet's state.
+        engine::TierOutcome::BeginFailed => xdp_action::XDP_PASS as i32,
     }
-    engine::finish(&packet);
-    map_xdp_i32(engine::hook_verdict())
 }
 
 #[unsafe(no_mangle)]
@@ -201,14 +290,24 @@ pub extern "C" fn flowspec_tc_tier04(ctx: *mut aya_ebpf::bindings::__sk_buff) ->
         core::ptr::NonNull::new_unchecked(ctx)
     });
     let packet = TcPacket::new(&tc_ctx);
-    if engine::tier_walk(&packet, 4) {
-        // SAFETY: as in the XDP tier.
-        unsafe {
-            let _ = TIERS_TC.tail_call(&tc_ctx, 5);
+    match engine::tier_walk(&packet, 4) {
+        engine::TierOutcome::Keep => {
+            // SAFETY: as in the XDP tier.
+            unsafe {
+                let _ = TIERS_TC.tail_call(&tc_ctx, 5);
+            }
+            engine::finish(&packet);
+            map_classifier(engine::hook_verdict())
         }
+        // A rule in this tier stopped the scan: the collected state applies.
+        engine::TierOutcome::Stopped => {
+            engine::finish(&packet);
+            map_classifier(engine::hook_verdict())
+        }
+        // The parse rejected the packet and the scratch was never written:
+        // pass unfiltered without consulting the previous packet's state.
+        engine::TierOutcome::BeginFailed => TC_ACT_OK,
     }
-    engine::finish(&packet);
-    map_classifier(engine::hook_verdict())
 }
 
 #[unsafe(no_mangle)]
@@ -216,15 +315,25 @@ pub extern "C" fn flowspec_tc_tier04(ctx: *mut aya_ebpf::bindings::__sk_buff) ->
 #[inline(never)]
 pub extern "C" fn flowspec_xdp_tier05(ctx: *mut aya_ebpf::bindings::xdp_md) -> i32 {
     let packet = XdpPacket::new(&XdpContext::new(ctx));
-    if engine::tier_walk(&packet, 5) {
-        // SAFETY: a tail call never returns on success; on failure control
-        // falls through and this tier's collected state still applies.
-        unsafe {
-            let _ = TIERS_XDP.tail_call(&XdpContext::new(ctx), 6);
+    match engine::tier_walk(&packet, 5) {
+        engine::TierOutcome::Keep => {
+            // SAFETY: a tail call never returns on success; on failure control
+            // falls through and this tier's collected state still applies.
+            unsafe {
+                let _ = TIERS_XDP.tail_call(&XdpContext::new(ctx), 6);
+            }
+            engine::finish(&packet);
+            map_xdp_i32(engine::hook_verdict())
         }
+        // A rule in this tier stopped the scan: the collected state applies.
+        engine::TierOutcome::Stopped => {
+            engine::finish(&packet);
+            map_xdp_i32(engine::hook_verdict())
+        }
+        // The parse rejected the packet and the scratch was never written:
+        // pass unfiltered without consulting the previous packet's state.
+        engine::TierOutcome::BeginFailed => xdp_action::XDP_PASS as i32,
     }
-    engine::finish(&packet);
-    map_xdp_i32(engine::hook_verdict())
 }
 
 #[unsafe(no_mangle)]
@@ -237,14 +346,24 @@ pub extern "C" fn flowspec_tc_tier05(ctx: *mut aya_ebpf::bindings::__sk_buff) ->
         core::ptr::NonNull::new_unchecked(ctx)
     });
     let packet = TcPacket::new(&tc_ctx);
-    if engine::tier_walk(&packet, 5) {
-        // SAFETY: as in the XDP tier.
-        unsafe {
-            let _ = TIERS_TC.tail_call(&tc_ctx, 6);
+    match engine::tier_walk(&packet, 5) {
+        engine::TierOutcome::Keep => {
+            // SAFETY: as in the XDP tier.
+            unsafe {
+                let _ = TIERS_TC.tail_call(&tc_ctx, 6);
+            }
+            engine::finish(&packet);
+            map_classifier(engine::hook_verdict())
         }
+        // A rule in this tier stopped the scan: the collected state applies.
+        engine::TierOutcome::Stopped => {
+            engine::finish(&packet);
+            map_classifier(engine::hook_verdict())
+        }
+        // The parse rejected the packet and the scratch was never written:
+        // pass unfiltered without consulting the previous packet's state.
+        engine::TierOutcome::BeginFailed => TC_ACT_OK,
     }
-    engine::finish(&packet);
-    map_classifier(engine::hook_verdict())
 }
 
 #[unsafe(no_mangle)]
@@ -252,15 +371,25 @@ pub extern "C" fn flowspec_tc_tier05(ctx: *mut aya_ebpf::bindings::__sk_buff) ->
 #[inline(never)]
 pub extern "C" fn flowspec_xdp_tier06(ctx: *mut aya_ebpf::bindings::xdp_md) -> i32 {
     let packet = XdpPacket::new(&XdpContext::new(ctx));
-    if engine::tier_walk(&packet, 6) {
-        // SAFETY: a tail call never returns on success; on failure control
-        // falls through and this tier's collected state still applies.
-        unsafe {
-            let _ = TIERS_XDP.tail_call(&XdpContext::new(ctx), 7);
+    match engine::tier_walk(&packet, 6) {
+        engine::TierOutcome::Keep => {
+            // SAFETY: a tail call never returns on success; on failure control
+            // falls through and this tier's collected state still applies.
+            unsafe {
+                let _ = TIERS_XDP.tail_call(&XdpContext::new(ctx), 7);
+            }
+            engine::finish(&packet);
+            map_xdp_i32(engine::hook_verdict())
         }
+        // A rule in this tier stopped the scan: the collected state applies.
+        engine::TierOutcome::Stopped => {
+            engine::finish(&packet);
+            map_xdp_i32(engine::hook_verdict())
+        }
+        // The parse rejected the packet and the scratch was never written:
+        // pass unfiltered without consulting the previous packet's state.
+        engine::TierOutcome::BeginFailed => xdp_action::XDP_PASS as i32,
     }
-    engine::finish(&packet);
-    map_xdp_i32(engine::hook_verdict())
 }
 
 #[unsafe(no_mangle)]
@@ -273,14 +402,24 @@ pub extern "C" fn flowspec_tc_tier06(ctx: *mut aya_ebpf::bindings::__sk_buff) ->
         core::ptr::NonNull::new_unchecked(ctx)
     });
     let packet = TcPacket::new(&tc_ctx);
-    if engine::tier_walk(&packet, 6) {
-        // SAFETY: as in the XDP tier.
-        unsafe {
-            let _ = TIERS_TC.tail_call(&tc_ctx, 7);
+    match engine::tier_walk(&packet, 6) {
+        engine::TierOutcome::Keep => {
+            // SAFETY: as in the XDP tier.
+            unsafe {
+                let _ = TIERS_TC.tail_call(&tc_ctx, 7);
+            }
+            engine::finish(&packet);
+            map_classifier(engine::hook_verdict())
         }
+        // A rule in this tier stopped the scan: the collected state applies.
+        engine::TierOutcome::Stopped => {
+            engine::finish(&packet);
+            map_classifier(engine::hook_verdict())
+        }
+        // The parse rejected the packet and the scratch was never written:
+        // pass unfiltered without consulting the previous packet's state.
+        engine::TierOutcome::BeginFailed => TC_ACT_OK,
     }
-    engine::finish(&packet);
-    map_classifier(engine::hook_verdict())
 }
 
 #[unsafe(no_mangle)]
@@ -288,15 +427,25 @@ pub extern "C" fn flowspec_tc_tier06(ctx: *mut aya_ebpf::bindings::__sk_buff) ->
 #[inline(never)]
 pub extern "C" fn flowspec_xdp_tier07(ctx: *mut aya_ebpf::bindings::xdp_md) -> i32 {
     let packet = XdpPacket::new(&XdpContext::new(ctx));
-    if engine::tier_walk(&packet, 7) {
-        // SAFETY: a tail call never returns on success; on failure control
-        // falls through and this tier's collected state still applies.
-        unsafe {
-            let _ = TIERS_XDP.tail_call(&XdpContext::new(ctx), 8);
+    match engine::tier_walk(&packet, 7) {
+        engine::TierOutcome::Keep => {
+            // SAFETY: a tail call never returns on success; on failure control
+            // falls through and this tier's collected state still applies.
+            unsafe {
+                let _ = TIERS_XDP.tail_call(&XdpContext::new(ctx), 8);
+            }
+            engine::finish(&packet);
+            map_xdp_i32(engine::hook_verdict())
         }
+        // A rule in this tier stopped the scan: the collected state applies.
+        engine::TierOutcome::Stopped => {
+            engine::finish(&packet);
+            map_xdp_i32(engine::hook_verdict())
+        }
+        // The parse rejected the packet and the scratch was never written:
+        // pass unfiltered without consulting the previous packet's state.
+        engine::TierOutcome::BeginFailed => xdp_action::XDP_PASS as i32,
     }
-    engine::finish(&packet);
-    map_xdp_i32(engine::hook_verdict())
 }
 
 #[unsafe(no_mangle)]
@@ -309,14 +458,24 @@ pub extern "C" fn flowspec_tc_tier07(ctx: *mut aya_ebpf::bindings::__sk_buff) ->
         core::ptr::NonNull::new_unchecked(ctx)
     });
     let packet = TcPacket::new(&tc_ctx);
-    if engine::tier_walk(&packet, 7) {
-        // SAFETY: as in the XDP tier.
-        unsafe {
-            let _ = TIERS_TC.tail_call(&tc_ctx, 8);
+    match engine::tier_walk(&packet, 7) {
+        engine::TierOutcome::Keep => {
+            // SAFETY: as in the XDP tier.
+            unsafe {
+                let _ = TIERS_TC.tail_call(&tc_ctx, 8);
+            }
+            engine::finish(&packet);
+            map_classifier(engine::hook_verdict())
         }
+        // A rule in this tier stopped the scan: the collected state applies.
+        engine::TierOutcome::Stopped => {
+            engine::finish(&packet);
+            map_classifier(engine::hook_verdict())
+        }
+        // The parse rejected the packet and the scratch was never written:
+        // pass unfiltered without consulting the previous packet's state.
+        engine::TierOutcome::BeginFailed => TC_ACT_OK,
     }
-    engine::finish(&packet);
-    map_classifier(engine::hook_verdict())
 }
 
 #[unsafe(no_mangle)]
@@ -324,15 +483,25 @@ pub extern "C" fn flowspec_tc_tier07(ctx: *mut aya_ebpf::bindings::__sk_buff) ->
 #[inline(never)]
 pub extern "C" fn flowspec_xdp_tier08(ctx: *mut aya_ebpf::bindings::xdp_md) -> i32 {
     let packet = XdpPacket::new(&XdpContext::new(ctx));
-    if engine::tier_walk(&packet, 8) {
-        // SAFETY: a tail call never returns on success; on failure control
-        // falls through and this tier's collected state still applies.
-        unsafe {
-            let _ = TIERS_XDP.tail_call(&XdpContext::new(ctx), 9);
+    match engine::tier_walk(&packet, 8) {
+        engine::TierOutcome::Keep => {
+            // SAFETY: a tail call never returns on success; on failure control
+            // falls through and this tier's collected state still applies.
+            unsafe {
+                let _ = TIERS_XDP.tail_call(&XdpContext::new(ctx), 9);
+            }
+            engine::finish(&packet);
+            map_xdp_i32(engine::hook_verdict())
         }
+        // A rule in this tier stopped the scan: the collected state applies.
+        engine::TierOutcome::Stopped => {
+            engine::finish(&packet);
+            map_xdp_i32(engine::hook_verdict())
+        }
+        // The parse rejected the packet and the scratch was never written:
+        // pass unfiltered without consulting the previous packet's state.
+        engine::TierOutcome::BeginFailed => xdp_action::XDP_PASS as i32,
     }
-    engine::finish(&packet);
-    map_xdp_i32(engine::hook_verdict())
 }
 
 #[unsafe(no_mangle)]
@@ -345,14 +514,24 @@ pub extern "C" fn flowspec_tc_tier08(ctx: *mut aya_ebpf::bindings::__sk_buff) ->
         core::ptr::NonNull::new_unchecked(ctx)
     });
     let packet = TcPacket::new(&tc_ctx);
-    if engine::tier_walk(&packet, 8) {
-        // SAFETY: as in the XDP tier.
-        unsafe {
-            let _ = TIERS_TC.tail_call(&tc_ctx, 9);
+    match engine::tier_walk(&packet, 8) {
+        engine::TierOutcome::Keep => {
+            // SAFETY: as in the XDP tier.
+            unsafe {
+                let _ = TIERS_TC.tail_call(&tc_ctx, 9);
+            }
+            engine::finish(&packet);
+            map_classifier(engine::hook_verdict())
         }
+        // A rule in this tier stopped the scan: the collected state applies.
+        engine::TierOutcome::Stopped => {
+            engine::finish(&packet);
+            map_classifier(engine::hook_verdict())
+        }
+        // The parse rejected the packet and the scratch was never written:
+        // pass unfiltered without consulting the previous packet's state.
+        engine::TierOutcome::BeginFailed => TC_ACT_OK,
     }
-    engine::finish(&packet);
-    map_classifier(engine::hook_verdict())
 }
 
 #[unsafe(no_mangle)]
@@ -360,15 +539,25 @@ pub extern "C" fn flowspec_tc_tier08(ctx: *mut aya_ebpf::bindings::__sk_buff) ->
 #[inline(never)]
 pub extern "C" fn flowspec_xdp_tier09(ctx: *mut aya_ebpf::bindings::xdp_md) -> i32 {
     let packet = XdpPacket::new(&XdpContext::new(ctx));
-    if engine::tier_walk(&packet, 9) {
-        // SAFETY: a tail call never returns on success; on failure control
-        // falls through and this tier's collected state still applies.
-        unsafe {
-            let _ = TIERS_XDP.tail_call(&XdpContext::new(ctx), 10);
+    match engine::tier_walk(&packet, 9) {
+        engine::TierOutcome::Keep => {
+            // SAFETY: a tail call never returns on success; on failure control
+            // falls through and this tier's collected state still applies.
+            unsafe {
+                let _ = TIERS_XDP.tail_call(&XdpContext::new(ctx), 10);
+            }
+            engine::finish(&packet);
+            map_xdp_i32(engine::hook_verdict())
         }
+        // A rule in this tier stopped the scan: the collected state applies.
+        engine::TierOutcome::Stopped => {
+            engine::finish(&packet);
+            map_xdp_i32(engine::hook_verdict())
+        }
+        // The parse rejected the packet and the scratch was never written:
+        // pass unfiltered without consulting the previous packet's state.
+        engine::TierOutcome::BeginFailed => xdp_action::XDP_PASS as i32,
     }
-    engine::finish(&packet);
-    map_xdp_i32(engine::hook_verdict())
 }
 
 #[unsafe(no_mangle)]
@@ -381,14 +570,24 @@ pub extern "C" fn flowspec_tc_tier09(ctx: *mut aya_ebpf::bindings::__sk_buff) ->
         core::ptr::NonNull::new_unchecked(ctx)
     });
     let packet = TcPacket::new(&tc_ctx);
-    if engine::tier_walk(&packet, 9) {
-        // SAFETY: as in the XDP tier.
-        unsafe {
-            let _ = TIERS_TC.tail_call(&tc_ctx, 10);
+    match engine::tier_walk(&packet, 9) {
+        engine::TierOutcome::Keep => {
+            // SAFETY: as in the XDP tier.
+            unsafe {
+                let _ = TIERS_TC.tail_call(&tc_ctx, 10);
+            }
+            engine::finish(&packet);
+            map_classifier(engine::hook_verdict())
         }
+        // A rule in this tier stopped the scan: the collected state applies.
+        engine::TierOutcome::Stopped => {
+            engine::finish(&packet);
+            map_classifier(engine::hook_verdict())
+        }
+        // The parse rejected the packet and the scratch was never written:
+        // pass unfiltered without consulting the previous packet's state.
+        engine::TierOutcome::BeginFailed => TC_ACT_OK,
     }
-    engine::finish(&packet);
-    map_classifier(engine::hook_verdict())
 }
 
 #[unsafe(no_mangle)]
@@ -396,15 +595,25 @@ pub extern "C" fn flowspec_tc_tier09(ctx: *mut aya_ebpf::bindings::__sk_buff) ->
 #[inline(never)]
 pub extern "C" fn flowspec_xdp_tier10(ctx: *mut aya_ebpf::bindings::xdp_md) -> i32 {
     let packet = XdpPacket::new(&XdpContext::new(ctx));
-    if engine::tier_walk(&packet, 10) {
-        // SAFETY: a tail call never returns on success; on failure control
-        // falls through and this tier's collected state still applies.
-        unsafe {
-            let _ = TIERS_XDP.tail_call(&XdpContext::new(ctx), 11);
+    match engine::tier_walk(&packet, 10) {
+        engine::TierOutcome::Keep => {
+            // SAFETY: a tail call never returns on success; on failure control
+            // falls through and this tier's collected state still applies.
+            unsafe {
+                let _ = TIERS_XDP.tail_call(&XdpContext::new(ctx), 11);
+            }
+            engine::finish(&packet);
+            map_xdp_i32(engine::hook_verdict())
         }
+        // A rule in this tier stopped the scan: the collected state applies.
+        engine::TierOutcome::Stopped => {
+            engine::finish(&packet);
+            map_xdp_i32(engine::hook_verdict())
+        }
+        // The parse rejected the packet and the scratch was never written:
+        // pass unfiltered without consulting the previous packet's state.
+        engine::TierOutcome::BeginFailed => xdp_action::XDP_PASS as i32,
     }
-    engine::finish(&packet);
-    map_xdp_i32(engine::hook_verdict())
 }
 
 #[unsafe(no_mangle)]
@@ -417,14 +626,24 @@ pub extern "C" fn flowspec_tc_tier10(ctx: *mut aya_ebpf::bindings::__sk_buff) ->
         core::ptr::NonNull::new_unchecked(ctx)
     });
     let packet = TcPacket::new(&tc_ctx);
-    if engine::tier_walk(&packet, 10) {
-        // SAFETY: as in the XDP tier.
-        unsafe {
-            let _ = TIERS_TC.tail_call(&tc_ctx, 11);
+    match engine::tier_walk(&packet, 10) {
+        engine::TierOutcome::Keep => {
+            // SAFETY: as in the XDP tier.
+            unsafe {
+                let _ = TIERS_TC.tail_call(&tc_ctx, 11);
+            }
+            engine::finish(&packet);
+            map_classifier(engine::hook_verdict())
         }
+        // A rule in this tier stopped the scan: the collected state applies.
+        engine::TierOutcome::Stopped => {
+            engine::finish(&packet);
+            map_classifier(engine::hook_verdict())
+        }
+        // The parse rejected the packet and the scratch was never written:
+        // pass unfiltered without consulting the previous packet's state.
+        engine::TierOutcome::BeginFailed => TC_ACT_OK,
     }
-    engine::finish(&packet);
-    map_classifier(engine::hook_verdict())
 }
 
 #[unsafe(no_mangle)]
@@ -432,15 +651,25 @@ pub extern "C" fn flowspec_tc_tier10(ctx: *mut aya_ebpf::bindings::__sk_buff) ->
 #[inline(never)]
 pub extern "C" fn flowspec_xdp_tier11(ctx: *mut aya_ebpf::bindings::xdp_md) -> i32 {
     let packet = XdpPacket::new(&XdpContext::new(ctx));
-    if engine::tier_walk(&packet, 11) {
-        // SAFETY: a tail call never returns on success; on failure control
-        // falls through and this tier's collected state still applies.
-        unsafe {
-            let _ = TIERS_XDP.tail_call(&XdpContext::new(ctx), 12);
+    match engine::tier_walk(&packet, 11) {
+        engine::TierOutcome::Keep => {
+            // SAFETY: a tail call never returns on success; on failure control
+            // falls through and this tier's collected state still applies.
+            unsafe {
+                let _ = TIERS_XDP.tail_call(&XdpContext::new(ctx), 12);
+            }
+            engine::finish(&packet);
+            map_xdp_i32(engine::hook_verdict())
         }
+        // A rule in this tier stopped the scan: the collected state applies.
+        engine::TierOutcome::Stopped => {
+            engine::finish(&packet);
+            map_xdp_i32(engine::hook_verdict())
+        }
+        // The parse rejected the packet and the scratch was never written:
+        // pass unfiltered without consulting the previous packet's state.
+        engine::TierOutcome::BeginFailed => xdp_action::XDP_PASS as i32,
     }
-    engine::finish(&packet);
-    map_xdp_i32(engine::hook_verdict())
 }
 
 #[unsafe(no_mangle)]
@@ -453,14 +682,24 @@ pub extern "C" fn flowspec_tc_tier11(ctx: *mut aya_ebpf::bindings::__sk_buff) ->
         core::ptr::NonNull::new_unchecked(ctx)
     });
     let packet = TcPacket::new(&tc_ctx);
-    if engine::tier_walk(&packet, 11) {
-        // SAFETY: as in the XDP tier.
-        unsafe {
-            let _ = TIERS_TC.tail_call(&tc_ctx, 12);
+    match engine::tier_walk(&packet, 11) {
+        engine::TierOutcome::Keep => {
+            // SAFETY: as in the XDP tier.
+            unsafe {
+                let _ = TIERS_TC.tail_call(&tc_ctx, 12);
+            }
+            engine::finish(&packet);
+            map_classifier(engine::hook_verdict())
         }
+        // A rule in this tier stopped the scan: the collected state applies.
+        engine::TierOutcome::Stopped => {
+            engine::finish(&packet);
+            map_classifier(engine::hook_verdict())
+        }
+        // The parse rejected the packet and the scratch was never written:
+        // pass unfiltered without consulting the previous packet's state.
+        engine::TierOutcome::BeginFailed => TC_ACT_OK,
     }
-    engine::finish(&packet);
-    map_classifier(engine::hook_verdict())
 }
 
 #[unsafe(no_mangle)]
@@ -468,15 +707,25 @@ pub extern "C" fn flowspec_tc_tier11(ctx: *mut aya_ebpf::bindings::__sk_buff) ->
 #[inline(never)]
 pub extern "C" fn flowspec_xdp_tier12(ctx: *mut aya_ebpf::bindings::xdp_md) -> i32 {
     let packet = XdpPacket::new(&XdpContext::new(ctx));
-    if engine::tier_walk(&packet, 12) {
-        // SAFETY: a tail call never returns on success; on failure control
-        // falls through and this tier's collected state still applies.
-        unsafe {
-            let _ = TIERS_XDP.tail_call(&XdpContext::new(ctx), 13);
+    match engine::tier_walk(&packet, 12) {
+        engine::TierOutcome::Keep => {
+            // SAFETY: a tail call never returns on success; on failure control
+            // falls through and this tier's collected state still applies.
+            unsafe {
+                let _ = TIERS_XDP.tail_call(&XdpContext::new(ctx), 13);
+            }
+            engine::finish(&packet);
+            map_xdp_i32(engine::hook_verdict())
         }
+        // A rule in this tier stopped the scan: the collected state applies.
+        engine::TierOutcome::Stopped => {
+            engine::finish(&packet);
+            map_xdp_i32(engine::hook_verdict())
+        }
+        // The parse rejected the packet and the scratch was never written:
+        // pass unfiltered without consulting the previous packet's state.
+        engine::TierOutcome::BeginFailed => xdp_action::XDP_PASS as i32,
     }
-    engine::finish(&packet);
-    map_xdp_i32(engine::hook_verdict())
 }
 
 #[unsafe(no_mangle)]
@@ -489,14 +738,24 @@ pub extern "C" fn flowspec_tc_tier12(ctx: *mut aya_ebpf::bindings::__sk_buff) ->
         core::ptr::NonNull::new_unchecked(ctx)
     });
     let packet = TcPacket::new(&tc_ctx);
-    if engine::tier_walk(&packet, 12) {
-        // SAFETY: as in the XDP tier.
-        unsafe {
-            let _ = TIERS_TC.tail_call(&tc_ctx, 13);
+    match engine::tier_walk(&packet, 12) {
+        engine::TierOutcome::Keep => {
+            // SAFETY: as in the XDP tier.
+            unsafe {
+                let _ = TIERS_TC.tail_call(&tc_ctx, 13);
+            }
+            engine::finish(&packet);
+            map_classifier(engine::hook_verdict())
         }
+        // A rule in this tier stopped the scan: the collected state applies.
+        engine::TierOutcome::Stopped => {
+            engine::finish(&packet);
+            map_classifier(engine::hook_verdict())
+        }
+        // The parse rejected the packet and the scratch was never written:
+        // pass unfiltered without consulting the previous packet's state.
+        engine::TierOutcome::BeginFailed => TC_ACT_OK,
     }
-    engine::finish(&packet);
-    map_classifier(engine::hook_verdict())
 }
 
 #[unsafe(no_mangle)]
@@ -504,15 +763,25 @@ pub extern "C" fn flowspec_tc_tier12(ctx: *mut aya_ebpf::bindings::__sk_buff) ->
 #[inline(never)]
 pub extern "C" fn flowspec_xdp_tier13(ctx: *mut aya_ebpf::bindings::xdp_md) -> i32 {
     let packet = XdpPacket::new(&XdpContext::new(ctx));
-    if engine::tier_walk(&packet, 13) {
-        // SAFETY: a tail call never returns on success; on failure control
-        // falls through and this tier's collected state still applies.
-        unsafe {
-            let _ = TIERS_XDP.tail_call(&XdpContext::new(ctx), 14);
+    match engine::tier_walk(&packet, 13) {
+        engine::TierOutcome::Keep => {
+            // SAFETY: a tail call never returns on success; on failure control
+            // falls through and this tier's collected state still applies.
+            unsafe {
+                let _ = TIERS_XDP.tail_call(&XdpContext::new(ctx), 14);
+            }
+            engine::finish(&packet);
+            map_xdp_i32(engine::hook_verdict())
         }
+        // A rule in this tier stopped the scan: the collected state applies.
+        engine::TierOutcome::Stopped => {
+            engine::finish(&packet);
+            map_xdp_i32(engine::hook_verdict())
+        }
+        // The parse rejected the packet and the scratch was never written:
+        // pass unfiltered without consulting the previous packet's state.
+        engine::TierOutcome::BeginFailed => xdp_action::XDP_PASS as i32,
     }
-    engine::finish(&packet);
-    map_xdp_i32(engine::hook_verdict())
 }
 
 #[unsafe(no_mangle)]
@@ -525,14 +794,24 @@ pub extern "C" fn flowspec_tc_tier13(ctx: *mut aya_ebpf::bindings::__sk_buff) ->
         core::ptr::NonNull::new_unchecked(ctx)
     });
     let packet = TcPacket::new(&tc_ctx);
-    if engine::tier_walk(&packet, 13) {
-        // SAFETY: as in the XDP tier.
-        unsafe {
-            let _ = TIERS_TC.tail_call(&tc_ctx, 14);
+    match engine::tier_walk(&packet, 13) {
+        engine::TierOutcome::Keep => {
+            // SAFETY: as in the XDP tier.
+            unsafe {
+                let _ = TIERS_TC.tail_call(&tc_ctx, 14);
+            }
+            engine::finish(&packet);
+            map_classifier(engine::hook_verdict())
         }
+        // A rule in this tier stopped the scan: the collected state applies.
+        engine::TierOutcome::Stopped => {
+            engine::finish(&packet);
+            map_classifier(engine::hook_verdict())
+        }
+        // The parse rejected the packet and the scratch was never written:
+        // pass unfiltered without consulting the previous packet's state.
+        engine::TierOutcome::BeginFailed => TC_ACT_OK,
     }
-    engine::finish(&packet);
-    map_classifier(engine::hook_verdict())
 }
 
 #[unsafe(no_mangle)]
@@ -540,15 +819,25 @@ pub extern "C" fn flowspec_tc_tier13(ctx: *mut aya_ebpf::bindings::__sk_buff) ->
 #[inline(never)]
 pub extern "C" fn flowspec_xdp_tier14(ctx: *mut aya_ebpf::bindings::xdp_md) -> i32 {
     let packet = XdpPacket::new(&XdpContext::new(ctx));
-    if engine::tier_walk(&packet, 14) {
-        // SAFETY: a tail call never returns on success; on failure control
-        // falls through and this tier's collected state still applies.
-        unsafe {
-            let _ = TIERS_XDP.tail_call(&XdpContext::new(ctx), 15);
+    match engine::tier_walk(&packet, 14) {
+        engine::TierOutcome::Keep => {
+            // SAFETY: a tail call never returns on success; on failure control
+            // falls through and this tier's collected state still applies.
+            unsafe {
+                let _ = TIERS_XDP.tail_call(&XdpContext::new(ctx), 15);
+            }
+            engine::finish(&packet);
+            map_xdp_i32(engine::hook_verdict())
         }
+        // A rule in this tier stopped the scan: the collected state applies.
+        engine::TierOutcome::Stopped => {
+            engine::finish(&packet);
+            map_xdp_i32(engine::hook_verdict())
+        }
+        // The parse rejected the packet and the scratch was never written:
+        // pass unfiltered without consulting the previous packet's state.
+        engine::TierOutcome::BeginFailed => xdp_action::XDP_PASS as i32,
     }
-    engine::finish(&packet);
-    map_xdp_i32(engine::hook_verdict())
 }
 
 #[unsafe(no_mangle)]
@@ -561,14 +850,24 @@ pub extern "C" fn flowspec_tc_tier14(ctx: *mut aya_ebpf::bindings::__sk_buff) ->
         core::ptr::NonNull::new_unchecked(ctx)
     });
     let packet = TcPacket::new(&tc_ctx);
-    if engine::tier_walk(&packet, 14) {
-        // SAFETY: as in the XDP tier.
-        unsafe {
-            let _ = TIERS_TC.tail_call(&tc_ctx, 15);
+    match engine::tier_walk(&packet, 14) {
+        engine::TierOutcome::Keep => {
+            // SAFETY: as in the XDP tier.
+            unsafe {
+                let _ = TIERS_TC.tail_call(&tc_ctx, 15);
+            }
+            engine::finish(&packet);
+            map_classifier(engine::hook_verdict())
         }
+        // A rule in this tier stopped the scan: the collected state applies.
+        engine::TierOutcome::Stopped => {
+            engine::finish(&packet);
+            map_classifier(engine::hook_verdict())
+        }
+        // The parse rejected the packet and the scratch was never written:
+        // pass unfiltered without consulting the previous packet's state.
+        engine::TierOutcome::BeginFailed => TC_ACT_OK,
     }
-    engine::finish(&packet);
-    map_classifier(engine::hook_verdict())
 }
 
 #[unsafe(no_mangle)]
@@ -576,15 +875,15 @@ pub extern "C" fn flowspec_tc_tier14(ctx: *mut aya_ebpf::bindings::__sk_buff) ->
 #[inline(never)]
 pub extern "C" fn flowspec_xdp_tier15(ctx: *mut aya_ebpf::bindings::xdp_md) -> i32 {
     let packet = XdpPacket::new(&XdpContext::new(ctx));
-    if engine::tier_walk(&packet, 15) {
-        // SAFETY: a tail call never returns on success; on failure control
-        // falls through and this tier's collected state still applies.
-        unsafe {
-            let _ = TIERS_XDP.tail_call(&XdpContext::new(ctx), 16);
+    match engine::tier_walk(&packet, 15) {
+        // The last tier: the collected state (or this tier's walk) is the
+        // final verdict.
+        engine::TierOutcome::Keep | engine::TierOutcome::Stopped => {
+            engine::finish(&packet);
+            map_xdp_i32(engine::hook_verdict())
         }
+        engine::TierOutcome::BeginFailed => xdp_action::XDP_PASS as i32,
     }
-    engine::finish(&packet);
-    map_xdp_i32(engine::hook_verdict())
 }
 
 #[unsafe(no_mangle)]
@@ -597,14 +896,13 @@ pub extern "C" fn flowspec_tc_tier15(ctx: *mut aya_ebpf::bindings::__sk_buff) ->
         core::ptr::NonNull::new_unchecked(ctx)
     });
     let packet = TcPacket::new(&tc_ctx);
-    if engine::tier_walk(&packet, 15) {
-        // SAFETY: as in the XDP tier.
-        unsafe {
-            let _ = TIERS_TC.tail_call(&tc_ctx, 16);
+    match engine::tier_walk(&packet, 15) {
+        engine::TierOutcome::Keep | engine::TierOutcome::Stopped => {
+            engine::finish(&packet);
+            map_classifier(engine::hook_verdict())
         }
+        engine::TierOutcome::BeginFailed => TC_ACT_OK,
     }
-    engine::finish(&packet);
-    map_classifier(engine::hook_verdict())
 }
 
 fn map_xdp_i32(verdict: Verdict) -> i32 {

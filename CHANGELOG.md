@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 
 - The tiered interpreter walk scales the enforced rule table from 1,024 to 16,384 rules: the table splits into 16 precedence-contiguous tiers of 1,024 slots, each tier its own eBPF program chained by tail calls with the scan state in the per-CPU scratch, so the count scales with the tier count (the tail-call budget allows up to 32 tiers) instead of any single program's budget.
-- `qa/`: the cross-tier stop scenario S35 (a tier-0 discard silences a tier-15 sample rule through the scratch carry) and the S34 redesign that derives the sustained walked rate from the sample counter over a saturated window (the delivered count reported the offered rate: the socket buffers absorb a burst).
+- `qa/`: the cross-tier stop scenario S35 (a tier-0 discard silences a tier-1 sample rule through the scratch carry) and the S34 redesign that derives the sustained walked rate from the sample counter over a saturated window (the delivered count reported the offered rate: the socket buffers absorb a burst).
 - `flowspec-agent`: the staged-set rollback through an undo log (the per-request whole-set clone cost n²/2 rule copies over a fill) and the load-only verifier probe mode.
 - `flowspec-gobgp`: the reconciler stages a cycle's changes and lands one commit, repairing a crashed cycle's staged rules on the next poll.
 

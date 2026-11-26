@@ -531,6 +531,8 @@ mod tests {
         assert!(core::mem::size_of::<FsRuleEntry>() <= 4096);
         assert_eq!(MAX_COMPONENTS, 4);
         assert_eq!(MAX_RULES, 16384);
+        assert_eq!(TIER_COUNT, 16);
+        assert_eq!(TIER_SLOTS, 1024);
         assert_eq!(TIER_COUNT * TIER_SLOTS, MAX_RULES);
     }
 
