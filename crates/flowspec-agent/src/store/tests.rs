@@ -419,3 +419,188 @@ async fn add_rule_accepts_a_rule_that_differs_only_in_its_redirect_ifindex() {
     let readded = store.add_rule(&redirect_rule("192.0.2.0", 24, 25, 5, 3));
     assert!(readded.is_ok(), "{readded:?}");
 }
+
+fn staged_ids(store: &RuleStore<FakeFib, ManualClock>) -> Vec<u32> {
+    store.staged.iter().map(|rule| rule.id).collect()
+}
+
+#[test]
+fn a_snapshot_holds_only_its_rollback_point() {
+    // A snapshot used to be a `Vec<StagedRule>`, so every mutating request
+    // copied the whole staged set and a filled table cost n^2/2 rule copies
+    // over an n-rule fill.
+    assert_eq!(
+        std::mem::size_of::<StagedSnapshot>(),
+        std::mem::size_of::<u64>(),
+        "a snapshot must not carry a copy of the staged set"
+    );
+}
+
+#[tokio::test]
+async fn restore_rewinds_every_staged_mutation_since_the_snapshot() {
+    let mut store = store();
+    let kept = store.add_rule(&prefix_rule("10.0.0.0", 8, 25)).unwrap();
+    let snapshot = store.snapshot();
+    store.add_rule(&prefix_rule("10.0.2.0", 24, 25)).unwrap();
+    store.del_rule(kept).unwrap();
+    let last = store.add_rule(&prefix_rule("10.0.3.0", 24, 443)).unwrap();
+    store.flush();
+    assert!(store.staged.is_empty());
+
+    store.restore(snapshot);
+
+    assert_eq!(staged_ids(&store), vec![kept], "the set as of the snapshot");
+    assert_eq!(
+        store.staged[0].entry,
+        prepare_rule(&prefix_rule("10.0.0.0", 8, 25)).unwrap().entry
+    );
+    // the rolled-back mutations keep their ids spent, as they always have
+    assert_eq!(
+        store.add_rule(&prefix_rule("10.0.4.0", 24, 80)).unwrap(),
+        last + 1
+    );
+}
+
+#[tokio::test]
+async fn a_restore_does_not_revert_another_requests_staged_rule() {
+    let mut store = store();
+    let first = store.add_rule(&prefix_rule("192.0.2.77", 32, 25)).unwrap();
+    let snapshot = store.snapshot();
+    store.add_rule(&prefix_rule("192.0.2.88", 32, 25)).unwrap();
+
+    store.restore(snapshot);
+
+    assert_eq!(
+        staged_ids(&store),
+        vec![first],
+        "only the failed request's own staging is rewound"
+    );
+    assert_eq!(store.commit().await.unwrap(), 1);
+    assert_eq!(
+        store
+            .dump()
+            .0
+            .iter()
+            .map(|rule| rule.rule_id)
+            .collect::<Vec<_>>(),
+        vec![first]
+    );
+}
+
+#[tokio::test]
+async fn a_later_snapshot_owns_the_rollback_point() {
+    // Every request restores its snapshot inside the same lock hold, so the
+    // newest handle is always its own; an older one must never rewind a
+    // request that came after it.
+    let mut store = store();
+    let first_snapshot = store.snapshot();
+    let first = store.add_rule(&prefix_rule("192.0.2.77", 32, 25)).unwrap();
+    let second_snapshot = store.snapshot();
+    store.add_rule(&prefix_rule("192.0.2.88", 32, 25)).unwrap();
+
+    store.restore(second_snapshot);
+    assert_eq!(staged_ids(&store), vec![first]);
+
+    store.restore(first_snapshot);
+    assert_eq!(
+        staged_ids(&store),
+        vec![first],
+        "a superseded handle must not rewind the request that superseded it"
+    );
+}
+
+#[tokio::test]
+async fn a_commit_publishes_every_rule_staged_before_it() {
+    // S26's premise: two clients add and commit concurrently, and each commit
+    // publishes the whole staged set, so neither client's rule is lost.
+    let mut store = store();
+    let first_snapshot = store.snapshot();
+    let first = store.add_rule(&prefix_rule("192.0.2.77", 32, 25)).unwrap();
+    let second_snapshot = store.snapshot();
+    let second = store.add_rule(&prefix_rule("192.0.2.88", 32, 25)).unwrap();
+
+    assert_eq!(store.commit().await.unwrap(), 2);
+    // a publication answers every rollback point taken before it
+    store.restore(first_snapshot);
+    store.restore(second_snapshot);
+
+    assert_eq!(staged_ids(&store), vec![first, second]);
+    let mut published: Vec<u32> = store.dump().0.iter().map(|rule| rule.rule_id).collect();
+    published.sort_unstable();
+    assert_eq!(published, vec![first, second]);
+}
+
+#[tokio::test]
+async fn a_failed_commit_restores_the_staged_set_and_lets_the_rule_be_readded() {
+    // The gobgp adapter re-installs a rule when it reads back a lost state; a
+    // failed commit that left the rule staged would answer that retry with
+    // invalid_rule instead.
+    let faults = Arc::new(Faults::default());
+    let mut store = RuleStore::new(
+        FakeFib::with_faults(Arc::clone(&faults)),
+        ManualClock::new(),
+    );
+    let kept = store.add_rule(&prefix_rule("10.0.0.0", 8, 25)).unwrap();
+    store.commit().await.unwrap();
+
+    let before = store.snapshot();
+    store
+        .add_rule(&redirect_rule("10.0.2.0", 24, 25, 5, 2))
+        .unwrap();
+    faults.fail_flip_active();
+    assert_eq!(store.commit().await.unwrap_err().code(), "commit_failed");
+    store.restore(before);
+    assert_eq!(staged_ids(&store), vec![kept]);
+
+    faults.clear();
+    assert!(store
+        .add_rule(&redirect_rule("10.0.2.0", 24, 25, 5, 2))
+        .is_ok());
+    assert_eq!(store.commit().await.unwrap(), 2);
+}
+
+#[tokio::test]
+async fn a_failed_flush_commit_puts_the_staged_rules_back() {
+    let faults = Arc::new(Faults::default());
+    let mut store = RuleStore::new(
+        FakeFib::with_faults(Arc::clone(&faults)),
+        ManualClock::new(),
+    );
+    let first = store.add_rule(&prefix_rule("192.0.2.0", 24, 25)).unwrap();
+    let second = store
+        .add_rule(&prefix_rule("198.51.100.0", 24, 443))
+        .unwrap();
+
+    let before = store.snapshot();
+    store.flush();
+    assert!(store.staged.is_empty());
+    faults.fail_flip_active();
+    assert_eq!(store.commit().await.unwrap_err().code(), "commit_failed");
+    store.restore(before);
+
+    // the snapshot dropped the inverses of the two adds before it, so the
+    // flush rollback restores the flushed set instead of unwinding them too
+    assert_eq!(staged_ids(&store), vec![first, second]);
+}
+
+#[tokio::test]
+async fn a_published_commit_retires_its_rollback_point() {
+    let mut store = store();
+    let before = store.snapshot();
+    let added = store.add_rule(&prefix_rule("192.0.2.0", 24, 25)).unwrap();
+    store.commit().await.unwrap();
+    assert!(
+        store.undo.is_empty(),
+        "a publication drops the inverses it answered"
+    );
+
+    store.restore(before);
+
+    assert_eq!(
+        staged_ids(&store),
+        vec![added],
+        "a published rule stays staged"
+    );
+    assert_eq!(store.dump().0.len(), 1);
+    assert_eq!(store.commit().await.unwrap(), 1, "and stays published");
+}
