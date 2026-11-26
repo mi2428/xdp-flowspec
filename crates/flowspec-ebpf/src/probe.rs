@@ -17,7 +17,11 @@
 //!   (raw helper binding, ID 181): a branchy flat match body multiplied by
 //!   1024 bounded-loop iterations is the construction that already hit the
 //!   1M-insn limit with 5 shipped rule bodies, while the helper verifies the
-//!   callback once.
+//!   callback once;
+//! - `flowspec_probe_real` is the M1 probe (Q1 in the 1024 design review):
+//!   the same `bpf_loop` walk over real 168 B `FsRuleEntry` slots running the
+//!   shipped per-rule body (`rule_matches` + `apply_actions`), with the scan
+//!   state in the `STATE` scratch the shipped chunk uses.
 //!
 //! eBPF constraints the probes are written against: the carried state is
 //! plain scalars in map memory (no `Option` field, no enum packed into a
@@ -36,10 +40,11 @@ use core::ffi::c_void;
 
 use crate::engine;
 use crate::maps::{
-    ProbeRule, PROBE_COUNTER, PROBE_INTERP_ENTRIES, PROBE_RULES, PROBE_RULE_DROP, PROBE_SCRATCH,
-    PROBE_TRIVIAL_WORD, PROBE_WORDS,
+    ProbeRule, PROBE_COUNTER, PROBE_FS, PROBE_FS_ENTRIES, PROBE_INTERP_ENTRIES, PROBE_PKT,
+    PROBE_PKT_BYTES, PROBE_RULES, PROBE_RULE_DROP, PROBE_SCRATCH, PROBE_TRIVIAL_WORD, PROBE_WORDS,
+    STATE,
 };
-use crate::packet::XdpPacket;
+use crate::packet::{PktIo, XdpPacket};
 use crate::parse::parse;
 
 /// Chunk-width probes: the shipped chunk body at 4/8/16/32 rules per
@@ -188,3 +193,107 @@ unsafe extern "C" fn flowspec_probe_flat_cb(index: u64, _ctx: u64) -> u64 {
 // The flat descriptor is 8 bytes; the size assert pins the layout the map
 // hands to the callback so a field addition cannot silently grow it.
 const _: () = assert!(core::mem::size_of::<ProbeRule>() == 8);
+
+/// Real-evaluator probe (M1 in `.omo/plans/rule-scaling-1024.md`, Q1 in the
+/// 1024 design review): parse the packet once into the `STATE` scratch exactly as
+/// the shipped entry does, then walk 1024 real `FsRuleEntry` slots through
+/// `bpf_loop` running the shipped per-rule body — match, token buckets
+/// (rate decode, refill, division), stats bumps, redirect collection and the
+/// DSCP rewrite. The rule and the scan state are read through their map
+/// pointers, so the callback frame carries no rule copy and no `ChunkState`
+/// copy; a drop or a terminal-CLEAR match ends the walk through the scratch
+/// `stop` flag, the way a shipped chunk ends its span.
+#[xdp]
+#[inline(never)]
+pub fn flowspec_probe_real(ctx: XdpContext) -> u32 {
+    let packet = XdpPacket::new(&ctx);
+    if !engine::begin(&packet) {
+        return xdp_action::XDP_PASS;
+    }
+    // SAFETY: bpf_loop (helper 181) is available to XDP programs on the
+    // kernel this data plane targets; the callback is a static function of
+    // the same object and the context is NULL.
+    unsafe {
+        bpf_loop(
+            PROBE_FS_ENTRIES,
+            flowspec_probe_real_cb as *mut c_void,
+            core::ptr::null_mut(),
+            0,
+        );
+    }
+    xdp_action::XDP_PASS
+}
+
+/// One real-rule step. Returns 0 to continue the walk and 1 to stop (the
+/// only values the verifier accepts from a `bpf_loop` callback).
+unsafe extern "C" fn flowspec_probe_real_cb(index: u64, _ctx: u64) -> u64 {
+    // SAFETY: bpf_loop passes the zero-indexed loop counter; nr_loops is
+    // PROBE_FS_ENTRIES, so the u64-to-u32 narrowing is lossless.
+    let index = index as u32;
+    let Some(rule_ptr) = PROBE_FS.get_ptr(index) else {
+        return 0;
+    };
+    let Some(state_ptr) = STATE.get_ptr_mut(0) else {
+        return 0;
+    };
+    // SAFETY: both pointers reference live map values owned by this CPU.
+    let entry = unsafe { &*rule_ptr };
+    let state = unsafe { &mut *state_ptr };
+    if state.stop != engine::Stop::Keep {
+        return 1;
+    }
+    if engine::probe_real_step(&ProbeIo, index, entry, state) {
+        1
+    } else {
+        0
+    }
+}
+
+/// Stand-in packet for the real-evaluator probe's action path.
+///
+/// `bpf_loop` (helper 181) takes only a stack-or-NULL callback context, so
+/// the program's `xdp_md` context cannot reach the callback and `apply_dscp`
+/// has no live packet to store into. The probe therefore runs the same
+/// `apply_actions` code against a map-resident 64-byte buffer: nothing is
+/// ever attached, so the substitution is invisible at runtime, while the
+/// DSCP read/TOS/checksum-write path stays in the verified program.
+struct ProbeIo;
+
+impl PktIo for ProbeIo {
+    fn len(&self) -> usize {
+        PROBE_PKT_BYTES as usize
+    }
+
+    fn read_u8(&self, offset: usize) -> Option<u8> {
+        let index = u32::try_from(offset).ok()?;
+        PROBE_PKT.get(index).copied()
+    }
+
+    fn read_into(&self, offset: usize, dst: &mut [u8]) -> bool {
+        for (i, byte) in dst.iter_mut().enumerate() {
+            let Some(index) = offset.checked_add(i) else {
+                return false;
+            };
+            let Some(value) = self.read_u8(index) else {
+                return false;
+            };
+            *byte = value;
+        }
+        true
+    }
+
+    fn write_u8(&self, offset: usize, value: u8) -> bool {
+        let Ok(index) = u32::try_from(offset) else {
+            return false;
+        };
+        let Some(slot) = PROBE_PKT.get_ptr_mut(index) else {
+            return false;
+        };
+        // SAFETY: the slot belongs to the current CPU and an XDP program does
+        // not preempt itself on the same CPU.
+        unsafe {
+            *slot = value;
+        }
+        true
+    }
+}

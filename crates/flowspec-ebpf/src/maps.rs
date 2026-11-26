@@ -121,6 +121,26 @@ pub static PROBE_COUNTER: PerCpuArray<u64> = PerCpuArray::with_max_entries(1, 0)
 #[map]
 pub static PROBE_SCRATCH: PerCpuArray<ProbeScratch> = PerCpuArray::with_max_entries(1, 0);
 
+/// Rule slots the real-evaluator probe walks: the 0.3.0 target count.
+pub const PROBE_FS_ENTRIES: u32 = 1024;
+
+// The M1 probe table (Q1 in `.omo/evidence/rule-scaling-1024-code-review.md`):
+// the shipped 168 B [`FsRuleEntry`] layout at the target count, kept apart
+// from `RULES0`/`RULES1` because the shipped chunk chain is sized by
+// `MAX_RULES` and must not change. Load-only like the other `PROBE_*` tables:
+// nothing is ever written to it and no attached program reads it.
+#[map]
+pub static PROBE_FS: Array<FsRuleEntry> = Array::with_max_entries(PROBE_FS_ENTRIES, 0);
+
+/// Bytes of the map-resident stand-in packet the real-evaluator probe's
+/// action path rewrites. A `bpf_loop` callback cannot carry the `xdp_md`
+/// context, so `apply_dscp` has no live packet to store into; see
+/// `probe::ProbeIo`.
+pub const PROBE_PKT_BYTES: u32 = 64;
+
+#[map]
+pub static PROBE_PKT: PerCpuArray<u8> = PerCpuArray::with_max_entries(PROBE_PKT_BYTES, 0);
+
 pub fn active_generation() -> u32 {
     ACTIVE.get(0).copied().unwrap_or(0)
 }

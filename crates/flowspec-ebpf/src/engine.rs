@@ -144,6 +144,52 @@ pub fn probe_scan<P: PktIo, const N: usize>(io: &P) {
     let _ = scan_span::<P, N>(io, 0);
 }
 
+/// Probe-only single-rule step: the body of [`scan_span`]'s loop applied to
+/// one slot of a table the caller walks.
+///
+/// The M1 probe (`flowspec_probe_real`) uses this so the verifier walks the
+/// same `rule_matches` + `apply_actions` call graph the shipped chunk uses,
+/// including the token-bucket refill, the stats bumps, the redirect
+/// collection and the DSCP rewrite. `entry` and `state` are references into
+/// map memory: the probe reads the 168 B rule and the 78 B [`ChunkState`]
+/// through their map pointers instead of copying either into the `bpf_loop`
+/// callback frame (512 B BPF stack cap). Production verdicts always come
+/// through [`chunk`].
+///
+/// Returns whether the scan stops at this rule (a drop or a terminal-CLEAR
+/// match), mirroring the `break` in [`scan_span`].
+pub fn probe_real_step<P: PktIo>(
+    io: &P,
+    rule_id: u32,
+    entry: &FsRuleEntry,
+    state: &mut ChunkState,
+) -> bool {
+    if !rule_matches(entry, &state.parsed.view) {
+        return false;
+    }
+    state.matched = true;
+    bump(rule_id, StatsKind::Matched);
+    let rule = RuleRef { id: rule_id, entry };
+    match apply_actions(io, &state.parsed, rule, &mut state.redirect) {
+        Outcome::Drop => {
+            bump(rule_id, StatsKind::Dropped);
+            state.stop = Stop::Drop;
+            true
+        }
+        Outcome::Pass { terminal } => {
+            bump(rule_id, StatsKind::Passed);
+            // RFC 8955 §7.3: terminal SET keeps evaluating subsequent
+            // rules; CLEAR stops at this rule.
+            if !terminal {
+                state.stop = Stop::Terminal;
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
 // The shared per-rule scan behind [`chunk`] and [`probe_scan`]. `N` is a
 // compile-time width: each probe program instantiates its own bounded walk
 // (the shipped chunk passes RULES_PER_CHUNK), so a probe never turns the

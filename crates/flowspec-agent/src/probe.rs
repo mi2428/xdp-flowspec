@@ -17,8 +17,12 @@
 //! `peak_states` counters. A successful load has no verifier log through
 //! aya 0.16's public API (its loader keeps only the failure log), so the
 //! loaded line reports those two as unavailable and appends the kernel's
-//! `verified_insns` count under its own name (post-DCE program length, not
-//! the verifier's processed-insn metric).
+//! `verified_insns` count under its own name. That count is the verifier's
+//! **processed-instruction** total, not the post-DCE program length that
+//! aya's `verified_instruction_count()` doc comment describes: the
+//! `flowspec_probe_chunk04` probe reports 539,222 for a 293-instruction
+//! program, so a loaded probe's number is directly comparable with the
+//! 1,000,000-insn verifier wall.
 
 use std::env;
 
