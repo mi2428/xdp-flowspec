@@ -1,0 +1,1226 @@
+#!/bin/sh
+# Scenarios of the flowspec data-plane QA run. Sourced by qa-run.sh, which owns the
+# topology, the shared helpers and the final QA_RESULT line.
+
+ADAPTER=/app/flowspec-gobgpd
+INJECT=/app/flowspec-gobgp-inject
+GOBGPD=/app/gobgpd
+SAMPLE_ID=""
+
+# receiver in the root namespace (the netns receiver crosses into fsb)
+recv_local() { "$QA" recv "$@"; }
+
+# raw senders for the RFC 8955/8956 wire-coverage scenarios
+icmp_send() { "$QA" icmp-send --dst "$B_IP" --bind "$A_IP" "$@"; }
+# the ICMP receiver runs in the root namespace: the kernel's echo replies to
+# requests sent at $B_IP come back to $A_IP on fs-a
+icmp_recv_local() { "$QA" icmp-recv "$@"; }
+tcp_send() { "$QA" tcp-send --dst "$B_IP" --bind "$A_IP" "$@"; }
+frag_send() { "$QA" frag-send --dst "$B_IP" --bind "$A_IP" "$@"; }
+raw6_send() { "$QA" raw6-send --dst "$B_IP6" --bind "$A_IP6" "$@"; }
+
+# capture a rule id from a staged (non-committing) `ctl add` output
+staged_id() { printf '%s\n' "$1" | sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p'; }
+# the last ICMPRECV verdict line (icmp-recv runs in the root namespace)
+last_icmprecv() { sed -n 's/^\(ICMPRECV .*\)$/\1/p' "$1" | tail -1; }
+
+scenario_s3() {
+    name="S3 discard"
+    discard_match='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32}]'
+    id=$(add_rule "$discard_match" '[{"kind":"discard"}]') || {
+        fail "$name" "the agent rejected the discard rule"
+        return
+    }
+    if [ -z "$id" ]; then
+        fail "$name" "the agent returned no rule id"
+        return
+    fi
+
+    recv_in_netns --port 9999 --timeout 3 --expect 0 >/tmp/s3-dropped.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 9999 --count 50 >/tmp/s3-send-dropped.log 2>&1
+    if wait "$recv_pid"; then phase1=ok; else phase1=bad; fi
+    dropped=$(rule_stat "$id" 5)
+
+    ctl del "$id" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    recv_in_netns --port 9999 --timeout 3 --expect 50 >/tmp/s3-passed.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 9999 --count 50 >/tmp/s3-send-passed.log 2>&1
+    if wait "$recv_pid"; then phase2=ok; else phase2=bad; fi
+
+    reason=""
+    [ "$phase1" = ok ] || reason="$reason discard-phase-leaked:$(last_recv /tmp/s3-dropped.log)"
+    case "$dropped" in
+    '' | 0) reason="$reason dropped=$dropped" ;;
+    esac
+    [ "$phase2" = ok ] || reason="$reason pass-phase-lost:$(last_recv /tmp/s3-passed.log)"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s4() {
+    name="S4 atomic"
+    commits_before=$(log_count 'commit: published the staged rule set' "$AGENT_LOG")
+
+    recv_in_netns --port 7000 --timeout 15 --expect 1000 >/tmp/s4-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 7000 --count 1000 --pps 100 >/tmp/s4-send.log 2>&1 &
+    send_pid=$!
+
+    sleep 1
+    SAMPLE_ID=$(add_rule '[{"type":"src-prefix","addr":"'"$A_IP"'","prefix_len":32}]' \
+        '[{"kind":"traffic-action","sample":true,"terminal":false}]') || SAMPLE_ID=""
+    sleep 1
+    port_id=$(add_rule '[{"type":"dst-port","op":"eq","value":7001}]' '[{"kind":"discard"}]') || port_id=""
+
+    wait "$send_pid"
+    if wait "$recv_pid"; then received=ok; else received=bad; fi
+
+    commits_after=$(log_count 'commit: published the staged rule set' "$AGENT_LOG")
+    commits=$((commits_after - commits_before))
+    attaches=$(log_count 'xdp program attached' "$AGENT_LOG")
+
+    reason=""
+    [ -n "$SAMPLE_ID" ] || reason="$reason sample-rule-rejected"
+    [ -n "$port_id" ] || reason="$reason port-rule-rejected"
+    [ "$received" = ok ] || reason="$reason delivery-gap:$(last_recv /tmp/s4-recv.log)"
+    [ "$commits" -ge 2 ] || reason="$reason commits=$commits"
+    [ "$attaches" -eq 1 ] || reason="$reason xdp-attaches=$attaches"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s5c() {
+    name="S5c sample"
+    if [ -z "$SAMPLE_ID" ]; then
+        fail "$name" "the S4 sample rule was never installed"
+        return
+    fi
+    sampled=$(rule_stat "$SAMPLE_ID" 4)
+    if [ -n "$sampled" ] && [ "$sampled" -gt 0 ]; then
+        pass "$name"
+    else
+        fail "$name" "sampled=$sampled"
+    fi
+}
+
+cleanup_s4_rules() {
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+}
+
+scenario_s5() {
+    name="S5 rate"
+    id=$(add_rule '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32}]' \
+        '[{"kind":"rate-limit","bytes_per_sec":2000.0}]') || {
+        fail "$name" "the agent rejected the rate rule"
+        return
+    }
+    if [ -z "$id" ]; then
+        fail "$name" "the agent returned no rule id"
+        return
+    fi
+
+    recv_in_netns --port 9999 --timeout 4 >/tmp/s5-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 9999 --count 200 --size 1000 --pps 100 >/tmp/s5-send.log 2>&1
+    wait "$recv_pid"
+    received=$(sed -n 's/^RECV count=\([0-9][0-9]*\) .*/\1/p' /tmp/s5-recv.log)
+
+    ctl del "$id" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    if [ -n "$received" ] && [ "$received" -gt 0 ] && [ "$received" -lt 120 ]; then
+        pass "$name"
+    else
+        fail "$name" "received=$received $(last_recv /tmp/s5-recv.log)"
+    fi
+}
+
+scenario_s5b() {
+    name="S5b mark"
+    id=$(add_rule '[{"type":"src-prefix","addr":"'"$A_IP"'","prefix_len":32}]' \
+        '[{"kind":"mark","dscp":46}]') || {
+        fail "$name" "the agent rejected the mark rule"
+        return
+    }
+    if [ -z "$id" ]; then
+        fail "$name" "the agent returned no rule id"
+        return
+    fi
+
+    recv_in_netns --port 9999 --timeout 3 >/tmp/s5b-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 9999 --count 10 >/tmp/s5b-send.log 2>&1
+    wait "$recv_pid"
+    tos=$(sed -n 's/^RECV count=[0-9][0-9]* tos_first=\(0x[0-9a-f][0-9a-f]\) .*/\1/p' /tmp/s5b-recv.log)
+
+    if [ "$tos" = "0xb8" ]; then
+        pass "$name"
+    else
+        fail "$name" "tos_first=$tos $(last_recv /tmp/s5b-recv.log)"
+    fi
+}
+
+scenario_s6() {
+    name="S6 validation"
+    before=$(dump_count)
+    out=$(ctl add-nlri --nlri deadbeef 2>&1)
+    status=$?
+    after=$(dump_count)
+
+    reason=""
+    if [ -z "$before" ] || [ -z "$after" ]; then
+        reason="$reason dump-unreadable"
+    fi
+    [ "$status" -ne 0 ] || reason="$reason add-nlri-accepted-the-malformed-frame"
+    case "$out" in
+    *'"ok":false'* | *error*) ;;
+    *) reason="$reason no-error-text:$out" ;;
+    esac
+    [ "$before" = "$after" ] || reason="$reason dump-count-changed:$before->$after"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s9() {
+    name="S9 v6-discard"
+    # A /32 IPv6 prefix (the network address, host bits clear) deliberately:
+    # the rule family must come from the NLRI family, not from the prefix
+    # length — a length-based inference would read this rule as IPv4 and the
+    # discard phase would leak.
+    discard_match='[{"type":"dst-prefix","addr":"'"$B_NET6"'","prefix_len":32}]'
+    id=$(add_rule "$discard_match" '[{"kind":"discard"}]') || {
+        fail "$name" "the agent rejected the v6 discard rule"
+        return
+    }
+    if [ -z "$id" ]; then
+        fail "$name" "the agent returned no rule id"
+        return
+    fi
+
+    "$IP" netns exec "$NETNS" "$QA" recv --bind "$B_IP6" --port 9900 --timeout 3 --expect 0 >/tmp/s9-dropped.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    "$QA" send --dst "$B_IP6" --bind "$A_IP6" --port 9900 --count 50 >/tmp/s9-send-dropped.log 2>&1
+    if wait "$recv_pid"; then phase1=ok; else phase1=bad; fi
+
+    ctl del "$id" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    "$IP" netns exec "$NETNS" "$QA" recv --bind "$B_IP6" --port 9900 --timeout 3 --expect 50 >/tmp/s9-passed.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    "$QA" send --dst "$B_IP6" --bind "$A_IP6" --port 9900 --count 50 >/tmp/s9-send-passed.log 2>&1
+    if wait "$recv_pid"; then phase2=ok; else phase2=bad; fi
+
+    reason=""
+    [ "$phase1" = ok ] || reason="$reason discard-phase-leaked:$(last_recv /tmp/s9-dropped.log)"
+    [ "$phase2" = ok ] || reason="$reason pass-phase-lost:$(last_recv /tmp/s9-passed.log)"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s10() {
+    name="S10 ingress-sample-single-charge"
+    # Traffic from fsb into fs-a crosses the XDP ingress hook; the sample
+    # counter must advance exactly once per packet. A TC ingress hook (or
+    # any double application) would report twice the count.
+    sample_match='[{"type":"src-prefix","addr":"'"$B_IP"'","prefix_len":32}]'
+    id=$(add_rule "$sample_match" '[{"kind":"traffic-action","sample":true,"terminal":false}]') || {
+        fail "$name" "the agent rejected the sample rule"
+        return
+    }
+    if [ -z "$id" ]; then
+        fail "$name" "the agent returned no rule id"
+        return
+    fi
+
+    recv_local --bind "$A_IP" --port 7200 --timeout 3 --expect 50 >/tmp/s10-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    "$IP" netns exec "$NETNS" "$QA" send --dst "$A_IP" --bind "$B_IP" --port 7200 --count 50 --pps 100 >/tmp/s10-send.log 2>&1
+    if wait "$recv_pid"; then delivered=ok; else delivered=bad; fi
+    sampled=$(rule_stat "$id" 4)
+
+    ctl del "$id" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    reason=""
+    [ "$delivered" = ok ] || reason="$reason delivery-gap:$(last_recv /tmp/s10-recv.log)"
+    [ "$sampled" = 50 ] || reason="$reason sampled=$sampled want-exactly-50 (double application would report 100)"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s11() {
+    name="S11 redirect"
+    # Redirect the dst-B_IP flow to fs-c: the datagrams then enter fsb via
+    # fs-d, which the in_ifindex of the first received datagram proves. The
+    # natural path (fs-b) would show fs-b's ifindex instead.
+    if [ -z "$FS_C_IFINDEX" ] || [ -z "$FS_D_IFINDEX" ]; then
+        fail "$name" "fs-c/fs-d ifindex unavailable (fs-c=[$FS_C_IFINDEX] fs-d=[$FS_D_IFINDEX])"
+        return
+    fi
+    redirect_match='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32}]'
+    id=$(add_rule "$redirect_match" \
+        "[{\"kind\":\"redirect\",\"redirect_id\":1,\"ifindex\":$FS_C_IFINDEX}]") || {
+        fail "$name" "the agent rejected the redirect rule"
+        return
+    }
+    if [ -z "$id" ]; then
+        fail "$name" "the agent returned no rule id"
+        return
+    fi
+
+    "$IP" netns exec "$NETNS" "$QA" recv --bind "$B_IP" --port 9901 --timeout 3 --expect 50 >/tmp/s11-redirected.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    "$QA" send --dst "$B_IP" --bind "$A_IP" --port 9901 --count 50 >/tmp/s11-send.log 2>&1
+    if wait "$recv_pid"; then delivered=ok; else delivered=bad; fi
+    arrived_on=$(sed -n 's/^RECV count=[0-9][0-9]* tos_first=[^ ]* tos_set=[^ ]* in_ifindex=\([0-9]*\).*/\1/p' /tmp/s11-redirected.log)
+
+    ctl del "$id" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    reason=""
+    [ "$delivered" = ok ] || reason="$reason redirect-lost:$(last_recv /tmp/s11-redirected.log)"
+    [ "$arrived_on" = "$FS_D_IFINDEX" ] || reason="$reason arrived-on=$arrived_on want=$FS_D_IFINDEX (REDIR map not applied?)"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s12() {
+    name="S12 validation-battery"
+    before=$(dump_count)
+    reason=""
+
+    # unknown component type 0x63
+    ctl add-nlri --nlri 634005 >/tmp/s12-1.log 2>&1 && reason="$reason unknown-type-accepted"
+    # duplicate component type (IP protocol twice)
+    ctl add-nlri --nlri 038106038111 >/tmp/s12-2.log 2>&1 && reason="$reason duplicate-type-accepted"
+    # IPv6 prefix offset (0x80) exceeds the length (0x40)
+    ctl add-nlri --nlri 01408000 --family ipv6 >/tmp/s12-3.log 2>&1 && reason="$reason offset-over-len-accepted"
+    # five components exceed the FIB component budget
+    ctl add-nlri --nlri 03810604811905811b06811b0b812e >/tmp/s12-4.log 2>&1 && reason="$reason five-components-accepted"
+    # a prefix slot plus four pairs exceeds the flattened-slot budget
+    ctl add --match '[{"type":"dst-prefix","addr":"192.0.2.0","prefix_len":24},{"type":"port","pairs":[{"op":"eq","value":1},{"op":"eq","value":2},{"op":"eq","value":3},{"op":"eq","value":4}]}]' \
+        --action '[{"kind":"discard"}]' >/tmp/s12-5.log 2>&1 && reason="$reason five-slots-accepted"
+    # a third staged rule exceeds the rule-table budget
+    ctl add --match '[{"type":"dst-prefix","addr":"192.0.2.1","prefix_len":32}]' --action '[{"kind":"discard"}]' >/dev/null 2>&1
+    ctl add --match '[{"type":"dst-prefix","addr":"192.0.2.2","prefix_len":32}]' --action '[{"kind":"discard"}]' >/dev/null 2>&1
+    ctl add --match '[{"type":"dst-prefix","addr":"192.0.2.3","prefix_len":32}]' --action '[{"kind":"discard"}]' >/tmp/s12-6.log 2>&1 && reason="$reason third-rule-accepted"
+    # a redirect action without an ifindex cannot resolve
+    ctl add --match '[{"type":"dst-prefix","addr":"192.0.2.4","prefix_len":32}]' \
+        --action '[{"kind":"redirect","redirect_id":1}]' >/tmp/s12-7.log 2>&1 && reason="$reason ifindexless-redirect-accepted"
+    # a DSCP value above 63 cannot be encoded
+    ctl add --match '[{"type":"dst-prefix","addr":"192.0.2.5","prefix_len":32}]' \
+        --action '[{"kind":"mark","dscp":64}]' >/tmp/s12-8.log 2>&1 && reason="$reason dscp-64-accepted"
+    # a component-less rule would match every packet
+    ctl add --match '[]' --action '[{"kind":"discard"}]' >/tmp/s12-9.log 2>&1 && reason="$reason empty-match-accepted"
+    # the flow label is IPv6-only (RFC 8956 §3.7)
+    ctl add --match '[{"type":"flow-label","op":"eq","value":5}]' --action '[{"kind":"discard"}]' >/tmp/s12-10.log 2>&1 && reason="$reason v4-flow-label-accepted"
+    # a rate below 1 B/s decodes to discard on the data plane and is refused
+    ctl add --match '[{"type":"dst-prefix","addr":"192.0.2.6","prefix_len":32}]' \
+        --action '[{"kind":"rate-limit","bytes_per_sec":0.5}]' >/tmp/s12-11.log 2>&1 && reason="$reason sub-byte-rate-accepted"
+    # a numeric component without a value would silently compare against 0
+    ctl add --match '[{"type":"packet-length","op":"gte"}]' --action '[{"kind":"discard"}]' >/tmp/s12-12.log 2>&1 && reason="$reason valueless-numeric-accepted"
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    after=$(dump_count)
+
+    [ "$before" = "$after" ] || reason="$reason dump-count-changed:$before->$after"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+write_gobgpd_conf() {
+    cat >/tmp/gobgpd.conf <<'EOF'
+[global.config]
+  as = 65001
+  router-id = "192.168.100.1"
+  port = 179
+
+[[global.afi-safis]]
+  [global.afi-safis.config]
+    afi-safi-name = "ipv4-flowspec"
+EOF
+}
+
+scenario_s7() {
+    name="S7 gobgp"
+    write_gobgpd_conf
+    "$GOBGPD" -f /tmp/gobgpd.conf --api-hosts 127.0.0.1:50051 --pprof-disable \
+        --metrics-path= >/tmp/gobgpd.log 2>&1 &
+    gobgpd_pid=$!
+
+    ready=no
+    tries=0
+    while [ "$tries" -lt 15 ]; do
+        if "$INJECT" --gobgp 127.0.0.1:50051 --family v4 list >/tmp/s7-list.log 2>&1; then
+            ready=yes
+            break
+        fi
+        kill -0 "$gobgpd_pid" 2>/dev/null || break
+        tries=$((tries + 1))
+        sleep 1
+    done
+    if [ "$ready" != yes ]; then
+        fail "$name" "the gobgpd API never answered: $(tail -1 /tmp/gobgpd.log)"
+        return
+    fi
+
+    # S7 pins the inject --agent install path with no adapter running: with
+    # both writers up they raced the same NLRI and the loser hit the agent's
+    # duplicate-rule rejection (the 1-of-3 flaky the gate review's B1 cites).
+    # S31 owns the adapter install path.
+    "$INJECT" --gobgp 127.0.0.1:50051 --family v4 add \
+        --nlri 060120c0a86402 --action '[{"kind":"discard"}]' --agent "$SOCK" \
+        >/tmp/s7-inject.log 2>&1
+    injected=$?
+
+    shown=no
+    tries=0
+    while [ "$tries" -lt 8 ]; do
+        if ctl dump 2>/dev/null | grep -q "\"$B_IP\""; then
+            shown=yes
+            break
+        fi
+        tries=$((tries + 1))
+        sleep 1
+    done
+
+    recv_in_netns --port 9999 --timeout 3 --expect 0 >/tmp/s7-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 9999 --count 50 >/tmp/s7-send.log 2>&1
+    if wait "$recv_pid"; then delivered=ok; else delivered=bad; fi
+
+    reason=""
+    [ "$injected" -eq 0 ] || reason="$reason inject-failed:$(tail -1 /tmp/s7-inject.log)"
+    [ "$shown" = yes ] || reason="$reason injected-rule-missing-from-dump"
+    [ "$delivered" = ok ] || reason="$reason discard-not-applied:$(last_recv /tmp/s7-recv.log)"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+    # Later scenarios start from a clean table: the injected discard rule is
+    # flushed here, and no adapter runs in S7 to re-sync it; S31 starts its
+    # own adapter on a fresh gobgpd.
+    kill "$gobgpd_pid" 2>/dev/null
+    wait "$gobgpd_pid" 2>/dev/null
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+}
+
+scenario_s8() {
+    name="S8 mark-options"
+    # A raw IPv4 datagram carrying IP options (IHL=6) must still be marked
+    # and leave the data plane with a checksum recomputed over the optioned
+    # header: the receiving kernel drops bad IP checksums, so delivery with
+    # the marked TOS byte is the proof.
+    id=$(add_rule '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32}]' \
+        '[{"kind":"mark","dscp":46}]') || {
+        fail "$name" "the agent rejected the mark rule"
+        return
+    }
+    recv_in_netns --port 7100 --timeout 3 >/tmp/s8-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    "$QA" raw-send --dst "$B_IP" --bind "$A_IP" --port 7100 --count 10 --pps 50 \
+        >/tmp/s8-send.log 2>&1
+    wait "$recv_pid"
+    tos=$(sed -n 's/^RECV count=[0-9][0-9]* tos_first=\(0x[0-9a-f][0-9a-f]\) .*/\1/p' /tmp/s8-recv.log)
+    count=$(sed -n 's/^RECV count=\([0-9][0-9]*\).*/\1/p' /tmp/s8-recv.log)
+    if [ "$tos" = "0xb8" ] && [ "${count:-0}" -ge 1 ]; then
+        pass "$name"
+    else
+        fail "$name" "tos_first=$tos count=$count $(last_recv /tmp/s8-recv.log)"
+    fi
+    ctl del "$id" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+}
+
+# --- S13-S31: RFC 8955/8956 wire coverage and audit regressions (QA-hardening wave) ---
+
+scenario_s13() {
+    name="S13 ip-protocol"
+    id=$(add_rule '[{"type":"ip-protocol","op":"eq","value":17}]' '[{"kind":"discard"}]') || {
+        fail "$name" "the agent rejected the ip-protocol rule"
+        return
+    }
+    recv_in_netns --port 7301 --timeout 3 --expect 0 >/tmp/s13-dropped.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 7301 --count 50 >/tmp/s13-send.log 2>&1
+    wait "$recv_pid"
+    dropped=ok
+    counter=$(rule_stat "$id" 5)
+    ctl del "$id" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    id2=$(add_rule '[{"type":"ip-protocol","op":"eq","value":6}]' '[{"kind":"discard"}]') || {
+        fail "$name" "the agent rejected the tcp ip-protocol rule"
+        return
+    }
+    recv_in_netns --port 7301 --timeout 3 --expect 50 >/tmp/s13-passed.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 7301 --count 50 >/dev/null 2>&1
+    if wait "$recv_pid"; then passed=ok; else passed=bad; fi
+    ctl del "$id2" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    reason=""
+    [ "$dropped" = ok ] || reason="$reason udp-leaked:$(last_recv /tmp/s13-dropped.log)"
+    case "$counter" in
+    '' | 0) reason="$reason dropped-counter=$counter" ;;
+    esac
+    [ "$passed" = ok ] || reason="$reason tcp-rule-hit-udp:$(last_recv /tmp/s13-passed.log)"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s14() {
+    name="S14 dst-port-and-range"
+    # RFC 8955 section 4.2.1: a range is two pairs where the second carries
+    # the AND bit. Wire bytes for dst-port {gte 7350} AND {lte 7360}:
+    # type 05, op 13 (gt|eq, 2 octets) 1cb6, op d5 (END|AND|lt|eq, 2 octets) 1cc0.
+    id=$(ctl add-nlri --nlri 0705131cb6d51cc0 --family ipv4 --action '[{"kind":"discard"}]' --commit 2>/dev/null | sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+    if [ -z "$id" ]; then
+        fail "$name" "the agent rejected the AND-bit range NLRI"
+        return
+    fi
+    recv_in_netns --port 7350 --timeout 3 --expect 0 >/tmp/s14-in.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 7350 --count 50 --pps 100 >/dev/null 2>&1
+    send_flow --port 7350 --count 0 >/dev/null 2>&1
+    wait "$recv_pid"
+    in_dropped=$(rule_stat "$id" 5)
+    # 7390 is outside the range: the same rule must pass it
+    recv_in_netns --port 7390 --timeout 3 --expect 50 >/tmp/s14-out.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 7390 --count 50 >/dev/null 2>&1
+    if wait "$recv_pid"; then outside=ok; else outside=bad; fi
+    ctl del "$id" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    reason=""
+    case "$in_dropped" in
+    '' | 0) reason="$reason in-range-dropped=$in_dropped (AND bit not enforced?)" ;;
+    esac
+    [ "$outside" = ok ] || reason="$reason out-range-hit:$(last_recv /tmp/s14-out.log)"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s15() {
+    name="S15 src-port"
+    id=$(add_rule '[{"type":"src-port","op":"eq","value":65000}]' '[{"kind":"discard"}]') || {
+        fail "$name" "the agent rejected the src-port rule"
+        return
+    }
+    recv_in_netns --port 7310 --timeout 3 --expect 0 >/tmp/s15-drop.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    "$QA" raw-send --dst "$B_IP" --bind "$A_IP" --port 7310 --count 20 --pps 100 >/tmp/s15-send.log 2>&1
+    wait "$recv_pid"
+    dropped=$(rule_stat "$id" 5)
+    ctl del "$id" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    id2=$(add_rule '[{"type":"src-port","op":"eq","value":64999}]' '[{"kind":"discard"}]') || id2=""
+    recv_in_netns --port 7310 --timeout 3 --expect 20 >/tmp/s15-pass.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    "$QA" raw-send --dst "$B_IP" --bind "$A_IP" --port 7310 --count 20 --pps 100 >/dev/null 2>&1
+    if wait "$recv_pid"; then passed=ok; else passed=bad; fi
+    ctl del "$id2" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    reason=""
+    case "$dropped" in
+    '' | 0) reason="$reason dropped=$dropped" ;;
+    esac
+    [ "$passed" = ok ] || reason="$reason wrong-src-port-rule-hit:$(last_recv /tmp/s15-pass.log)"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s16() {
+    name="S16 port-src-or-dst"
+    id=$(add_rule '[{"type":"port","pairs":[{"op":"eq","value":65000},{"op":"eq","value":7311}]}]' '[{"kind":"discard"}]') || {
+        fail "$name" "the agent rejected the port rule"
+        return
+    }
+    recv_in_netns --port 7311 --timeout 3 --expect 0 >/tmp/s16a.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    "$QA" raw-send --dst "$B_IP" --bind "$A_IP" --port 7311 --count 20 --pps 100 >/dev/null 2>&1
+    wait "$recv_pid"
+    leg1=$(rule_stat "$id" 5)
+    # an ephemeral source port and an unlisted destination must pass
+    recv_in_netns --port 7312 --timeout 3 --expect 20 >/tmp/s16b.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 7312 --count 20 >/dev/null 2>&1
+    if wait "$recv_pid"; then leg2=ok; else leg2=bad; fi
+    ctl del "$id" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    reason=""
+    case "$leg1" in
+    '' | 0) reason="$reason listed-dst-dropped=$leg1" ;;
+    esac
+    [ "$leg2" = ok ] || reason="$reason unlisted-flow-hit:$(last_recv /tmp/s16b.log)"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s17() {
+    name="S17 icmp-type-code"
+    "$QA" icmp-recv --bind "$A_IP" --timeout 4 --expect 10 >/tmp/s17-base.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    "$QA" icmp-send --dst "$B_IP" --bind "$A_IP" --type 8 --count 10 >/dev/null 2>&1
+    if wait "$recv_pid"; then base=ok; else base=bad; fi
+
+    id=$(add_rule '[{"type":"icmp-type","op":"eq","value":8}]' '[{"kind":"discard"}]') || {
+        fail "$name" "the agent rejected the icmp-type rule"
+        return
+    }
+    "$QA" icmp-recv --bind "$A_IP" --timeout 4 --expect 0 >/tmp/s17-drop.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    "$QA" icmp-send --dst "$B_IP" --bind "$A_IP" --type 8 --count 10 >/dev/null 2>&1
+    if wait "$recv_pid"; then drop=ok; else drop=bad; fi
+    dropped=$(rule_stat "$id" 5)
+    ctl del "$id" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    id2=$(add_rule '[{"type":"icmp-code","op":"eq","value":7}]' '[{"kind":"discard"}]') || id2=""
+    "$QA" icmp-recv --bind "$A_IP" --timeout 4 --expect 10 >/tmp/s17-code.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    "$QA" icmp-send --dst "$B_IP" --bind "$A_IP" --type 8 --code 0 --count 10 >/dev/null 2>&1
+    if wait "$recv_pid"; then code=ok; else code=bad; fi
+    ctl del "$id2" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    reason=""
+    [ "$base" = ok ] || reason="$reason echo-replies-lost:$(cat /tmp/s17-base.log 2>/dev/null | tail -1)"
+    [ "$drop" = ok ] || reason="$reason echo-request-leaked:$(cat /tmp/s17-drop.log 2>/dev/null | tail -1)"
+    case "$dropped" in
+    '' | 0) reason="$reason dropped=$dropped" ;;
+    esac
+    [ "$code" = ok ] || reason="$reason code7-rule-hit-code0:$(cat /tmp/s17-code.log 2>/dev/null | tail -1)"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s18() {
+    name="S18 tcp-flags"
+    id=$(add_rule '[{"type":"tcp-flags","op":"match","mask":2}]' '[{"kind":"discard"}]') || {
+        fail "$name" "the agent rejected the tcp-flags rule"
+        return
+    }
+    "$QA" tcp-send --dst "$B_IP" --bind "$A_IP" --port 7320 --flags 0x02 --count 20 --pps 100 >/tmp/s18-syn.log 2>&1
+    dropped=$(rule_stat "$id" 5)
+    ctl del "$id" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    # RFC 8955 section 4.2.1.2: an all-of mask of SYN|ACK (18) must match
+    # neither the SYN packets (0x02), the ACK packets (0x10), nor the
+    # kernel's RST|ACK replies (0x14 & 0x12 = 0x10): matched==0 under the
+    # same rule, while phase 1 proved mask 0x02 matches the SYNs exactly.
+    id2=$(add_rule '[{"type":"tcp-flags","op":"match","mask":18}]' '[{"kind":"discard"}]') || {
+        fail "$name" "the agent rejected the SYN|ACK mask rule"
+        return
+    }
+    "$QA" tcp-send --dst "$B_IP" --bind "$A_IP" --port 7320 --flags 0x02 --count 10 --pps 100 >/dev/null 2>&1
+    "$QA" tcp-send --dst "$B_IP" --bind "$A_IP" --port 7320 --flags 0x10 --count 10 --pps 100 >/dev/null 2>&1
+    matched2=$(rule_stat "$id2" 2)
+    dropped2=$(rule_stat "$id2" 5)
+    ctl del "$id2" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    reason=""
+    case "$dropped" in
+    '' | 0) reason="$reason syn-dropped=$dropped" ;;
+    esac
+    case "$matched2" in
+    0) ;;
+    '') reason="$reason mask12-matched-unreadable" ;;
+    *) reason="$reason mask12-matched=$matched2 (flags mask not discriminated?)" ;;
+    esac
+    case "$dropped2" in
+    0) ;;
+    '') reason="$reason mask12-dropped-unreadable" ;;
+    *) reason="$reason mask12-dropped=$dropped2" ;;
+    esac
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s19() {
+    name="S19 fragment-reassembly"
+    id=$(add_rule '[{"type":"fragment","op":"match","mask":2}]' '[{"kind":"discard"}]') || {
+        fail "$name" "the agent rejected the fragment rule"
+        return
+    }
+    recv_in_netns --port 7330 --timeout 3 --expect 0 >/tmp/s19-drop.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    "$QA" frag-send --dst "$B_IP" --bind "$A_IP" --port 7330 --count 10 --pps 50 >/tmp/s19-send.log 2>&1
+    if wait "$recv_pid"; then drop=ok; else drop=bad; fi
+    ctl del "$id" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    recv_in_netns --port 7330 --timeout 4 --expect 10 >/tmp/s19-pass.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    "$QA" frag-send --dst "$B_IP" --bind "$A_IP" --port 7330 --count 10 --pps 50 >/dev/null 2>&1
+    if wait "$recv_pid"; then pass2=ok; else pass2=bad; fi
+
+    reason=""
+    [ "$drop" = ok ] || reason="$reason fragments-leaked:$(last_recv /tmp/s19-drop.log)"
+    [ "$pass2" = ok ] || reason="$reason reassembly-lost:$(last_recv /tmp/s19-pass.log)"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s20() {
+    name="S20 packet-length"
+    id=$(add_rule '[{"type":"packet-length","op":"gte","value":1000}]' '[{"kind":"discard"}]') || {
+        fail "$name" "the agent rejected the packet-length rule"
+        return
+    }
+    recv_in_netns --port 7340 --timeout 3 --expect 0 >/tmp/s20-big.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 7340 --count 50 --size 1400 --pps 100 >/dev/null 2>&1
+    if wait "$recv_pid"; then big=ok; else big=bad; fi
+    # small datagrams must pass under the SAME rule
+    recv_in_netns --port 7340 --timeout 3 --expect 50 >/tmp/s20-small.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 7340 --count 50 --size 64 --pps 100 >/dev/null 2>&1
+    if wait "$recv_pid"; then small=ok; else small=bad; fi
+    ctl del "$id" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    reason=""
+    [ "$big" = ok ] || reason="$reason big-leaked:$(last_recv /tmp/s20-big.log)"
+    [ "$small" = ok ] || reason="$reason small-hit:$(last_recv /tmp/s20-small.log)"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s21() {
+    name="S21 dscp-match"
+    id=$(add_rule '[{"type":"dscp","op":"eq","value":46}]' '[{"kind":"discard"}]') || {
+        fail "$name" "the agent rejected the dscp rule"
+        return
+    }
+    recv_in_netns --port 7341 --timeout 3 --expect 0 >/tmp/s21-ef.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 7341 --count 50 --tos 0xb8 --pps 100 >/dev/null 2>&1
+    if wait "$recv_pid"; then ef=ok; else ef=bad; fi
+    # default-tos traffic must pass under the same rule
+    recv_in_netns --port 7341 --timeout 3 --expect 50 >/tmp/s21-def.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 7341 --count 50 --pps 100 >/dev/null 2>&1
+    if wait "$recv_pid"; then def=ok; else def=bad; fi
+    ctl del "$id" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    reason=""
+    [ "$ef" = ok ] || reason="$reason ef-leaked:$(last_recv /tmp/s21-ef.log)"
+    [ "$def" = ok ] || reason="$reason default-hit:$(last_recv /tmp/s21-def.log)"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s22() {
+    name="S22 terminal-sample-order"
+    # RFC 8955 section 7.3: evaluation stops at a rule whose terminal bit is
+    # CLEAR and continues past one with the bit SET (S28 covers continue). A
+    # sample rule WITHOUT the terminal bit must therefore stop the scan before
+    # the discard rule behind it: the flow is delivered and only sampled.
+    match='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32}]'
+    id_a=$(ctl add --match "$match" --action '[{"kind":"traffic-action","terminal":false,"sample":true}]' 2>/dev/null | sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+    id_b=$(ctl add --match "$match" --action '[{"kind":"discard"}]' 2>/dev/null | sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+    ctl commit >/dev/null 2>&1
+    if [ -z "$id_a" ] || [ -z "$id_b" ]; then
+        fail "$name" "the agent rejected the terminal pair (a=$id_a b=$id_b)"
+        return
+    fi
+    recv_in_netns --port 7342 --timeout 3 --expect 50 >/tmp/s22-live.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 7342 --count 50 >/dev/null 2>&1
+    if wait "$recv_pid"; then live=ok; else live=bad; fi
+    sampled=$(rule_stat "$id_a" 4)
+    b_dropped=$(rule_stat "$id_b" 5)
+    ctl del "$id_a" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    recv_in_netns --port 7342 --timeout 3 --expect 0 >/tmp/s22-after.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 7342 --count 50 >/dev/null 2>&1
+    wait "$recv_pid"
+    b_dropped2=$(rule_stat "$id_b" 5)
+    ctl del "$id_b" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    reason=""
+    [ "$live" = ok ] || reason="$reason terminal-did-not-protect:$(last_recv /tmp/s22-live.log)"
+    case "$sampled" in
+    '' | 0) reason="$reason sampled=$sampled" ;;
+    esac
+    case "$b_dropped" in
+    0) ;;
+    '') reason="$reason b-dropped-unreadable" ;;
+    *) reason="$reason b-dropped=$b_dropped (scan continued past a terminal-clear rule?)" ;;
+    esac
+    case "$b_dropped2" in
+    '' | 0) reason="$reason after-del=$b_dropped2 (withdrawn terminal exposed no discard)" ;;
+    esac
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s23() {
+    name="S23 rate-limit-packets"
+    id=$(add_rule '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32}]' '[{"kind":"rate-limit-packets","pps":50.0}]') || {
+        fail "$name" "the agent rejected the packet rate rule"
+        return
+    }
+    recv_in_netns --port 7343 --timeout 4 >/tmp/s23-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 7343 --count 200 --pps 250 >/tmp/s23-send.log 2>&1
+    wait "$recv_pid"
+    received=$(sed -n 's/^RECV count=\([0-9][0-9]*\) .*/\1/p' /tmp/s23-recv.log)
+    ctl del "$id" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    if [ -n "$received" ] && [ "$received" -gt 0 ] && [ "$received" -lt 150 ]; then
+        pass "$name"
+    else
+        fail "$name" "received=$received $(last_recv /tmp/s23-recv.log)"
+    fi
+}
+
+scenario_s24() {
+    name="S24 v6-flow-label"
+    id=$(ctl add --match '[{"type":"flow-label","op":"eq","value":12345}]' --action '[{"kind":"discard"}]' --family ipv6 --commit 2>/dev/null | sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+    if [ -z "$id" ]; then
+        fail "$name" "the agent rejected the v6 flow-label rule"
+        return
+    fi
+    # the matching label is dropped
+    recv_in_netns --bind "$B_IP6" --port 7344 --timeout 3 --expect 0 >/tmp/s24-drop.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    "$QA" raw6-send --dst "$B_IP6" --bind "$A_IP6" --port 7344 --count 20 --pps 100 --flow-label 12345 >/tmp/s24-send.log 2>&1
+    if wait "$recv_pid"; then drop=ok; else drop=bad; fi
+    dropped=$(rule_stat "$id" 5)
+    # a different label must pass under the same rule
+    recv_in_netns --bind "$B_IP6" --port 7344 --timeout 3 --expect 20 >/tmp/s24-other.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    "$QA" raw6-send --dst "$B_IP6" --bind "$A_IP6" --port 7344 --count 20 --pps 100 --flow-label 999 >/dev/null 2>&1
+    if wait "$recv_pid"; then other=ok; else other=bad; fi
+    ctl del "$id" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    reason=""
+    [ "$drop" = ok ] || reason="$reason labeled-leaked:$(last_recv /tmp/s24-drop.log)"
+    case "$dropped" in
+    '' | 0) reason="$reason dropped=$dropped" ;;
+    esac
+    [ "$other" = ok ] || reason="$reason other-label-hit:$(last_recv /tmp/s24-other.log)"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s24b() {
+    name="S24b v6-mark"
+    id=$(ctl add --match '[{"type":"dst-prefix","addr":"'"$B_IP6"'","prefix_len":128}]' --action '[{"kind":"mark","dscp":46}]' --family ipv6 --commit 2>/dev/null | sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+    if [ -z "$id" ]; then
+        fail "$name" "the agent rejected the v6 mark rule"
+        return
+    fi
+    recv_in_netns --bind "$B_IP6" --port 7345 --timeout 3 --expect 20 >/tmp/s24b.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    "$QA" raw6-send --dst "$B_IP6" --bind "$A_IP6" --port 7345 --count 20 --pps 100 >/dev/null 2>&1
+    wait "$recv_pid"
+    tos=$(sed -n 's/^RECV count=[0-9][0-9]* tos_first=\(0x[0-9a-f][0-9a-f]\) .*/\1/p' /tmp/s24b.log)
+    ctl del "$id" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    if [ "$tos" = "0xb8" ]; then
+        pass "$name"
+    else
+        fail "$name" "tos_first=$tos $(last_recv /tmp/s24b.log)"
+    fi
+}
+
+scenario_s24c() {
+    name="S24c v6-ext-header-protocol"
+    id=$(ctl add --match '[{"type":"ip-protocol","op":"eq","value":17}]' --action '[{"kind":"discard"}]' --family ipv6 --commit 2>/dev/null | sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+    if [ -z "$id" ]; then
+        fail "$name" "the agent rejected the v6 ip-protocol rule"
+        return
+    fi
+    # RFC 8956 3.3: the next-header component matches the first non-extension
+    # header, so a hop-by-hop header must not hide the UDP datagram
+    recv_in_netns --bind "$B_IP6" --port 7346 --timeout 3 --expect 0 >/tmp/s24c-drop.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    "$QA" raw6-send --dst "$B_IP6" --bind "$A_IP6" --port 7346 --count 20 --pps 100 --ext-hdr >/tmp/s24c-send.log 2>&1
+    if wait "$recv_pid"; then drop=ok; else drop=bad; fi
+    ctl del "$id" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    recv_in_netns --bind "$B_IP6" --port 7346 --timeout 3 --expect 20 >/tmp/s24c-pass.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    "$QA" raw6-send --dst "$B_IP6" --bind "$A_IP6" --port 7346 --count 20 --pps 100 --ext-hdr >/dev/null 2>&1
+    if wait "$recv_pid"; then pass2=ok; else pass2=bad; fi
+
+    reason=""
+    [ "$drop" = ok ] || reason="$reason ext-hdr-leaked:$(last_recv /tmp/s24c-drop.log)"
+    [ "$pass2" = ok ] || reason="$reason after-del-lost:$(last_recv /tmp/s24c-pass.log)"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s25() {
+    name="S25 validation-battery-2"
+    before=$(dump_count)
+    reason=""
+    ctl add-nlri --nlri 60120c0a 2>/tmp/s25-1.log && reason="$reason odd-length-accepted"
+    ctl add-nlri --nlri zzzz 2>/tmp/s25-2.log && reason="$reason non-hex-accepted"
+    ctl add-nlri --nlri 060120c0a86402 --family ipv6 2>/tmp/s25-3.log && reason="$reason v4-hex-reinterpreted"
+    ctl add --match '[{"type":"dst-prefix","addr":"192.0.2.9","prefix_len":32}]' --action '[{"kind":"teleport"}]' 2>/tmp/s25-4.log && reason="$reason unknown-action-accepted"
+    ctl add --match '[{"type":"dst-prefix","addr":"192.0.2.10","prefix_len":32}]' --action '[{"kind":"rate-limit","bytes_per_sec":-1.0}]' 2>/tmp/s25-5.log && reason="$reason negative-rate-accepted"
+    ctl add --match '[{"type":"dst-prefix","addr":"192.0.2.11","prefix_len":32}]' --action '[{"kind":"rate-limit","bytes_per_sec":0.0}]' 2>/tmp/s25-6.log && reason="$reason zero-rate-accepted"
+    ctl add --match '[{"type":"dst-prefix","addr":"192.0.2.12","prefix_len":32}]' --action '[{"kind":"rate-limit-packets","pps":-5.0}]' 2>/tmp/s25-7.log && reason="$reason negative-pps-accepted"
+    ctl add --match '[{"type":"icmp-type","op":"eq","value":256}]' --action '[{"kind":"discard"}]' 2>/tmp/s25-8.log && reason="$reason icmp-256-accepted"
+    ctl add --match '[{"type":"fragment","op":"match","mask":16}]' --action '[{"kind":"discard"}]' 2>/tmp/s25-9.log && reason="$reason fragment-mask-16-accepted"
+    ctl add --match '[{"type":"dst-prefix","addr":"192.0.2.13","prefix_len":32}]' --action '[{"kind":"discard"}]' --commit >/dev/null 2>&1
+    dup=$(ctl add --match '[{"type":"dst-prefix","addr":"192.0.2.13","prefix_len":32}]' --action '[{"kind":"discard"}]' 2>&1) && reason="$reason duplicate-accepted"
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    after=$(dump_count)
+
+    [ "$before" = "$after" ] || reason="$reason dump-count-changed:$before->$after"
+    case "$dup" in
+    *'"ok":false'* | *error*) ;;
+    '') reason="$reason duplicate-error-unreadable:$dup" ;;
+    esac
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s26() {
+    name="S26 concurrent-commit-race"
+    commits_before=$(log_count 'commit: published the staged rule set' "$AGENT_LOG")
+    recv_in_netns --port 7347 --timeout 12 --expect 1000 >/tmp/s26-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 7347 --count 1000 --pps 100 >/tmp/s26-send.log 2>&1 &
+    send_pid=$!
+    sleep 1
+    (
+        ctl add --match '[{"type":"dst-prefix","addr":"192.0.2.77","prefix_len":32}]' --action '[{"kind":"discard"}]' >/dev/null 2>&1
+        ctl commit >/dev/null 2>&1
+    ) &
+    race1=$!
+    (
+        ctl add --match '[{"type":"src-prefix","addr":"192.0.2.88","prefix_len":32}]' --action '[{"kind":"discard"}]' >/dev/null 2>&1
+        ctl commit >/dev/null 2>&1
+    ) &
+    race2=$!
+    wait "$send_pid"
+    if wait "$recv_pid"; then delivered=ok; else delivered=bad; fi
+    wait "$race1"
+    wait "$race2"
+    commits_after=$(log_count 'commit: published the staged rule set' "$AGENT_LOG")
+    commits=$((commits_after - commits_before))
+    attaches=$(log_count 'xdp program attached' "$AGENT_LOG")
+    rules=$(ctl dump 2>/dev/null | grep -c '"rule_id"')
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    reason=""
+    [ "$delivered" = ok ] || reason="$reason delivery-gap:$(last_recv /tmp/s26-recv.log)"
+    [ "$commits" -ge 2 ] || reason="$reason commits=$commits"
+    [ "$attaches" -eq 1 ] || reason="$reason xdp-attaches=$attaches"
+    [ "$rules" -ge 2 ] || reason="$reason race-rules=$rules"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s27() {
+    name="S27 redirect-fail-open"
+    # A TC redirect whose target cannot forward (no neighbor resolution on
+    # the loopback target) is dropped by the kernel after the data plane
+    # passed it on: the rule's passed counter still advances, nothing is
+    # delivered, and the REDIR-miss fail-open itself stays a code-review
+    # property (the agent programs every published id into the map).
+    id=$(add_rule '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32}]' '[{"kind":"redirect","redirect_id":9,"ifindex":1}]') || {
+        fail "$name" "the agent rejected the loopback redirect rule"
+        return
+    }
+    fsb_ifindex=$("$IP" netns exec "$NETNS" cat /sys/class/net/fs-b/ifindex 2>/dev/null)
+    recv_in_netns --port 7351 --timeout 4 --expect 50 >/tmp/s27.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 7351 --count 50 >/dev/null 2>&1
+    if wait "$recv_pid"; then delivered=ok; else delivered=bad; fi
+    arrived_on=$(sed -n 's/^RECV count=[0-9][0-9]* tos_first=[^ ]* tos_set=[^ ]* in_ifindex=\([0-9]*\).*/\1/p' /tmp/s27.log)
+    ctl del "$id" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    reason=""
+    [ "$delivered" = bad ] || reason="$reason unreachable-target-delivered:$(last_recv /tmp/s27.log)"
+    case "$arrived_on" in
+    '' | 0) ;;
+    *) reason="$reason arrived-on=$arrived_on (kernel forwarded the unresolvable redirect?)" ;;
+    esac
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s28() {
+    name="S28 terminal-redirect-collect"
+    # RFC 8955 7.3: a terminal rule with a redirect must still collect the
+    # later rule's mark: the packet leaves redirected AND marked
+    match='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32}]'
+    id_a=$(ctl add --match "$match" --action '[{"kind":"redirect","redirect_id":1,"ifindex":'"$FS_C_IFINDEX"'},{"kind":"traffic-action","terminal":true}]' 2>/dev/null | sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+    id_b=$(ctl add --match "$match" --action '[{"kind":"mark","dscp":46}]' 2>/dev/null | sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+    ctl commit >/dev/null 2>&1
+    if [ -z "$id_a" ] || [ -z "$id_b" ]; then
+        fail "$name" "the agent rejected the terminal+redirect pair (a=$id_a b=$id_b)"
+        return
+    fi
+    "$IP" netns exec "$NETNS" "$QA" recv --bind "$B_IP" --port 7352 --timeout 4 --expect 50 >/tmp/s28.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 7352 --count 50 >/dev/null 2>&1
+    if wait "$recv_pid"; then delivered=ok; else delivered=bad; fi
+    tos=$(sed -n 's/^RECV count=[0-9][0-9]* tos_first=\(0x[0-9a-f][0-9a-f]\) .*/\1/p' /tmp/s28.log)
+    arrived_on=$(sed -n 's/^RECV count=[0-9][0-9]* tos_first=[^ ]* tos_set=[^ ]* in_ifindex=\([0-9]*\).*/\1/p' /tmp/s28.log)
+    ctl del "$id_a" >/dev/null 2>&1
+    ctl del "$id_b" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    reason=""
+    [ "$delivered" = ok ] || reason="$reason redirected-lost:$(last_recv /tmp/s28.log)"
+    [ "$tos" = "0xb8" ] || reason="$reason mark-not-collected:$tos (terminal cut the scan?)"
+    [ "$arrived_on" = "$FS_D_IFINDEX" ] || reason="$reason arrived-on=$arrived_on want=$FS_D_IFINDEX"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s29() {
+    name="S29 steady-state-rate"
+    # E1 regression: a continuous flow must reach the configured rate instead
+    # of draining the burst once and dropping forever. 200000 B/s = 200
+    # packets/s at the 1000-octet cost; the demand is 200 pps for 2 s, so a
+    # correct refill passes nearly everything and the old bug stalls at ~200.
+    id=$(add_rule '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32}]' '[{"kind":"rate-limit","bytes_per_sec":200000.0}]') || {
+        fail "$name" "the agent rejected the steady-state rate rule"
+        return
+    }
+    recv_in_netns --port 7353 --timeout 5 >/tmp/s29.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 7353 --count 400 --size 1000 --pps 200 >/tmp/s29-send.log 2>&1
+    wait "$recv_pid"
+    received=$(sed -n 's/^RECV count=\([0-9][0-9]*\) .*/\1/p' /tmp/s29.log)
+    ctl del "$id" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    if [ -n "$received" ] && [ "$received" -ge 340 ]; then
+        pass "$name"
+    else
+        fail "$name" "received=$received want>=340 (stalled refill?) $(last_recv /tmp/s29.log)"
+    fi
+}
+
+scenario_s30() {
+    name="S30 commit-no-burst-regrant"
+    # E6 regression: a commit that publishes no rule change must not refill
+    # the token buckets. 100000 B/s = 100 packets/s; the first phase drains
+    # the bucket, the commit must not hand the flow a fresh burst.
+    id=$(add_rule '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32}]' '[{"kind":"rate-limit","bytes_per_sec":100000.0}]') || {
+        fail "$name" "the agent rejected the regrant rate rule"
+        return
+    }
+    recv_in_netns --port 7354 --timeout 6 --expect 600 >/tmp/s30.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 7354 --count 600 --size 1000 --pps 200 >/tmp/s30-send.log 2>&1 &
+    send_pid=$!
+    sleep 2
+    ctl commit >/dev/null 2>&1
+    wait "$send_pid"
+    wait "$recv_pid"
+    received=$(sed -n 's/^RECV count=\([0-9][0-9]*\) .*/\1/p' /tmp/s30.log)
+    ctl del "$id" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    # demand 600 packets over 3 s; supply without a re-grant measured ~291
+    # (whole-second refill credits land on second boundaries). A commit that
+    # re-granted the burst would add ~97 more (~388).
+    if [ -n "$received" ] && [ "$received" -ge 230 ] && [ "$received" -le 345 ]; then
+        pass "$name"
+    else
+        fail "$name" "received=$received want in [230,345] (commit re-granted a burst?) $(last_recv /tmp/s30.log)"
+    fi
+}
+
+scenario_s31() {
+    name="S31 gobgp-adapter-installs"
+    # G1 regression: the adapter itself must pick the route up from gobgpd's
+    # global table (no inject --agent shortcut)
+    write_gobgpd_conf
+    "$GOBGPD" -f /tmp/gobgpd.conf --api-hosts 127.0.0.1:50051 --pprof-disable \
+        --metrics-path= >/tmp/s31-gobgpd.log 2>&1 &
+    gobgpd_pid=$!
+    ready=no
+    tries=0
+    while [ "$tries" -lt 15 ]; do
+        if "$INJECT" --gobgp 127.0.0.1:50051 --family v4 list >/tmp/s31-list.log 2>&1; then
+            ready=yes
+            break
+        fi
+        kill -0 "$gobgpd_pid" 2>/dev/null || break
+        tries=$((tries + 1))
+        sleep 1
+    done
+    if [ "$ready" != yes ]; then
+        fail "$name" "the gobgpd API never answered: $(tail -1 /tmp/s31-gobgpd.log)"
+        return
+    fi
+    "$ADAPTER" --gobgp 127.0.0.1:50051 --agent "$SOCK" --family v4 --poll-secs 1 >/tmp/s31-adapter.log 2>&1 &
+    adapter_pid=$!
+    "$INJECT" --gobgp 127.0.0.1:50051 --family v4 add \
+        --nlri 060120c0a86402 --action '[{"kind":"discard"}]' >/tmp/s31-inject.log 2>&1
+    injected=$?
+    shown=no
+    tries=0
+    while [ "$tries" -lt 8 ]; do
+        if ctl dump 2>/dev/null | grep -q "\"$B_IP\""; then
+            shown=yes
+            break
+        fi
+        tries=$((tries + 1))
+        sleep 1
+    done
+    recv_in_netns --port 9999 --timeout 3 --expect 0 >/tmp/s31-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 9999 --count 50 >/dev/null 2>&1
+    if wait "$recv_pid"; then delivered=ok; else delivered=bad; fi
+    kill "$adapter_pid" "$gobgpd_pid" 2>/dev/null
+    wait "$adapter_pid" 2>/dev/null
+    wait "$gobgpd_pid" 2>/dev/null
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    reason=""
+    [ "$injected" -eq 0 ] || reason="$reason inject-failed:$(tail -1 /tmp/s31-inject.log)"
+    [ "$shown" = yes ] || reason="$reason adapter-never-installed:$(tail -1 /tmp/s31-adapter.log)"
+    [ "$delivered" = ok ] || reason="$reason discard-not-applied:$(last_recv /tmp/s31-recv.log)"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}

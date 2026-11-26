@@ -1,0 +1,21 @@
+[package]
+name = "flowspec-common"
+version = "0.1.0"
+authors = ["mi2428"]
+edition = "2021"
+description = "Shared no_std types for the FlowSpec data plane: NLRI codec, match evaluator, FS-FIB contract"
+license = "MIT OR GPL-2.0-or-later"
+repository = "https://github.com/mi2428/xdp-flowspec"
+keywords = ["bgp", "flowspec", "ebpf", "xdp", "networking"]
+categories = ["network-programming", "no-std"]
+rust-version = "1.85"
+
+[features]
+default = ["std"]
+std = ["dep:serde"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"], optional = true }
+
+[dev-dependencies]
+serde_json = "1"

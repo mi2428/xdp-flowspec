@@ -1,0 +1,9 @@
+[workspace]
+members = ["crates/flowspec-common", "crates/flowspec-ebpf", "crates/flowspec-agent", "crates/flowspec-ctl", "crates/flowspec-gobgp", "crates/flowspec-qa"]
+resolver = "2"
+
+[profile.release]
+debug = true
+
+[profile.release.package.flowspec-ebpf]
+debug = "full"

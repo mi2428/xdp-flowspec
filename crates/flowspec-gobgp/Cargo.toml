@@ -1,0 +1,30 @@
+[package]
+name = "flowspec-gobgp"
+version = "0.1.0"
+authors = ["mi2428"]
+edition = "2021"
+description = "GoBGP gRPC integration for the xdp-flowspec data plane"
+license = "MIT OR GPL-2.0-or-later"
+repository = "https://github.com/mi2428/xdp-flowspec"
+keywords = ["bgp", "flowspec", "gobgp", "networking"]
+categories = ["network-programming"]
+rust-version = "1.85"
+
+[[bin]]
+name = "flowspec-gobgpd"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+flowspec-common = { path = "../flowspec-common" }
+prost = "0.13"
+prost-types = "0.13"
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tonic = "0.13"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[build-dependencies]
+tonic-build = "0.13"

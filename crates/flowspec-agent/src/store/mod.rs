@@ -1,0 +1,490 @@
+//! The staged/published rule store.
+//!
+//! `staged` is the desired rule table since daemon start; `commit` publishes
+//! it wholesale (REDIR entries → inactive RULES buffer → ACTIVE flip) and the
+//! next commit waits [`COMMIT_GRACE`] before it rewrites the retired buffer,
+//! because a packet may still be walking it.
+//!
+//! Rule ids are `u32` and are never recycled (`flush` keeps the counter, so a
+//! withdrawn rule keeps the id its clients may still name). A daemon that
+//! installs more than `u32::MAX - 1` rules over its lifetime answers
+//! `rule_id_exhausted` and has to be restarted; at 1000 adds/s that is about
+//! 50 days, and the id space is a protocol-wide limit (`rule_id` is a `u32`
+//! in the shared request/dump types).
+//!
+//! Statistics: STATS/TOKENS are slot-indexed PerCpuArrays shared by both rule
+//! buffers, so the global row is cumulative since daemon start while a
+//! per-rule row belongs to whatever rule occupied its slot last. `commit`
+//! resets the state of a slot only when the slot's rule entry changed; an
+//! unchanged rule keeps its counters and token bucket.
+
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use flowspec_common::fib::{rule_precedence, FsRuleEntry, StatsKind, MAX_RULES};
+use flowspec_common::proto::{DumpedRule, RuleJson, RuleStatsJson};
+
+use crate::convert::{invalid, prepare_rule, InvalidRule};
+use crate::dump::rule_json;
+
+/// A packet may still be reading the retired rule buffer right after the
+/// ACTIVE flip; the next commit must wait this long before overwriting it.
+pub(crate) const COMMIT_GRACE: Duration = Duration::from_millis(200);
+
+/// The store re-checks the grace after each sleep and refuses to overwrite
+/// the retired buffer when the clock did not move. A monotonic clock needs a
+/// single sleep; two re-checks leave room for coarse clock resolution while
+/// keeping the critical section bounded.
+const MAX_GRACE_RECHECKS: usize = 2;
+
+pub(crate) trait FibBackend: Send {
+    fn active_index(&mut self) -> Result<u32>;
+    fn write_rules(&mut self, buffer: u32, entries: &[FsRuleEntry]) -> Result<()>;
+    fn flip_active(&mut self, buffer: u32) -> Result<()>;
+    /// Program the REDIR entries the published rule set resolves to
+    /// (REDIR map key = redirect id, value = egress ifindex).
+    fn write_redirects(&mut self, entries: &[(u32, u32)]) -> Result<()>;
+    /// Drop REDIR entries that no published rule references anymore.
+    fn remove_redirects(&mut self, ids: &[u32]) -> Result<()>;
+    /// Reset the STATS/TOKENS rows of `slots`, whose rule entry changed at
+    /// the publication that just happened. Slots of unchanged rules must not
+    /// be touched: their counters and token buckets stay meaningful.
+    fn zero_rule_state(&mut self, slots: &[usize]) -> Result<()>;
+    fn read_stats(&mut self, slot: usize) -> Result<[u64; StatsKind::COUNT]>;
+    /// The data plane's counter row for packets that matched no rule.
+    fn read_global_stats(&mut self) -> Result<[u64; StatsKind::COUNT]>;
+}
+
+pub(crate) trait Clock: Send + Sync {
+    fn now(&self) -> Instant;
+    fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+}
+
+pub(crate) struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move { tokio::time::sleep(duration).await })
+    }
+}
+
+/// Monotonic record of the last ACTIVE flip, readable without the store
+/// lock: the server waits out the retired-buffer grace before it takes the
+/// mutex, so a commit can no longer block every other request for 200ms.
+pub(crate) struct GraceGate<C: Clock> {
+    clock: Arc<C>,
+    epoch: Instant,
+    /// Nanoseconds since `epoch` of the last flip; [`NEVER_FLIPPED`] before
+    /// the first one.
+    flipped_at: AtomicU64,
+}
+
+const NEVER_FLIPPED: u64 = u64::MAX;
+
+impl<C: Clock> GraceGate<C> {
+    fn new(clock: Arc<C>) -> Self {
+        let epoch = clock.now();
+        Self {
+            clock,
+            epoch,
+            flipped_at: AtomicU64::new(NEVER_FLIPPED),
+        }
+    }
+
+    /// Time left before the retired buffer may be rewritten (None: no flip
+    /// yet, or the grace has already elapsed).
+    pub(crate) fn remaining(&self) -> Option<Duration> {
+        let flipped = self.flipped_at.load(Ordering::Acquire);
+        if flipped == NEVER_FLIPPED {
+            return None;
+        }
+        let elapsed = Duration::from_nanos(self.elapsed_ns().saturating_sub(flipped));
+        (elapsed < COMMIT_GRACE).then(|| COMMIT_GRACE - elapsed)
+    }
+
+    pub(crate) async fn wait(&self, duration: Duration) {
+        self.clock.sleep(duration).await;
+    }
+
+    fn mark_flip(&self) {
+        self.flipped_at
+            .store(self.elapsed_ns().min(NEVER_FLIPPED - 1), Ordering::Release);
+    }
+
+    fn elapsed_ns(&self) -> u64 {
+        let elapsed = self.clock.now().saturating_duration_since(self.epoch);
+        u64::try_from(elapsed.as_nanos()).unwrap_or(NEVER_FLIPPED - 1)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum StoreError {
+    InvalidRule(InvalidRule),
+    TableFull,
+    IdExhausted,
+    UnknownRule(u32),
+    Backend(anyhow::Error),
+}
+
+impl StoreError {
+    pub(crate) const fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidRule(_) => "invalid_rule",
+            Self::TableFull => "rule_table_full",
+            Self::IdExhausted => "rule_id_exhausted",
+            Self::UnknownRule(_) => "unknown_rule",
+            Self::Backend(_) => "commit_failed",
+        }
+    }
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidRule(err) => write!(formatter, "{err}"),
+            Self::TableFull => write!(formatter, "the rule table already holds {MAX_RULES} rules"),
+            Self::IdExhausted => formatter.write_str("the rule id space is exhausted"),
+            Self::UnknownRule(rule_id) => write!(formatter, "no staged rule with id {rule_id}"),
+            Self::Backend(err) => write!(formatter, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+impl From<anyhow::Error> for StoreError {
+    fn from(err: anyhow::Error) -> Self {
+        Self::Backend(err)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct StagedRule {
+    id: u32,
+    entry: FsRuleEntry,
+    /// REDIR (redirect id, ifindex) entries this rule's actions resolve to.
+    redirects: Vec<(u32, u32)>,
+}
+
+/// Copy of the staged set taken before a mutation. The server restores it
+/// when the commit that was meant to publish the mutation fails: a commit
+/// that returns an error published nothing, so the data plane and the staged
+/// set must not drift apart.
+#[derive(Clone)]
+pub(crate) struct StagedSnapshot(Vec<StagedRule>);
+
+pub(crate) struct RuleStore<B: FibBackend, C: Clock> {
+    backend: B,
+    clock: Arc<C>,
+    grace: Arc<GraceGate<C>>,
+    /// The desired rule set, changed by `add_rule`/`del_rule`/`flush` and
+    /// published wholesale by `commit`.
+    staged: Vec<StagedRule>,
+    /// What the data plane serves, in slot (= precedence) order.
+    active: Vec<StagedRule>,
+    /// The REDIR entries backing `active` (union of their redirects).
+    active_redirects: Vec<(u32, u32)>,
+    /// Redirect ids that dropped out of the active set and await removal at
+    /// the next commit: removing them immediately could strand a packet that
+    /// is still walking the just-retired buffer inside the grace window.
+    pending_redirect_removals: Vec<u32>,
+    committed: bool,
+    next_id: u32,
+}
+
+impl<B: FibBackend, C: Clock> RuleStore<B, C> {
+    pub(crate) fn new(backend: B, clock: C) -> Self {
+        let clock = Arc::new(clock);
+        let grace = Arc::new(GraceGate::new(Arc::clone(&clock)));
+        Self {
+            backend,
+            clock,
+            grace,
+            staged: Vec::new(),
+            active: Vec::new(),
+            active_redirects: Vec::new(),
+            pending_redirect_removals: Vec::new(),
+            committed: false,
+            next_id: 1,
+        }
+    }
+
+    pub(crate) fn add_rule(&mut self, rule: &RuleJson) -> Result<u32, StoreError> {
+        // validate first: a caller that sends an invalid rule while the table
+        // is full deserves invalid_rule, not rule_table_full
+        let prepared = prepare_rule(rule).map_err(StoreError::InvalidRule)?;
+        // An exact duplicate of a rule that is staged, or still published and
+        // not staged for removal, can never match traffic the original does
+        // not match: it would only burn one of the MAX_RULES slots.
+        if let Some(duplicate) = self.duplicate_of(&prepared.entry, &prepared.redirects) {
+            return Err(StoreError::InvalidRule(invalid(format!(
+                "the rule duplicates rule {duplicate} (same family, components and actions)"
+            ))));
+        }
+        if self.staged.len() >= MAX_RULES {
+            return Err(StoreError::TableFull);
+        }
+        let id = self.next_id;
+        self.next_id = id.checked_add(1).ok_or(StoreError::IdExhausted)?;
+        self.staged.push(StagedRule {
+            id,
+            entry: prepared.entry,
+            redirects: prepared.redirects,
+        });
+        Ok(id)
+    }
+
+    pub(crate) fn del_rule(&mut self, rule_id: u32) -> Result<(), StoreError> {
+        let position = self
+            .staged
+            .iter()
+            .position(|rule| rule.id == rule_id)
+            .ok_or(StoreError::UnknownRule(rule_id))?;
+        self.staged.remove(position);
+        Ok(())
+    }
+
+    pub(crate) fn flush(&mut self) {
+        self.staged.clear();
+    }
+
+    pub(crate) fn snapshot(&self) -> StagedSnapshot {
+        StagedSnapshot(self.staged.clone())
+    }
+
+    pub(crate) fn restore(&mut self, snapshot: StagedSnapshot) {
+        self.staged = snapshot.0;
+    }
+
+    pub(crate) async fn commit(&mut self) -> Result<usize, StoreError> {
+        self.wait_out_grace().await?;
+
+        let active = self.backend.active_index()?;
+        let buffer = match active {
+            0 => 1,
+            1 => 0,
+            other => {
+                return Err(StoreError::Backend(anyhow::anyhow!(
+                    "the ACTIVE map holds invalid rule buffer {other}"
+                )))
+            }
+        };
+
+        let mut published = self.staged.clone();
+        published.sort_by(|left, right| {
+            rule_precedence(&left.entry, &right.entry).then(left.id.cmp(&right.id))
+        });
+        let entries: Vec<FsRuleEntry> = published.iter().map(|rule| rule.entry).collect();
+        let redirects = published_redirects(&published)?;
+
+        // Redirect ids queued by an earlier commit left the published set at
+        // least one grace window ago, so no packet can resolve them anymore.
+        // They go before `write_redirects`: the old order ran this after the
+        // flip, where a full REDIR map failed the write first and stranded
+        // every queued id until a restart. An id that this commit re-adds must
+        // survive — removing it would delete the entry `write_redirects` is
+        // about to program.
+        let mut stale = std::mem::take(&mut self.pending_redirect_removals);
+        stale.retain(|id| !redirects.iter().any(|(new_id, _)| new_id == id));
+        if let Err(err) = self.backend.remove_redirects(&stale) {
+            // nothing is published yet: keep the ids queued for the next
+            // commit and let the caller undo its staging
+            self.pending_redirect_removals = stale;
+            return Err(StoreError::Backend(err));
+        }
+
+        // The REDIR entries must exist before the new rule set goes live; a
+        // packet that reads a stale one between the two map writes sees an
+        // ifindex that is still valid (REDIR is not part of the double
+        // buffer, but per-entry updates are atomic).
+        self.backend.write_redirects(&redirects)?;
+        // The ACTIVE rule set keeps its STATS/TOKENS rows until the flip:
+        // zeroing them before publishing re-granted every token bucket and
+        // wiped the counters of rules that did not change (E6).
+        self.backend.write_rules(buffer, &entries)?;
+        self.backend.flip_active(buffer)?;
+
+        // Publish point: the data plane now serves `published`, so the store's
+        // view is finalized here, before any best-effort post-processing. A
+        // failure below must never turn a published commit into an error: the
+        // caller would "roll back" a rule that is live in the data plane.
+        let reset_slots: Vec<usize> = entries
+            .iter()
+            .enumerate()
+            .filter(|(slot, entry)| self.active.get(*slot).map(|rule| rule.entry) != Some(**entry))
+            .map(|(slot, _)| slot)
+            .collect();
+        let retired_redirects = std::mem::replace(&mut self.active_redirects, redirects);
+        self.active = published;
+        self.committed = true;
+        self.grace.mark_flip();
+        // ids that just left the published set stay reachable through the
+        // buffer that was ACTIVE until this flip; the next commit removes
+        // them once its grace window has closed
+        self.pending_redirect_removals = retired_redirects
+            .iter()
+            .filter(|(id, _)| !self.active_redirects.iter().any(|(new_id, _)| new_id == id))
+            .map(|(id, _)| *id)
+            .collect();
+
+        // Only slots whose entry changed are reset. A rule that moved to
+        // another slot because a higher-precedence rule was inserted starts
+        // with fresh state: STATS/TOKENS are slot-indexed, so its counters
+        // and bucket cannot follow it. Its new slot's previous occupant is
+        // byte-wise different, which is exactly what this reset covers.
+        if let Err(err) = self.backend.zero_rule_state(&reset_slots) {
+            tracing::warn!(
+                %err,
+                slots = reset_slots.len(),
+                "cannot reset the changed rule slots; their previous counters and token buckets stay in place"
+            );
+        }
+
+        tracing::info!(
+            rules = entries.len(),
+            buffer,
+            redirects = self.active_redirects.len(),
+            resets = reset_slots.len(),
+            "commit: published the staged rule set"
+        );
+        Ok(entries.len())
+    }
+
+    /// Wait out the retired-buffer grace. The server already does this
+    /// outside the lock, so a request served from there only sleeps the
+    /// residual; the re-check keeps the store safe for direct callers.
+    async fn wait_out_grace(&mut self) -> Result<(), StoreError> {
+        for _ in 0..MAX_GRACE_RECHECKS {
+            let Some(wait) = self.grace.remaining() else {
+                return Ok(());
+            };
+            tracing::debug!(
+                wait_ms = wait.as_millis(),
+                "waiting out the retired-buffer grace"
+            );
+            self.clock.sleep(wait).await;
+        }
+        match self.grace.remaining() {
+            None => Ok(()),
+            Some(_) => Err(StoreError::Backend(anyhow::anyhow!(
+                "the grace clock did not advance; refusing to overwrite the retired rule buffer"
+            ))),
+        }
+    }
+
+    /// The grace record, cloneable without holding the store lock.
+    pub(crate) fn grace_gate(&self) -> Arc<GraceGate<C>> {
+        Arc::clone(&self.grace)
+    }
+
+    /// Time left in the retired-buffer grace (None: safe to publish).
+    pub(crate) fn grace_remaining(&self) -> Option<Duration> {
+        self.grace.remaining()
+    }
+
+    pub(crate) fn dump(&self) -> (Vec<DumpedRule>, bool) {
+        let rules = self
+            .active
+            .iter()
+            .map(|rule| DumpedRule {
+                rule_id: rule.id,
+                rule: rule_json(&rule.entry, &rule.redirects),
+            })
+            .collect();
+        (rules, self.committed)
+    }
+
+    pub(crate) fn stats(&mut self) -> Result<(Vec<RuleStatsJson>, RuleStatsJson), StoreError> {
+        let mut per_rule = Vec::with_capacity(self.active.len());
+        let mut global = RuleStatsJson::default();
+        for (slot, rule) in self.active.iter().enumerate() {
+            let counts = self.backend.read_stats(slot)?;
+            add_counts(&mut global, counts);
+            per_rule.push(rule_stats(rule.id, counts));
+        }
+        add_counts(&mut global, self.backend.read_global_stats()?);
+        Ok((per_rule, global))
+    }
+
+    /// The id of a staged rule with this exact entry and redirect resolution,
+    /// or of a published rule that is not staged for removal.
+    fn duplicate_of(&self, entry: &FsRuleEntry, redirects: &[(u32, u32)]) -> Option<u32> {
+        let same =
+            |rule: &StagedRule| rule.entry == *entry && same_redirects(&rule.redirects, redirects);
+        self.staged
+            .iter()
+            .find(|rule| same(rule))
+            .or_else(|| {
+                self.active
+                    .iter()
+                    .filter(|active| !self.staged.iter().any(|staged| staged.id == active.id))
+                    .find(|active| same(active))
+            })
+            .map(|rule| rule.id)
+    }
+}
+
+/// Order-insensitive equality: two rules that redirect the same ids to the
+/// same interfaces carry the same action set, whatever the JSON order was.
+fn same_redirects(left: &[(u32, u32)], right: &[(u32, u32)]) -> bool {
+    left.len() == right.len() && left.iter().all(|entry| right.contains(entry))
+}
+
+#[cfg(test)]
+mod tests;
+
+/// Union of the published rules' redirect resolutions, one entry per id.
+/// Two published rules that resolve the same id to different egress
+/// interfaces would silently program one of the two while `dump` reported
+/// each rule its own ifindex, so the conflict is an error instead.
+fn published_redirects(published: &[StagedRule]) -> Result<Vec<(u32, u32)>, StoreError> {
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for rule in published {
+        for (id, ifindex) in &rule.redirects {
+            match out.iter().find(|(seen, _)| seen == id) {
+                Some((_, existing)) if existing != ifindex => {
+                    return Err(StoreError::InvalidRule(invalid(format!(
+                        "redirect id {id} resolves to both {existing} and {ifindex} across published rules"
+                    ))));
+                }
+                Some(_) => {}
+                None => out.push((*id, *ifindex)),
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn rule_stats(
+    rule_id: u32,
+    [matched, passed, sampled, dropped, marked]: [u64; StatsKind::COUNT],
+) -> RuleStatsJson {
+    RuleStatsJson {
+        rule_id,
+        matched,
+        passed,
+        sampled,
+        dropped,
+        marked,
+    }
+}
+
+fn add_counts(
+    global: &mut RuleStatsJson,
+    [matched, passed, sampled, dropped, marked]: [u64; StatsKind::COUNT],
+) {
+    global.matched += matched;
+    global.passed += passed;
+    global.sampled += sampled;
+    global.dropped += dropped;
+    global.marked += marked;
+}

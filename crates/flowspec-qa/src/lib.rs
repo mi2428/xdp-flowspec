@@ -1,0 +1,1286 @@
+//! Pure pieces of the flowspec QA traffic helper: the CLI shape the VM scenario
+//! driver invokes, TOS parsing and formatting, and the receive verdict rules.
+//! The socket code lives in `main.rs` so this module stays unit-testable.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::time::Duration;
+
+use clap::{Args, Parser, Subcommand};
+
+pub const DEFAULT_SIZE: usize = 64;
+pub const DEFAULT_PPS: f64 = 100.0;
+pub const DEFAULT_TIMEOUT_SECS: f64 = 3.0;
+/// Four IPv4 NOP options: one word of options, so the raw header has IHL=6
+/// and exercises the data plane's optioned-header paths.
+pub const RAW_NOP_OPTIONS: [u8; 4] = [0x01, 0x01, 0x01, 0x01];
+/// Source port of the raw-sent datagrams (the receiver only filters on the
+/// destination port).
+pub const RAW_SOURCE_PORT: u16 = 65_000;
+/// Identifier and sequence of the ICMP echo-shaped datagrams.
+pub const ICMP_IDENTIFIER: u16 = 0x4653;
+pub const ICMP_SEQUENCE: u16 = 1;
+/// Sequence and acknowledge constants of the raw TCP datagrams.
+pub const TCP_SEQUENCE: u32 = 0x1000;
+pub const TCP_ACKNOWLEDGE: u32 = 0x2000;
+pub const TCP_WINDOW: u16 = 8192;
+/// Base identification of the UDP fragmentation pairs; the frag-send loop
+/// offsets it by the datagram index so concurrent pairs cannot share an id.
+pub const FRAG_ID_BASE: u16 = 0x4600;
+/// An 8-octet IPv6 hop-by-hop header (RFC 8200 §4.3): next header UDP, one
+/// header-extents word, then a PadN option (type 0x01, four value octets).
+pub const HOP_BY_HOP_PADN: [u8; 8] = [17, 0x00, 0x01, 0x04, 0x00, 0x00, 0x00, 0x00];
+/// The 20-bit flow-label space (RFC 8200 §3): values above it cannot be
+/// encoded into the IPv6 header.
+pub const FLOW_LABEL_MAX: u32 = 0xfffff;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "flowspec-qa",
+    version,
+    about = "UDP traffic helper for the flowspec data-plane QA harness"
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Send a fixed number of UDP datagrams at a fixed rate.
+    Send(SendArgs),
+    /// Receive UDP datagrams and report the count and first TOS byte.
+    Recv(RecvArgs),
+    /// Send hand-built IPv4+UDP datagrams with IP options over a raw socket.
+    /// The IPv4 header checksum is computed over the optioned header; the
+    /// receiving kernel drops the datagram if the data plane's rewrite of a
+    /// marked packet leaves it wrong.
+    RawSend(RawSendArgs),
+    /// Send hand-built IPv4+ICMP datagrams (echo-shaped by default) over a
+    /// raw socket, with the ICMP checksum computed over the segment.
+    IcmpSend(IcmpSendArgs),
+    /// Receive raw ICMP datagrams on an IPPROTO_ICMP socket and report the
+    /// count and first ICMP type.
+    IcmpRecv(IcmpRecvArgs),
+    /// Send hand-built IPv4+TCP datagrams carrying a flags mask over a raw
+    /// socket, with the pseudo-header checksum computed.
+    TcpSend(TcpSendArgs),
+    /// Send each datagram as TWO IPv4 fragments the receiving kernel must
+    /// reassemble into one UDP datagram per pair.
+    FragSend(FragSendArgs),
+    /// Send complete IPv6+UDP datagrams (optionally behind a hop-by-hop
+    /// extension header) with a computed pseudo-header checksum.
+    Raw6Send(Raw6SendArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct SendArgs {
+    /// Destination address.
+    #[arg(long, value_name = "IP")]
+    pub dst: IpAddr,
+    /// Destination UDP port.
+    #[arg(long, value_name = "PORT")]
+    pub port: u16,
+    /// Number of datagrams to send.
+    #[arg(long, value_name = "N")]
+    pub count: u64,
+    /// Payload size in bytes.
+    #[arg(long, default_value_t = DEFAULT_SIZE, value_name = "BYTES")]
+    pub size: usize,
+    /// Datagrams per second.
+    #[arg(long, default_value_t = DEFAULT_PPS, value_name = "PPS")]
+    pub pps: f64,
+    /// IP TOS/DSCP byte, decimal or 0x hex.
+    #[arg(long, value_parser = parse_tos, value_name = "0xNN")]
+    pub tos: Option<u8>,
+    /// Source address; defaults to the wildcard address of the destination family.
+    #[arg(long, value_name = "IP")]
+    pub bind: Option<IpAddr>,
+}
+
+#[derive(Debug, Args)]
+pub struct RawSendArgs {
+    /// Destination address (IPv4).
+    #[arg(long, value_name = "IP")]
+    pub dst: IpAddr,
+    /// Source address (IPv4); the address on the hooked interface.
+    #[arg(long, value_name = "IP")]
+    pub bind: IpAddr,
+    /// Destination UDP port.
+    #[arg(long, value_name = "PORT")]
+    pub port: u16,
+    /// Number of datagrams to send.
+    #[arg(long, value_name = "N")]
+    pub count: u64,
+    /// Payload size in bytes.
+    #[arg(long, default_value_t = DEFAULT_SIZE, value_name = "BYTES")]
+    pub size: usize,
+    /// Datagrams per second.
+    #[arg(long, default_value_t = DEFAULT_PPS, value_name = "PPS")]
+    pub pps: f64,
+    /// IPv4 flags byte ORed into the header's flags field (DF=0x40, MF=0x10).
+    #[arg(long, default_value_t = 0, value_parser = parse_tos, value_name = "0xNN")]
+    pub flags: u8,
+}
+
+#[derive(Debug, Args)]
+pub struct IcmpSendArgs {
+    /// Destination address (IPv4).
+    #[arg(long, value_name = "IP")]
+    pub dst: IpAddr,
+    /// Source address (IPv4); the address on the hooked interface.
+    #[arg(long, value_name = "IP")]
+    pub bind: IpAddr,
+    /// ICMP type (8 = echo request, 0 = echo reply).
+    #[arg(long, value_name = "TYPE")]
+    pub r#type: u8,
+    /// ICMP code.
+    #[arg(long, default_value_t = 0, value_name = "CODE")]
+    pub code: u8,
+    /// Number of datagrams to send.
+    #[arg(long, value_name = "N")]
+    pub count: u64,
+    /// Datagrams per second.
+    #[arg(long, default_value_t = DEFAULT_PPS, value_name = "PPS")]
+    pub pps: f64,
+}
+
+#[derive(Debug, Args)]
+pub struct IcmpRecvArgs {
+    /// Address to bind the raw ICMP socket to.
+    #[arg(long, value_name = "IP")]
+    pub bind: IpAddr,
+    /// Seconds to keep receiving.
+    #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECS, value_name = "SECS")]
+    pub timeout: f64,
+    /// Exit successfully only when this many ICMP datagrams arrive.
+    #[arg(long, value_name = "N")]
+    pub expect: u64,
+}
+
+#[derive(Debug, Args)]
+pub struct TcpSendArgs {
+    /// Destination address (IPv4).
+    #[arg(long, value_name = "IP")]
+    pub dst: IpAddr,
+    /// Source address (IPv4); the address on the hooked interface.
+    #[arg(long, value_name = "IP")]
+    pub bind: IpAddr,
+    /// Destination TCP port.
+    #[arg(long, value_name = "PORT")]
+    pub port: u16,
+    /// Number of datagrams to send.
+    #[arg(long, value_name = "N")]
+    pub count: u64,
+    /// Datagrams per second.
+    #[arg(long, default_value_t = DEFAULT_PPS, value_name = "PPS")]
+    pub pps: f64,
+    /// TCP flags mask (SYN=0x02, ACK=0x10, ...).
+    #[arg(long, value_parser = parse_tos, value_name = "0xNN")]
+    pub flags: u8,
+}
+
+#[derive(Debug, Args)]
+pub struct FragSendArgs {
+    /// Destination address (IPv4).
+    #[arg(long, value_name = "IP")]
+    pub dst: IpAddr,
+    /// Source address (IPv4); the address on the hooked interface.
+    #[arg(long, value_name = "IP")]
+    pub bind: IpAddr,
+    /// Destination UDP port of the reassembled datagram.
+    #[arg(long, value_name = "PORT")]
+    pub port: u16,
+    /// Number of datagrams, each sent as a two-fragment pair.
+    #[arg(long, value_name = "N")]
+    pub count: u64,
+    /// Datagram pairs per second.
+    #[arg(long, default_value_t = DEFAULT_PPS, value_name = "PPS")]
+    pub pps: f64,
+}
+
+#[derive(Debug, Args)]
+pub struct Raw6SendArgs {
+    /// Destination address (IPv6).
+    #[arg(long, value_name = "IP")]
+    pub dst: IpAddr,
+    /// Source address (IPv6); the address on the hooked interface.
+    #[arg(long, value_name = "IP")]
+    pub bind: IpAddr,
+    /// Destination UDP port.
+    #[arg(long, value_name = "PORT")]
+    pub port: u16,
+    /// Number of datagrams to send.
+    #[arg(long, value_name = "N")]
+    pub count: u64,
+    /// Datagrams per second.
+    #[arg(long, default_value_t = DEFAULT_PPS, value_name = "PPS")]
+    pub pps: f64,
+    /// IPv6 flow label (20 bits).
+    #[arg(long, default_value_t = 0, value_name = "N")]
+    pub flow_label: u32,
+    /// Prepend an 8-octet hop-by-hop (PadN) extension header.
+    #[arg(long)]
+    pub ext_hdr: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct RecvArgs {
+    /// UDP port to bind.
+    #[arg(long, value_name = "PORT")]
+    pub port: u16,
+    /// Seconds to keep receiving.
+    #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECS, value_name = "SECS")]
+    pub timeout: f64,
+    /// Exit successfully only when exactly this many datagrams arrive.
+    #[arg(long, value_name = "N")]
+    pub expect: Option<u64>,
+    /// Address to bind; defaults to the IPv4 wildcard address.
+    #[arg(long, value_name = "IP")]
+    pub bind: Option<IpAddr>,
+}
+
+/// Parse a TOS/DSCP byte written as decimal (`184`) or hex (`0xb8`).
+pub fn parse_tos(text: &str) -> Result<u8, String> {
+    let (digits, radix) = match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        Some(rest) => (rest, 16),
+        None => (text, 10),
+    };
+    if digits.is_empty() {
+        return Err(not_a_tos(text));
+    }
+    u8::from_str_radix(digits, radix).map_err(|_| not_a_tos(text))
+}
+
+fn not_a_tos(text: &str) -> String {
+    format!("{text:?} is not a TOS byte: expected 0..=255 or 0x00..=0xff")
+}
+
+/// Render a TOS byte the way the scenario driver greps for it.
+pub fn tos_text(tos: u8) -> String {
+    format!("0x{tos:02x}")
+}
+
+/// The TOS byte carried by an ancillary message, when the message is the IPv4
+/// IP_TOS or IPv6 IPV6_TCLASS option the receiver asked the kernel for. Linux
+/// sends the IPv4 option as one octet and the IPv6 option as an int.
+pub fn ancillary_tos(level: i32, kind: i32, data: &[u8]) -> Option<u8> {
+    match (level, kind) {
+        (libc::IPPROTO_IP, libc::IP_TOS) => data.first().copied(),
+        (libc::IPPROTO_IPV6, libc::IPV6_TCLASS) => {
+            let bytes: [u8; 4] = data.get(..4)?.try_into().ok()?;
+            u8::try_from(i32::from_ne_bytes(bytes)).ok()
+        }
+        _ => None,
+    }
+}
+
+/// The arriving interface index carried by an IP_PKTINFO (IPv4) or
+/// IPV6_PKTINFO (IPv6) ancillary message: both pktinfo structs start with
+/// the interface index as a native-endian 32-bit value.
+pub fn ancillary_ifindex(level: i32, kind: i32, data: &[u8]) -> Option<u32> {
+    match (level, kind) {
+        (libc::IPPROTO_IP, libc::IP_PKTINFO) => {
+            let bytes: [u8; 4] = data.get(..4)?.try_into().ok()?;
+            u32::try_from(i32::from_ne_bytes(bytes)).ok()
+        }
+        (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO) => {
+            let bytes: [u8; 4] = data.get(..4)?.try_into().ok()?;
+            Some(u32::from_ne_bytes(bytes))
+        }
+        _ => None,
+    }
+}
+
+/// The RFC 1071 internet checksum over `header` (an even-length IPv4 header
+/// with the checksum field either zeroed or already filled in).
+pub fn ipv4_checksum(header: &[u8]) -> u16 {
+    checksum_parts(&[header])
+}
+
+/// The RFC 1071 internet checksum over concatenated byte slices. An odd
+/// final octet is padded with zero, and an odd-length slice continues into
+/// the next slice (a transport checksum concatenates the pseudo-header with
+/// the segment, so the padding rule spans the concatenation, not each part).
+pub fn checksum_parts(parts: &[&[u8]]) -> u16 {
+    let mut sum = 0u32;
+    let mut high = true;
+    for byte in parts.iter().copied().flatten() {
+        sum += u32::from(*byte) << (if high { 8 } else { 0 });
+        high = !high;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// The IPv4 pseudo-header of RFC 768/9293 transport checksums: source and
+/// destination address, a zero octet, the protocol number and the
+/// upper-layer length.
+fn ipv4_pseudo_header(src: Ipv4Addr, dst: Ipv4Addr, protocol: u8, len: usize) -> [u8; 12] {
+    let mut pseudo = [0u8; 12];
+    pseudo[..4].copy_from_slice(&src.octets());
+    pseudo[4..8].copy_from_slice(&dst.octets());
+    pseudo[9] = protocol;
+    pseudo[10..12].copy_from_slice(&(len as u16).to_be_bytes());
+    pseudo
+}
+
+/// Build one raw IPv4+UDP datagram with IPv4 options (sent with IP_HDRINCL):
+/// `options` must be a non-empty multiple of four option octets, and the
+/// IPv4 checksum is computed over the optioned header so the receiving
+/// kernel accepts the packet before the data plane rewrites it. `flags`
+/// carries the 3-bit IPv4 flags field (DF=0x40, MF=0x10) and is ORed into
+/// the flags octet.
+pub fn build_ipv4_udp_packet(
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    sport: u16,
+    dport: u16,
+    options: &[u8],
+    flags: u8,
+    payload: &[u8],
+) -> Result<Vec<u8>, String> {
+    if options.is_empty() || options.len() % 4 != 0 {
+        return Err("options must be a non-empty multiple of 4 octets".into());
+    }
+    let header_len = 20 + options.len();
+    if header_len > 60 {
+        return Err("the header exceeds the 60-octet IPv4 limit".into());
+    }
+    let total_len = header_len + 8 + payload.len();
+    if total_len > usize::from(u16::MAX) {
+        return Err("the datagram exceeds the 65535-octet IPv4 limit".into());
+    }
+    let total_len = total_len as u16;
+    let mut packet = vec![0u8; usize::from(total_len)];
+    packet[0] = 0x40 | (header_len / 4) as u8;
+    packet[1] = 0;
+    packet[2..4].copy_from_slice(&total_len.to_be_bytes());
+    packet[4..6].copy_from_slice(&0x1234u16.to_be_bytes());
+    packet[6] |= flags;
+    packet[8] = 64;
+    packet[9] = 17;
+    packet[12..16].copy_from_slice(&src.octets());
+    packet[16..20].copy_from_slice(&dst.octets());
+    packet[20..20 + options.len()].copy_from_slice(options);
+    let udp = header_len;
+    packet[udp..udp + 2].copy_from_slice(&sport.to_be_bytes());
+    packet[udp + 2..udp + 4].copy_from_slice(&dport.to_be_bytes());
+    packet[udp + 4..udp + 6].copy_from_slice(&(8 + payload.len() as u16).to_be_bytes());
+    packet[udp + 6..udp + 8].copy_from_slice(&0u16.to_be_bytes());
+    packet[udp + 8..].copy_from_slice(payload);
+    let checksum = ipv4_checksum(&packet[..header_len]);
+    packet[10..12].copy_from_slice(&checksum.to_be_bytes());
+    Ok(packet)
+}
+
+/// Build one raw IPv4+ICMP datagram (sent with IP_HDRINCL): an 8-octet ICMP
+/// header (type, code, checksum, identifier, sequence) over `payload`, with
+/// the checksum computed per RFC 1071 over the ICMP segment alone (no
+/// pseudo-header, RFC 9500/792 ICMP rules).
+pub fn build_ipv4_icmp_packet(
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    icmp_type: u8,
+    icmp_code: u8,
+    payload: &[u8],
+) -> Result<Vec<u8>, String> {
+    let total_len = 20 + 8 + payload.len();
+    if total_len > usize::from(u16::MAX) {
+        return Err("the datagram exceeds the 65535-octet IPv4 limit".into());
+    }
+    let total_len = total_len as u16;
+    let mut packet = vec![0u8; usize::from(total_len)];
+    packet[0] = 0x45;
+    packet[2..4].copy_from_slice(&total_len.to_be_bytes());
+    packet[4..6].copy_from_slice(&0x1234u16.to_be_bytes());
+    packet[8] = 64;
+    packet[9] = 1;
+    packet[12..16].copy_from_slice(&src.octets());
+    packet[16..20].copy_from_slice(&dst.octets());
+    packet[20] = icmp_type;
+    packet[21] = icmp_code;
+    packet[24..26].copy_from_slice(&ICMP_IDENTIFIER.to_be_bytes());
+    packet[26..28].copy_from_slice(&ICMP_SEQUENCE.to_be_bytes());
+    packet[28..].copy_from_slice(payload);
+    let checksum = checksum_parts(&[&packet[20..]]);
+    packet[22..24].copy_from_slice(&checksum.to_be_bytes());
+    let header_checksum = ipv4_checksum(&packet[..20]);
+    packet[10..12].copy_from_slice(&header_checksum.to_be_bytes());
+    Ok(packet)
+}
+
+/// Build one raw IPv4+TCP datagram (sent with IP_HDRINCL): a 20-octet TCP
+/// header carrying `flags` (the 8-bit mask, e.g. 0x02 SYN, 0x10 ACK) over
+/// `payload`, with the checksum computed over the IPv4 pseudo-header plus
+/// the segment (RFC 9293 §13.1) and fixed sequence/acknowledge constants.
+pub fn build_ipv4_tcp_packet(
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    sport: u16,
+    dport: u16,
+    flags: u8,
+    payload: &[u8],
+) -> Result<Vec<u8>, String> {
+    let total_len = 20 + 20 + payload.len();
+    if total_len > usize::from(u16::MAX) {
+        return Err("the datagram exceeds the 65535-octet IPv4 limit".into());
+    }
+    let total_len = total_len as u16;
+    let mut packet = vec![0u8; usize::from(total_len)];
+    packet[0] = 0x45;
+    packet[2..4].copy_from_slice(&total_len.to_be_bytes());
+    packet[4..6].copy_from_slice(&0x1234u16.to_be_bytes());
+    packet[8] = 64;
+    packet[9] = 6;
+    packet[12..16].copy_from_slice(&src.octets());
+    packet[16..20].copy_from_slice(&dst.octets());
+    let tcp = 20;
+    packet[tcp..tcp + 2].copy_from_slice(&sport.to_be_bytes());
+    packet[tcp + 2..tcp + 4].copy_from_slice(&dport.to_be_bytes());
+    packet[tcp + 4..tcp + 8].copy_from_slice(&TCP_SEQUENCE.to_be_bytes());
+    packet[tcp + 8..tcp + 12].copy_from_slice(&TCP_ACKNOWLEDGE.to_be_bytes());
+    packet[tcp + 12] = 5 << 4;
+    packet[tcp + 13] = flags;
+    packet[tcp + 14..tcp + 16].copy_from_slice(&TCP_WINDOW.to_be_bytes());
+    packet[tcp + 20..].copy_from_slice(payload);
+    let checksum = checksum_parts(&[
+        &ipv4_pseudo_header(src, dst, 6, 20 + payload.len()),
+        &packet[tcp..],
+    ]);
+    packet[tcp + 16..tcp + 18].copy_from_slice(&checksum.to_be_bytes());
+    let header_checksum = ipv4_checksum(&packet[..20]);
+    packet[10..12].copy_from_slice(&header_checksum.to_be_bytes());
+    Ok(packet)
+}
+
+/// Build the two IPv4 fragments of one UDP datagram: fragment 1 carries the
+/// UDP header plus the first part of `payload` (a multiple of 8 octets, as
+/// the fragment offset is expressed in 8-octet units) with the MF flag set,
+/// fragment 2 carries the remainder at the matching offset with MF clear.
+/// The UDP checksum covers the WHOLE datagram (the reassembled segment), so
+/// the receiving kernel validates it only after reassembling the pair.
+pub fn build_ipv4_udp_fragments(
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    sport: u16,
+    dport: u16,
+    identification: u16,
+    payload: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    if payload.len() < 17 {
+        return Err("the payload must span a first part and a non-empty remainder".into());
+    }
+    let first_len = payload.len().div_ceil(2).div_ceil(8) * 8;
+    let remainder = payload.len() - first_len;
+    if remainder == 0 {
+        return Err("the second fragment would be empty".into());
+    }
+    let udp_len = 8 + payload.len();
+    let mut segment = vec![0u8; udp_len];
+    segment[..2].copy_from_slice(&sport.to_be_bytes());
+    segment[2..4].copy_from_slice(&dport.to_be_bytes());
+    segment[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
+    segment[6..8].copy_from_slice(&0u16.to_be_bytes());
+    segment[8..].copy_from_slice(payload);
+    let udp_checksum = checksum_parts(&[&ipv4_pseudo_header(src, dst, 17, udp_len), &segment]);
+    segment[6..8].copy_from_slice(&udp_checksum.to_be_bytes());
+
+    let mut first = segment.clone();
+    first.truncate(8 + first_len);
+    let first_total = 20 + first.len();
+    let mut first_packet = vec![0u8; first_total];
+    first_packet[0] = 0x45;
+    first_packet[2..4].copy_from_slice(&(first_total as u16).to_be_bytes());
+    first_packet[4..6].copy_from_slice(&identification.to_be_bytes());
+    first_packet[6] = 0x20; // MF set, fragment offset 0
+    first_packet[8] = 64;
+    first_packet[9] = 17;
+    first_packet[12..16].copy_from_slice(&src.octets());
+    first_packet[16..20].copy_from_slice(&dst.octets());
+    first_packet[20..].copy_from_slice(&first);
+    let checksum = ipv4_checksum(&first_packet[..20]);
+    first_packet[10..12].copy_from_slice(&checksum.to_be_bytes());
+
+    let rest = &payload[first_len..];
+    let second_total = 20 + rest.len();
+    let mut second_packet = vec![0u8; second_total];
+    second_packet[0] = 0x45;
+    second_packet[2..4].copy_from_slice(&(second_total as u16).to_be_bytes());
+    second_packet[4..6].copy_from_slice(&identification.to_be_bytes());
+    // The fragment offset counts from the start of the DATAGRAM DATA, so
+    // the second fragment resumes after the UDP header AND the first part
+    // of the payload: an offset of first_len/8 would overlap the first
+    // fragment's payload and the kernel would discard the pair.
+    let offset_units = ((8 + first_len) / 8) as u16;
+    second_packet[6..8].copy_from_slice(&offset_units.to_be_bytes());
+    second_packet[8] = 64;
+    second_packet[9] = 17;
+    second_packet[12..16].copy_from_slice(&src.octets());
+    second_packet[16..20].copy_from_slice(&dst.octets());
+    second_packet[20..].copy_from_slice(rest);
+    let checksum = ipv4_checksum(&second_packet[..20]);
+    second_packet[10..12].copy_from_slice(&checksum.to_be_bytes());
+    Ok((first_packet, second_packet))
+}
+
+/// Build one complete IPv6+UDP datagram (sent with IPV6_HDRINCL): version 6,
+/// zero traffic class, `flow_label` (20 bits), next header 17, hop limit 64,
+/// and a UDP checksum computed over the IPv6 pseudo-header (RFC 8200 §8.1:
+/// the kernel does not fix it under HDRINCL).
+pub fn build_ipv6_udp_packet(
+    src: Ipv6Addr,
+    dst: Ipv6Addr,
+    sport: u16,
+    dport: u16,
+    flow_label: u32,
+    payload: &[u8],
+) -> Result<Vec<u8>, String> {
+    build_ipv6_udp_segment(src, dst, sport, dport, flow_label, false, payload)
+}
+
+/// Like [`build_ipv6_udp_packet`], but with next header 0 (hop-by-hop)
+/// followed by the 8-octet PadN hop-by-hop header before the UDP header; the
+/// UDP checksum still uses next header 17 (RFC 8200 §8.1: the pseudo-header
+/// next header identifies the upper layer, not the preceding extension).
+pub fn build_ipv6_udp_packet_ext(
+    src: Ipv6Addr,
+    dst: Ipv6Addr,
+    sport: u16,
+    dport: u16,
+    flow_label: u32,
+    payload: &[u8],
+) -> Result<Vec<u8>, String> {
+    build_ipv6_udp_segment(src, dst, sport, dport, flow_label, true, payload)
+}
+
+fn build_ipv6_udp_segment(
+    src: Ipv6Addr,
+    dst: Ipv6Addr,
+    sport: u16,
+    dport: u16,
+    flow_label: u32,
+    ext_hdr: bool,
+    payload: &[u8],
+) -> Result<Vec<u8>, String> {
+    if flow_label > FLOW_LABEL_MAX {
+        return Err(format!(
+            "the flow label must fit the 20-bit IPv6 field, got {flow_label:#x}"
+        ));
+    }
+    let ext_len = if ext_hdr { HOP_BY_HOP_PADN.len() } else { 0 };
+    let upper_len = 8 + payload.len();
+    let total_len = 40 + ext_len + upper_len;
+    if total_len > usize::from(u16::MAX) {
+        return Err("the datagram exceeds the 65535-octet IPv6 limit".into());
+    }
+    let mut packet = vec![0u8; total_len];
+    packet[0] = 0x60;
+    packet[1..4].copy_from_slice(&[
+        (flow_label >> 16) as u8,
+        (flow_label >> 8) as u8,
+        flow_label as u8,
+    ]);
+    packet[4..6].copy_from_slice(&((total_len - 40) as u16).to_be_bytes());
+    packet[6] = if ext_hdr { 0 } else { 17 };
+    packet[7] = 64;
+    packet[8..24].copy_from_slice(&src.octets());
+    packet[24..40].copy_from_slice(&dst.octets());
+    if ext_hdr {
+        packet[40..48].copy_from_slice(&HOP_BY_HOP_PADN);
+    }
+    let udp = 40 + ext_len;
+    packet[udp..udp + 2].copy_from_slice(&sport.to_be_bytes());
+    packet[udp + 2..udp + 4].copy_from_slice(&dport.to_be_bytes());
+    packet[udp + 4..udp + 6].copy_from_slice(&(upper_len as u16).to_be_bytes());
+    packet[udp + 6..udp + 8].copy_from_slice(&0u16.to_be_bytes());
+    packet[udp + 8..].copy_from_slice(payload);
+    let pseudo_len = upper_len as u32;
+    let mut pseudo = [0u8; 40];
+    pseudo[..16].copy_from_slice(&src.octets());
+    pseudo[16..32].copy_from_slice(&dst.octets());
+    pseudo[32..36].copy_from_slice(&pseudo_len.to_be_bytes());
+    pseudo[39] = 17;
+    let checksum = checksum_parts(&[&pseudo, &packet[udp..]]);
+    packet[udp + 6..udp + 8].copy_from_slice(&checksum.to_be_bytes());
+    Ok(packet)
+}
+
+/// The ICMP type byte carried after an IPv4 header, when `packet` is a raw
+/// IPv4+ICMP datagram as a kernel delivers it to an IPPROTO_ICMP socket.
+pub fn icmp_type_after_ipv4(packet: &[u8]) -> Option<u8> {
+    if packet.len() < 21 {
+        return None;
+    }
+    let ihl = usize::from(packet[0] & 0x0f) * 4;
+    if ihl < 20 || packet[9] != 1 || packet.len() <= ihl {
+        return None;
+    }
+    Some(packet[ihl])
+}
+
+/// The pacing interval for a datagrams-per-second rate.
+pub fn packet_interval(pps: f64) -> Result<Duration, String> {
+    if !(pps.is_finite() && pps > 0.0) {
+        return Err(format!("--pps must be a positive number, got {pps}"));
+    }
+    Ok(Duration::from_secs_f64(1.0 / pps))
+}
+
+/// A receive run passes only when it saw exactly the expected count.
+pub fn verdict(count: u64, expect: Option<u64>) -> bool {
+    expect.is_none_or(|want| count == want)
+}
+
+/// The receiver can stop early once it has all the datagrams it expects; an
+/// expectation of zero only completes by reaching the timeout.
+pub fn reached_expect(count: u64, expect: Option<u64>) -> bool {
+    expect.is_some_and(|want| want > 0 && count >= want)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ancillary_tos, build_ipv4_icmp_packet, build_ipv4_tcp_packet, build_ipv4_udp_fragments,
+        build_ipv4_udp_packet, build_ipv6_udp_packet, build_ipv6_udp_packet_ext, checksum_parts,
+        icmp_type_after_ipv4, ipv4_checksum, packet_interval, parse_tos, reached_expect, tos_text,
+        verdict, Cli, Command, ICMP_IDENTIFIER, ICMP_SEQUENCE, RAW_NOP_OPTIONS, RAW_SOURCE_PORT,
+        TCP_ACKNOWLEDGE, TCP_SEQUENCE,
+    };
+    use clap::Parser;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::time::Duration;
+
+    #[test]
+    fn tos_parses_decimal_and_hex_and_rejects_out_of_range() {
+        assert_eq!(parse_tos("184"), Ok(184));
+        assert_eq!(parse_tos("0xb8"), Ok(184));
+        assert_eq!(parse_tos("0XB8"), Ok(184));
+        assert_eq!(parse_tos("255"), Ok(255));
+        assert_eq!(parse_tos("0"), Ok(0));
+        for bad in ["256", "0x100", "", "0x", "zz", "-1"] {
+            assert!(parse_tos(bad).is_err(), "{bad:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn tos_text_is_a_two_digit_hex_byte() {
+        assert_eq!(tos_text(0xb8), "0xb8");
+        assert_eq!(tos_text(0), "0x00");
+        assert_eq!(tos_text(0x2e), "0x2e");
+    }
+
+    #[test]
+    fn only_tos_ancillary_messages_yield_a_byte() {
+        assert_eq!(
+            ancillary_tos(libc::IPPROTO_IP, libc::IP_TOS, &[184]),
+            Some(184)
+        );
+        assert_eq!(
+            ancillary_tos(libc::IPPROTO_IPV6, libc::IPV6_TCLASS, &46i32.to_ne_bytes()),
+            Some(46)
+        );
+        assert_eq!(ancillary_tos(libc::IPPROTO_IP, libc::IP_TTL, &[64]), None);
+        assert_eq!(
+            ancillary_tos(libc::SOL_SOCKET, libc::SO_TIMESTAMP, &[]),
+            None
+        );
+        assert_eq!(ancillary_tos(libc::IPPROTO_IP, libc::IP_TOS, &[]), None);
+        assert_eq!(
+            ancillary_tos(libc::IPPROTO_IPV6, libc::IPV6_TCLASS, &[46, 0]),
+            None
+        );
+        assert_eq!(
+            ancillary_tos(libc::IPPROTO_IPV6, libc::IPV6_TCLASS, &300i32.to_ne_bytes()),
+            None
+        );
+    }
+
+    #[test]
+    fn interval_is_one_over_pps() {
+        assert_eq!(packet_interval(100.0), Ok(Duration::from_millis(10)));
+        assert_eq!(packet_interval(1000.0), Ok(Duration::from_millis(1)));
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(packet_interval(bad).is_err(), "{bad} must be rejected");
+        }
+    }
+
+    #[test]
+    fn verdict_requires_the_exact_expected_count() {
+        assert!(verdict(0, Some(0)));
+        assert!(verdict(50, Some(50)));
+        assert!(!verdict(49, Some(50)));
+        assert!(!verdict(1, Some(0)));
+        assert!(verdict(7, None));
+    }
+
+    #[test]
+    fn receive_stops_once_the_expectation_is_reached() {
+        assert!(!reached_expect(0, None));
+        assert!(!reached_expect(0, Some(0)));
+        assert!(!reached_expect(49, Some(50)));
+        assert!(reached_expect(50, Some(50)));
+        assert!(reached_expect(51, Some(50)));
+    }
+
+    #[test]
+    fn send_defaults_match_the_harness_contract() {
+        let cli = Cli::try_parse_from([
+            "flowspec-qa",
+            "send",
+            "--dst",
+            "192.168.100.2",
+            "--port",
+            "9999",
+            "--count",
+            "50",
+        ])
+        .expect("the send arguments parse");
+        match cli.command {
+            Command::Send(args) => {
+                assert_eq!(args.size, 64);
+                assert_eq!(args.pps, 100.0);
+                assert_eq!(args.tos, None);
+                assert_eq!(args.bind, None);
+            }
+            Command::Recv(_)
+            | Command::RawSend(_)
+            | Command::IcmpSend(_)
+            | Command::IcmpRecv(_)
+            | Command::TcpSend(_)
+            | Command::FragSend(_)
+            | Command::Raw6Send(_) => panic!("expected the send subcommand"),
+        }
+    }
+
+    #[test]
+    fn recv_accepts_a_tos_byte_and_an_expectation() {
+        let cli = Cli::try_parse_from([
+            "flowspec-qa",
+            "send",
+            "--dst",
+            "::1",
+            "--port",
+            "9999",
+            "--count",
+            "1",
+            "--tos",
+            "0xb8",
+        ])
+        .expect("the send arguments parse");
+        match cli.command {
+            Command::Send(args) => assert_eq!(args.tos, Some(0xb8)),
+            Command::Recv(_)
+            | Command::RawSend(_)
+            | Command::IcmpSend(_)
+            | Command::IcmpRecv(_)
+            | Command::TcpSend(_)
+            | Command::FragSend(_)
+            | Command::Raw6Send(_) => panic!("expected the send subcommand"),
+        }
+    }
+
+    #[test]
+    fn raw_send_arguments_carry_the_optioned_header_contract() {
+        let cli = Cli::try_parse_from([
+            "flowspec-qa",
+            "raw-send",
+            "--dst",
+            "192.168.100.2",
+            "--bind",
+            "192.168.100.1",
+            "--port",
+            "7100",
+            "--count",
+            "10",
+            "--pps",
+            "50",
+        ])
+        .expect("the raw-send arguments parse");
+        match cli.command {
+            Command::RawSend(args) => {
+                assert_eq!(args.size, 64);
+                assert_eq!(args.pps, 50.0);
+                assert_eq!(args.count, 10);
+                assert_eq!(args.flags, 0);
+            }
+            _ => panic!("expected the raw-send subcommand"),
+        }
+    }
+
+    #[test]
+    fn new_sender_arguments_parse_with_their_contract() {
+        let cli = Cli::try_parse_from([
+            "flowspec-qa",
+            "icmp-send",
+            "--dst",
+            "192.168.100.2",
+            "--bind",
+            "192.168.100.1",
+            "--type",
+            "8",
+            "--code",
+            "0",
+            "--count",
+            "10",
+            "--pps",
+            "50",
+        ])
+        .expect("the icmp-send arguments parse");
+        match cli.command {
+            Command::IcmpSend(args) => {
+                assert_eq!(args.r#type, 8);
+                assert_eq!(args.code, 0);
+                assert_eq!(args.count, 10);
+            }
+            _ => panic!("expected the icmp-send subcommand"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "flowspec-qa",
+            "icmp-recv",
+            "--bind",
+            "192.168.100.1",
+            "--timeout",
+            "3",
+            "--expect",
+            "10",
+        ])
+        .expect("the icmp-recv arguments parse");
+        match cli.command {
+            Command::IcmpRecv(args) => {
+                assert_eq!(args.expect, 10);
+                assert_eq!(args.timeout, 3.0);
+            }
+            _ => panic!("expected the icmp-recv subcommand"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "flowspec-qa",
+            "tcp-send",
+            "--dst",
+            "192.168.100.2",
+            "--bind",
+            "192.168.100.1",
+            "--port",
+            "7320",
+            "--count",
+            "20",
+            "--flags",
+            "0x02",
+        ])
+        .expect("the tcp-send arguments parse");
+        match cli.command {
+            Command::TcpSend(args) => {
+                assert_eq!(args.flags, 0x02);
+                assert_eq!(args.port, 7320);
+            }
+            _ => panic!("expected the tcp-send subcommand"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "flowspec-qa",
+            "frag-send",
+            "--dst",
+            "192.168.100.2",
+            "--bind",
+            "192.168.100.1",
+            "--port",
+            "7330",
+            "--count",
+            "10",
+        ])
+        .expect("the frag-send arguments parse");
+        match cli.command {
+            Command::FragSend(args) => assert_eq!(args.count, 10),
+            _ => panic!("expected the frag-send subcommand"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "flowspec-qa",
+            "raw6-send",
+            "--dst",
+            "fd00:100::2",
+            "--bind",
+            "fd00:100::1",
+            "--port",
+            "7344",
+            "--count",
+            "20",
+            "--flow-label",
+            "12345",
+            "--ext-hdr",
+        ])
+        .expect("the raw6-send arguments parse");
+        match cli.command {
+            Command::Raw6Send(args) => {
+                assert_eq!(args.flow_label, 12345);
+                assert!(args.ext_hdr);
+            }
+            _ => panic!("expected the raw6-send subcommand"),
+        }
+
+        // Without the flags the raw-send contract stays untouched.
+        let cli = Cli::try_parse_from([
+            "flowspec-qa",
+            "raw-send",
+            "--dst",
+            "192.168.100.2",
+            "--bind",
+            "192.168.100.1",
+            "--port",
+            "7100",
+            "--count",
+            "1",
+            "--flags",
+            "0x40",
+        ])
+        .expect("the raw-send arguments parse");
+        match cli.command {
+            Command::RawSend(args) => assert_eq!(args.flags, 0x40),
+            _ => panic!("expected the raw-send subcommand"),
+        }
+    }
+
+    // RFC 1071 §3: the example header with a zeroed checksum field sums to
+    // 0xb861.
+    #[test]
+    fn ipv4_checksum_matches_the_rfc_1071_example() {
+        let header = [
+            0x45, 0x00, 0x00, 0x73, 0x00, 0x00, 0x40, 0x00, 0x40, 0x11, 0x00, 0x00, 0xc0, 0xa8,
+            0x00, 0x01, 0xc0, 0xa8, 0x00, 0xc7,
+        ];
+        assert_eq!(ipv4_checksum(&header), 0xb861);
+        let mut filled = header;
+        filled[10..12].copy_from_slice(&0xb861u16.to_be_bytes());
+        let mut sum = 0u32;
+        for i in (0..filled.len()).step_by(2) {
+            sum += u32::from(u16::from_be_bytes([filled[i], filled[i + 1]]));
+        }
+        sum = (sum & 0xffff) + (sum >> 16);
+        sum = (sum & 0xffff) + (sum >> 16);
+        assert_eq!(sum, 0xffff, "a filled-in header must verify to all ones");
+    }
+
+    #[test]
+    fn raw_packet_carries_an_ihl6_header_with_a_valid_checksum() {
+        let src = "192.168.100.1".parse().unwrap();
+        let dst = "192.168.100.2".parse().unwrap();
+        let packet = build_ipv4_udp_packet(
+            src,
+            dst,
+            RAW_SOURCE_PORT,
+            7100,
+            &RAW_NOP_OPTIONS,
+            0,
+            &[0x5a; 16],
+        )
+        .expect("the packet builds");
+        assert_eq!(packet[0], 0x46, "version 4, IHL 6");
+        assert_eq!(packet[9], 17, "protocol UDP");
+        assert_eq!(&packet[20..24], &[0x01, 0x01, 0x01, 0x01], "NOP options");
+        assert_eq!(u16::from_be_bytes([packet[2], packet[3]]), 24 + 8 + 16);
+        let checksum = u16::from_be_bytes([packet[10], packet[11]]);
+        let mut verify = packet.clone();
+        verify[10..12].copy_from_slice(&0u16.to_be_bytes());
+        assert_eq!(ipv4_checksum(&verify[..24]), checksum);
+        assert_eq!(ipv4_checksum(&packet[..24]) as u32, 0);
+        assert_eq!(packet.len(), 24 + 8 + 16);
+        assert_eq!(u16::from_be_bytes([packet[24], packet[25]]), 65000);
+        assert_eq!(u16::from_be_bytes([packet[26], packet[27]]), 7100);
+        assert_eq!(u16::from_be_bytes([packet[28], packet[29]]), 8 + 16);
+    }
+
+    #[test]
+    fn raw_packet_build_rejects_bad_option_shapes() {
+        let src = "192.168.100.1".parse().unwrap();
+        let dst = "192.168.100.2".parse().unwrap();
+        assert!(build_ipv4_udp_packet(src, dst, 1, 2, &[], 0, &[0]).is_err());
+        assert!(build_ipv4_udp_packet(src, dst, 1, 2, &[0x01, 0x01], 0, &[0]).is_err());
+        let big_options = [0x01u8; 44];
+        assert!(build_ipv4_udp_packet(src, dst, 1, 2, &big_options, 0, &[0]).is_err());
+    }
+
+    #[test]
+    fn checksum_parts_folds_across_odd_length_parts() {
+        // An odd-length slice continues into the next one: [ab][c] == [abc].
+        assert_eq!(
+            checksum_parts(&[&[0xab], &[0xc0]]),
+            checksum_parts(&[&[0xab, 0xc0]])
+        );
+        // An odd final octet is zero-padded: [ab][c] == [ab][c0].
+        assert_eq!(
+            checksum_parts(&[&[0xab], &[0xc0]]),
+            checksum_parts(&[&[0xab, 0xc0, 0x00]])
+        );
+        // The helper agrees with the single-slice RFC 1071 example.
+        let header = [
+            0x45u8, 0x00, 0x00, 0x73, 0x00, 0x00, 0x40, 0x00, 0x40, 0x11, 0x00, 0x00, 0xc0, 0xa8,
+            0x00, 0x01, 0xc0, 0xa8, 0x00, 0xc7,
+        ];
+        let (left, right) = header.split_at(9);
+        assert_eq!(checksum_parts(&[left, right]), 0xb861);
+    }
+
+    #[test]
+    fn raw_packet_flags_or_into_the_ipv4_flags_field() {
+        let src = "192.168.100.1".parse().unwrap();
+        let dst = "192.168.100.2".parse().unwrap();
+        let plain = build_ipv4_udp_packet(src, dst, 1, 2, &RAW_NOP_OPTIONS, 0, &[0]).unwrap();
+        assert_eq!(plain[6], 0, "default sends no IPv4 flags");
+        let df = build_ipv4_udp_packet(src, dst, 1, 2, &RAW_NOP_OPTIONS, 0x40, &[0]).unwrap();
+        assert_eq!(df[6], 0x40, "DF lands in the flags octet");
+        let mf = build_ipv4_udp_packet(src, dst, 1, 2, &RAW_NOP_OPTIONS, 0x10, &[0]).unwrap();
+        assert_eq!(mf[6], 0x10, "MF lands in the flags octet");
+        // The flags are part of the header the checksum covers.
+        assert_eq!(ipv4_checksum(&df[..24]) as u32, 0);
+    }
+
+    #[test]
+    fn icmp_packet_carries_type_code_and_an_rfc1071_checksum() {
+        let src = "192.168.100.1".parse().unwrap();
+        let dst = "192.168.100.2".parse().unwrap();
+        let packet =
+            build_ipv4_icmp_packet(src, dst, 8, 0, &[0x5a; 12]).expect("the packet builds");
+        assert_eq!(packet[0], 0x45, "version 4, IHL 5");
+        assert_eq!(packet[9], 1, "protocol ICMP");
+        assert_eq!(u16::from_be_bytes([packet[2], packet[3]]), 20 + 8 + 12);
+        assert_eq!(packet[20], 8, "ICMP type");
+        assert_eq!(packet[21], 0, "ICMP code");
+        assert_eq!(
+            u16::from_be_bytes([packet[24], packet[25]]),
+            ICMP_IDENTIFIER
+        );
+        assert_eq!(u16::from_be_bytes([packet[26], packet[27]]), ICMP_SEQUENCE);
+        // The ICMP checksum verifies over the segment alone, with no
+        // pseudo-header.
+        assert_eq!(ipv4_checksum(&packet[20..]) as u32, 0);
+        assert_eq!(ipv4_checksum(&packet[..20]) as u32, 0);
+        // A changed type byte changes the checksum.
+        let other = build_ipv4_icmp_packet(src, dst, 0, 0, &[0x5a; 12]).unwrap();
+        assert_ne!(packet[22..24], other[22..24]);
+    }
+
+    #[test]
+    fn icmp_type_after_ipv4_extracts_the_type_byte() {
+        let src = "192.168.100.1".parse().unwrap();
+        let dst = "192.168.100.2".parse().unwrap();
+        let packet = build_ipv4_icmp_packet(src, dst, 8, 0, &[0x5a; 12]).unwrap();
+        assert_eq!(icmp_type_after_ipv4(&packet), Some(8));
+        let reply = build_ipv4_icmp_packet(dst, src, 0, 0, &[0x5a; 12]).unwrap();
+        assert_eq!(icmp_type_after_ipv4(&reply), Some(0));
+        // Non-ICMP and truncated datagrams yield nothing.
+        let udp = build_ipv4_udp_packet(src, dst, 1, 2, &RAW_NOP_OPTIONS, 0, &[0]).unwrap();
+        assert_eq!(icmp_type_after_ipv4(&udp), None);
+        assert_eq!(icmp_type_after_ipv4(&packet[..8]), None);
+        assert_eq!(icmp_type_after_ipv4(&[]), None);
+    }
+
+    // An independent pseudo-header checksum recomputation (RFC 9293 §13.1),
+    // written out here so a bug in checksum_parts cannot verify itself.
+    fn reference_transport_checksum(
+        src: Ipv4Addr,
+        dst: Ipv4Addr,
+        protocol: u8,
+        segment: &[u8],
+    ) -> u16 {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&src.octets());
+        bytes.extend_from_slice(&dst.octets());
+        bytes.extend_from_slice(&[0, protocol]);
+        bytes.extend_from_slice(&(segment.len() as u16).to_be_bytes());
+        bytes.extend_from_slice(segment);
+        let mut sum = 0u32;
+        let mut i = 0;
+        while i + 1 < bytes.len() {
+            sum += u32::from(u16::from_be_bytes([bytes[i], bytes[i + 1]]));
+            i += 2;
+        }
+        if bytes.len() % 2 == 1 {
+            sum += u32::from(bytes[bytes.len() - 1]) << 8;
+        }
+        while sum >> 16 != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+
+    #[test]
+    fn tcp_packet_verifies_its_pseudo_header_checksum() {
+        let src = "192.168.100.1".parse().unwrap();
+        let dst = "192.168.100.2".parse().unwrap();
+        let packet = build_ipv4_tcp_packet(src, dst, RAW_SOURCE_PORT, 7320, 0x02, &[0x5a; 8])
+            .expect("the packet builds");
+        assert_eq!(packet[0], 0x45, "version 4, IHL 5");
+        assert_eq!(packet[9], 6, "protocol TCP");
+        assert_eq!(u16::from_be_bytes([packet[2], packet[3]]), 20 + 20 + 8);
+        assert_eq!(packet[20 + 12] >> 4, 5, "TCP data offset 5 words");
+        assert_eq!(packet[20 + 13], 0x02, "TCP flags mask");
+        assert_eq!(
+            u16::from_be_bytes([packet[20], packet[21]]),
+            RAW_SOURCE_PORT
+        );
+        assert_eq!(u16::from_be_bytes([packet[22], packet[23]]), 7320);
+        assert_eq!(
+            u32::from_be_bytes([packet[24], packet[25], packet[26], packet[27]]),
+            TCP_SEQUENCE
+        );
+        assert_eq!(
+            u32::from_be_bytes([packet[28], packet[29], packet[30], packet[31]]),
+            TCP_ACKNOWLEDGE
+        );
+        // Verify the checksum with the independent reference over the
+        // segment with its checksum field zeroed.
+        let stored = u16::from_be_bytes([packet[20 + 16], packet[20 + 17]]);
+        let mut segment = packet[20..].to_vec();
+        segment[16..18].copy_from_slice(&0u16.to_be_bytes());
+        assert_eq!(reference_transport_checksum(src, dst, 6, &segment), stored);
+        // An odd-length payload exercises the zero-padding path.
+        let odd = build_ipv4_tcp_packet(src, dst, 1, 2, 0x10, &[0x5a; 5]).unwrap();
+        let stored = u16::from_be_bytes([odd[20 + 16], odd[20 + 17]]);
+        let mut segment = odd[20..].to_vec();
+        segment[16..18].copy_from_slice(&0u16.to_be_bytes());
+        assert_eq!(reference_transport_checksum(src, dst, 6, &segment), stored);
+        assert_eq!(ipv4_checksum(&odd[..20]) as u32, 0);
+    }
+
+    #[test]
+    fn udp_fragments_reassemble_into_one_valid_datagram() {
+        let src = "192.168.100.1".parse().unwrap();
+        let dst = "192.168.100.2".parse().unwrap();
+        let (first, second) =
+            build_ipv4_udp_fragments(src, dst, RAW_SOURCE_PORT, 7330, 0x1234, &[0x5a; 32])
+                .expect("the fragments build");
+        // Fragment 1: MF set, offset 0, the UDP header plus the first part.
+        assert_eq!(first[0], 0x45);
+        assert_eq!(first[6], 0x20, "MF set");
+        assert_eq!(first[7], 0, "offset 0");
+        assert_eq!(
+            u16::from_be_bytes([first[4], first[5]]),
+            0x1234,
+            "identification"
+        );
+        assert_eq!(u16::from_be_bytes([first[2], first[3]]), 20 + 8 + 16);
+        assert_eq!(ipv4_checksum(&first[..20]) as u32, 0);
+        // Fragment 2: MF clear, offset (8 UDP header + 16 payload)/8 = 3
+        // eight-octet units — the offset counts from the start of the
+        // datagram data, which includes the UDP header the first fragment
+        // carried. No UDP header on the tail fragment.
+        assert_eq!(second[6], 0x00, "MF clear");
+        assert_eq!(second[7], 3, "offset 3 eight-octet units");
+        assert_eq!(
+            u16::from_be_bytes([second[4], second[5]]),
+            0x1234,
+            "identification"
+        );
+        assert_eq!(u16::from_be_bytes([second[2], second[3]]), 20 + 16);
+        assert_eq!(ipv4_checksum(&second[..20]) as u32, 0);
+        // The reassembled segment must carry a checksum valid over the WHOLE
+        // datagram (the kernel validates it only after reassembly).
+        let mut segment = first[20..].to_vec();
+        segment.extend_from_slice(&second[20..]);
+        assert_eq!(segment.len(), 8 + 32);
+        let stored = u16::from_be_bytes([segment[6], segment[7]]);
+        segment[6..8].copy_from_slice(&0u16.to_be_bytes());
+        assert_eq!(reference_transport_checksum(src, dst, 17, &segment), stored);
+        // The UDP header advertises the whole datagram length.
+        assert_eq!(u16::from_be_bytes([first[20 + 4], first[20 + 5]]), 8 + 32);
+    }
+
+    #[test]
+    fn fragment_builder_rejects_undersized_payloads() {
+        let src = "192.168.100.1".parse().unwrap();
+        let dst = "192.168.100.2".parse().unwrap();
+        assert!(build_ipv4_udp_fragments(src, dst, 1, 2, 1, &[0x5a; 8]).is_err());
+        assert!(build_ipv4_udp_fragments(src, dst, 1, 2, 1, &[0x5a; 16]).is_err());
+        // A 17-octet payload splits into a 16-octet first part and one tail
+        // octet: valid but the smallest shape the builder allows.
+        let (first, second) = build_ipv4_udp_fragments(src, dst, 1, 2, 1, &[0x5a; 17]).unwrap();
+        assert_eq!(first.len(), 20 + 8 + 16);
+        assert_eq!(second.len(), 20 + 1);
+        // the second fragment resumes after the UDP header and the first
+        // 16 payload octets: offset 24 octets = 3 units (E19-era builder bug
+        // used the payload split alone and overlapped the first fragment)
+        assert_eq!(second[7], 3);
+    }
+
+    #[test]
+    fn ipv6_udp_packet_carries_the_flow_label_and_a_valid_checksum() {
+        let src: Ipv6Addr = "fd00:100::1".parse().unwrap();
+        let dst: Ipv6Addr = "fd00:100::2".parse().unwrap();
+        let packet = build_ipv6_udp_packet(src, dst, RAW_SOURCE_PORT, 7344, 0x12345, &[0x5a; 20])
+            .expect("the packet builds");
+        assert_eq!(
+            &packet[..4],
+            &[0x60, 0x01, 0x23, 0x45],
+            "version 6, class 0, flow label"
+        );
+        assert_eq!(u16::from_be_bytes([packet[4], packet[5]]), 8 + 20);
+        assert_eq!(packet[6], 17, "next header UDP");
+        assert_eq!(packet[7], 64, "hop limit");
+        assert_eq!(&packet[8..24], &src.octets());
+        assert_eq!(&packet[24..40], &dst.octets());
+        assert_eq!(packet.len(), 40 + 8 + 20);
+        // Verify the checksum against an independent IPv6 pseudo-header
+        // recomputation.
+        let stored = u16::from_be_bytes([packet[40 + 6], packet[40 + 7]]);
+        let mut segment = packet[40..].to_vec();
+        segment[6..8].copy_from_slice(&0u16.to_be_bytes());
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&src.octets());
+        bytes.extend_from_slice(&dst.octets());
+        bytes.extend_from_slice(&u32::try_from(segment.len()).unwrap().to_be_bytes());
+        bytes.extend_from_slice(&[0, 0, 0, 17]);
+        bytes.extend_from_slice(&segment);
+        let mut sum = 0u32;
+        for i in (0..bytes.len()).step_by(2) {
+            sum += u32::from(u16::from_be_bytes([bytes[i], bytes[i + 1]]));
+        }
+        while sum >> 16 != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        assert_eq!(!(sum as u16), stored);
+        // Flow labels beyond the 20-bit field are rejected.
+        assert!(build_ipv6_udp_packet(src, dst, 1, 2, 0x100000, &[0]).is_err());
+    }
+
+    #[test]
+    fn ipv6_ext_packet_frames_hop_by_hop_before_udp() {
+        let src: Ipv6Addr = "fd00:100::1".parse().unwrap();
+        let dst: Ipv6Addr = "fd00:100::2".parse().unwrap();
+        let packet = build_ipv6_udp_packet_ext(src, dst, RAW_SOURCE_PORT, 7346, 0, &[0x5a; 20])
+            .expect("the packet builds");
+        assert_eq!(packet[6], 0, "next header hop-by-hop");
+        assert_eq!(u16::from_be_bytes([packet[4], packet[5]]), 8 + 8 + 20);
+        assert_eq!(
+            &packet[40..48],
+            &[17, 0x00, 0x01, 0x04, 0x00, 0x00, 0x00, 0x00],
+            "PadN hop-by-hop header"
+        );
+        assert_eq!(
+            u16::from_be_bytes([packet[48], packet[49]]),
+            RAW_SOURCE_PORT,
+            "UDP header after the extension"
+        );
+        assert_eq!(packet.len(), 40 + 8 + 8 + 20);
+        // The UDP checksum still verifies over a next-header-17 pseudo-header.
+        let stored = u16::from_be_bytes([packet[48 + 6], packet[48 + 7]]);
+        let mut segment = packet[48..].to_vec();
+        segment[6..8].copy_from_slice(&0u16.to_be_bytes());
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&src.octets());
+        bytes.extend_from_slice(&dst.octets());
+        bytes.extend_from_slice(&u32::try_from(segment.len()).unwrap().to_be_bytes());
+        bytes.extend_from_slice(&[0, 0, 0, 17]);
+        bytes.extend_from_slice(&segment);
+        let mut sum = 0u32;
+        for i in (0..bytes.len()).step_by(2) {
+            sum += u32::from(u16::from_be_bytes([bytes[i], bytes[i + 1]]));
+        }
+        while sum >> 16 != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        assert_eq!(!(sum as u16), stored);
+    }
+}

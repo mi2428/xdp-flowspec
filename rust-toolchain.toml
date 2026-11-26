@@ -1,0 +1,4 @@
+[toolchain]
+# Pinned to the nightly the gate was validated against (rustc 1.102.0-nightly
+# 20fe935d5 2026-11-23). Bump deliberately, together with a full gate run.
+channel = "nightly-2026-11-24"

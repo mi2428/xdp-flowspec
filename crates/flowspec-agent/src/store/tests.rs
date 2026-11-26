@@ -1,0 +1,421 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use flowspec_common::proto::{Op, RuleJson};
+
+use super::*;
+use crate::convert::prepare_rule;
+use crate::test_support::{numeric, prefix_rule, redirect, rule, FakeFib, Faults, ManualClock};
+
+fn store() -> RuleStore<FakeFib, ManualClock> {
+    RuleStore::new(FakeFib::default(), ManualClock::new())
+}
+
+#[tokio::test]
+async fn add_rule_stages_without_writing_the_map() {
+    let mut store = store();
+    let rule_id = store.add_rule(&prefix_rule("192.0.2.0", 24, 25)).unwrap();
+    assert_eq!(rule_id, 1);
+    assert_eq!(store.staged.len(), 1);
+    assert!(store.active.is_empty());
+    assert!(store.backend.buffers.iter().all(Vec::is_empty));
+    assert!(store.backend.flips.is_empty());
+}
+
+#[tokio::test]
+async fn commit_publishes_the_staged_set_to_the_inactive_buffer() {
+    let mut store = store();
+    store.add_rule(&prefix_rule("192.0.2.0", 24, 25)).unwrap();
+    store
+        .add_rule(&prefix_rule("198.51.100.0", 24, 443))
+        .unwrap();
+    assert_eq!(store.commit().await.unwrap(), 2);
+    assert_eq!(store.backend.active, 1);
+    assert_eq!(store.backend.flips, vec![1]);
+    assert_eq!(store.backend.buffers[1].len(), 2);
+    assert!(store.backend.buffers[0].is_empty());
+    let (rules, active) = store.dump();
+    assert!(active);
+    assert_eq!(rules.len(), 2);
+}
+
+#[tokio::test]
+async fn commit_orders_the_buffer_by_flowspec_precedence() {
+    let mut store = store();
+    let broad_rule = prefix_rule("10.0.0.0", 8, 25);
+    let narrow_rule = prefix_rule("10.0.2.0", 24, 25);
+    let broad = store.add_rule(&broad_rule).unwrap();
+    let narrow = store.add_rule(&narrow_rule).unwrap();
+    store.commit().await.unwrap();
+
+    assert_eq!(
+        store.active.iter().map(|rule| rule.id).collect::<Vec<_>>(),
+        vec![narrow, broad]
+    );
+    assert_eq!(
+        store.backend.buffers[1][0],
+        prepare_rule(&narrow_rule).unwrap().entry
+    );
+    assert_eq!(
+        store
+            .dump()
+            .0
+            .iter()
+            .map(|rule| rule.rule_id)
+            .collect::<Vec<_>>(),
+        vec![narrow, broad]
+    );
+}
+
+#[tokio::test]
+async fn del_rule_removes_only_the_staged_copy() {
+    let mut store = store();
+    let first = store.add_rule(&prefix_rule("10.0.0.0", 8, 25)).unwrap();
+    store.add_rule(&prefix_rule("10.0.2.0", 24, 25)).unwrap();
+    store.commit().await.unwrap();
+
+    store.del_rule(first).unwrap();
+    assert_eq!(store.staged.len(), 1);
+    assert_eq!(store.active.len(), 2);
+}
+
+#[tokio::test]
+async fn commit_after_del_publishes_the_remaining_rules() {
+    let mut store = store();
+    let first = store.add_rule(&prefix_rule("10.0.0.0", 8, 25)).unwrap();
+    let second = store.add_rule(&prefix_rule("10.0.2.0", 24, 25)).unwrap();
+    store.commit().await.unwrap();
+    store.del_rule(first).unwrap();
+
+    assert_eq!(store.commit().await.unwrap(), 1);
+    assert_eq!(store.backend.active, 0);
+    assert_eq!(store.backend.buffers[0].len(), 1);
+    assert_eq!(
+        store.active.iter().map(|rule| rule.id).collect::<Vec<_>>(),
+        vec![second]
+    );
+}
+
+#[tokio::test]
+async fn del_rule_rejects_an_unknown_id() {
+    let mut store = store();
+    let err = store.del_rule(7).unwrap_err();
+    assert_eq!(err.code(), "unknown_rule");
+}
+
+#[tokio::test]
+async fn flush_empties_the_staged_set() {
+    let mut store = store();
+    store.add_rule(&prefix_rule("192.0.2.0", 24, 25)).unwrap();
+    store.flush();
+    assert!(store.staged.is_empty());
+
+    assert_eq!(store.commit().await.unwrap(), 0);
+    assert!(store.backend.buffers[1].is_empty());
+    assert!(store.dump().0.is_empty());
+}
+
+#[tokio::test]
+async fn add_rule_rejects_an_invalid_rule_and_keeps_the_staged_set() {
+    let mut store = store();
+    store.add_rule(&prefix_rule("192.0.2.0", 24, 25)).unwrap();
+    let err = store
+        .add_rule(&rule(vec![numeric("mpls-label", Op::Eq, 1)]))
+        .unwrap_err();
+    assert_eq!(err.code(), "invalid_rule");
+    assert_eq!(store.staged.len(), 1);
+}
+
+#[tokio::test]
+async fn commit_waits_out_the_grace_before_rewriting_the_retired_buffer() {
+    let mut store = store();
+    store.add_rule(&prefix_rule("192.0.2.0", 24, 25)).unwrap();
+    store.commit().await.unwrap();
+    assert!(store.clock.sleeps().is_empty());
+
+    store.clock.advance(Duration::from_millis(150));
+    store.commit().await.unwrap();
+    assert_eq!(store.clock.sleeps(), vec![Duration::from_millis(50)]);
+    assert_eq!(store.backend.active, 0);
+}
+
+#[tokio::test]
+async fn commit_past_the_grace_does_not_wait() {
+    let mut store = store();
+    store.add_rule(&prefix_rule("192.0.2.0", 24, 25)).unwrap();
+    store.commit().await.unwrap();
+
+    store
+        .clock
+        .advance(COMMIT_GRACE + Duration::from_millis(50));
+    store.commit().await.unwrap();
+    assert!(store.clock.sleeps().is_empty());
+    assert_eq!(store.backend.active, 0);
+}
+
+#[tokio::test]
+async fn stats_sum_slots_and_the_data_plane_global_row() {
+    let mut store = store();
+    let narrow = store.add_rule(&prefix_rule("10.0.2.0", 24, 25)).unwrap();
+    let broad = store.add_rule(&prefix_rule("10.0.0.0", 8, 25)).unwrap();
+    store.commit().await.unwrap();
+    store.backend.stats = vec![[2, 3, 4, 5, 6], [7, 8, 9, 10, 11]];
+    store.backend.global_stats = [0, 100, 0, 0, 0];
+
+    let (per_rule, global) = store.stats().unwrap();
+    assert_eq!(per_rule[0].rule_id, narrow);
+    assert_eq!(per_rule[0].matched, 2);
+    assert_eq!(per_rule[1].rule_id, broad);
+    assert_eq!(per_rule[1].dropped, 10);
+    assert_eq!(global.matched, 9);
+    assert_eq!(global.passed, 111);
+    assert_eq!(global.marked, 17);
+}
+
+fn redirect_rule(addr: &str, prefix_len: u8, port: u64, id: u32, ifindex: u32) -> RuleJson {
+    let mut rule = prefix_rule(addr, prefix_len, port);
+    rule.actions = vec![redirect(id, ifindex)];
+    rule
+}
+
+#[tokio::test]
+async fn a_cross_rule_redirect_id_collision_is_rejected_at_commit() {
+    let mut store = store();
+    // two distinct rules resolving the same REDIR id to different egress
+    // interfaces: the map can hold only one, so publishing both would make
+    // dump lie about at least one of them
+    store
+        .add_rule(&redirect_rule("10.0.2.0", 24, 25, 5, 2))
+        .unwrap();
+    store
+        .add_rule(&redirect_rule("10.0.3.0", 24, 25, 5, 3))
+        .unwrap();
+    let err = store.commit().await.unwrap_err();
+    assert_eq!(err.code(), "invalid_rule");
+    assert!(err.to_string().contains("resolves to both 2 and 3"));
+    // nothing was published and the failed commit kept the rules staged
+    assert_eq!(store.backend.active, 0);
+    assert_eq!(store.dump().0.len(), 0);
+}
+
+#[tokio::test]
+async fn a_redirect_readded_by_the_next_commit_survives_its_removal() {
+    let mut store = store();
+    let first = store
+        .add_rule(&redirect_rule("10.0.0.0", 8, 25, 5, 2))
+        .unwrap();
+    store.commit().await.unwrap();
+    assert_eq!(store.backend.redirects, vec![(5, 2)]);
+
+    store.del_rule(first).unwrap();
+    store.commit().await.unwrap();
+    assert_eq!(
+        store.backend.redirects,
+        vec![(5, 2)],
+        "the removal is deferred by one commit"
+    );
+
+    // the same id comes back pointing at a different egress interface: the
+    // queued removal must not delete the entry this commit writes
+    store
+        .add_rule(&redirect_rule("10.0.0.0", 8, 25, 5, 3))
+        .unwrap();
+    store.commit().await.unwrap();
+    assert_eq!(
+        store.backend.redirects,
+        vec![(5, 3)],
+        "the re-added id keeps the ifindex the new rule resolves to"
+    );
+    assert!(store.backend.removed_redirects.is_empty());
+
+    store.commit().await.unwrap();
+    assert_eq!(
+        store.backend.redirects,
+        vec![(5, 3)],
+        "a later commit keeps the entry too"
+    );
+}
+
+#[tokio::test]
+async fn a_dropped_redirect_is_removed_by_the_following_commit() {
+    let mut store = store();
+    let first = store
+        .add_rule(&redirect_rule("10.0.0.0", 8, 25, 5, 2))
+        .unwrap();
+    store.commit().await.unwrap();
+    store.del_rule(first).unwrap();
+    store.commit().await.unwrap();
+    assert!(store.backend.removed_redirects.is_empty());
+    assert_eq!(store.backend.redirects, vec![(5, 2)]);
+
+    store.commit().await.unwrap();
+    assert_eq!(store.backend.removed_redirects, vec![5]);
+    assert!(store.backend.redirects.is_empty());
+}
+
+#[tokio::test]
+async fn a_queued_redirect_removal_runs_before_the_new_entries_are_written() {
+    let mut store = store();
+    let first = store
+        .add_rule(&redirect_rule("10.0.0.0", 8, 25, 5, 2))
+        .unwrap();
+    store.commit().await.unwrap();
+    store.del_rule(first).unwrap();
+    store.commit().await.unwrap();
+    store
+        .add_rule(&redirect_rule("10.0.0.0", 8, 25, 6, 4))
+        .unwrap();
+    store.commit().await.unwrap();
+
+    let calls = &store.backend.calls;
+    let tail = &calls[calls.len() - 5..];
+    assert_eq!(
+        tail,
+        [
+            "remove_redirects",
+            "write_redirects",
+            "write_rules",
+            "flip_active",
+            "zero_rule_state"
+        ],
+        "a full REDIR map must not strand the queued ids behind write_redirects"
+    );
+}
+
+#[tokio::test]
+async fn a_failing_redirect_removal_publishes_nothing_and_keeps_the_ids_queued() {
+    let faults = Arc::new(Faults::default());
+    let mut store = RuleStore::new(
+        FakeFib::with_faults(Arc::clone(&faults)),
+        ManualClock::new(),
+    );
+    let first = store
+        .add_rule(&redirect_rule("10.0.0.0", 8, 25, 5, 2))
+        .unwrap();
+    store.commit().await.unwrap();
+    store.del_rule(first).unwrap();
+    store.commit().await.unwrap();
+    assert_eq!(store.backend.redirects, vec![(5, 2)]);
+
+    faults.fail_remove_redirects();
+    let err = store.commit().await.unwrap_err();
+    assert_eq!(err.code(), "commit_failed");
+    assert_eq!(store.backend.flips.len(), 2, "no third flip happened");
+    assert_eq!(store.backend.redirects, vec![(5, 2)]);
+    let (rules, active) = store.dump();
+    assert_eq!(
+        rules.len(),
+        0,
+        "the store keeps reporting the set that is really published"
+    );
+    assert!(active);
+
+    faults.clear();
+    store.commit().await.unwrap();
+    assert!(
+        store.backend.redirects.is_empty(),
+        "the queued id is retried by the next commit"
+    );
+    assert_eq!(store.backend.removed_redirects, vec![5]);
+}
+
+#[tokio::test]
+async fn a_failing_slot_reset_does_not_report_the_published_commit_as_failed() {
+    let faults = Arc::new(Faults::default());
+    let mut store = RuleStore::new(
+        FakeFib::with_faults(Arc::clone(&faults)),
+        ManualClock::new(),
+    );
+    store.add_rule(&prefix_rule("192.0.2.0", 24, 25)).unwrap();
+    faults.fail_zero_rule_state();
+
+    assert_eq!(store.commit().await.unwrap(), 1);
+    let (rules, active) = store.dump();
+    assert_eq!(rules.len(), 1);
+    assert!(active, "the flip already published the set");
+}
+
+#[tokio::test]
+async fn recommitting_an_unchanged_set_keeps_the_slot_state() {
+    let mut store = store();
+    store.add_rule(&prefix_rule("10.0.0.0", 8, 25)).unwrap();
+    store.add_rule(&prefix_rule("10.0.2.0", 24, 25)).unwrap();
+    store.commit().await.unwrap();
+    assert_eq!(
+        store.backend.zeroed_slots,
+        vec![0, 1],
+        "the first publication has no previous slot state to keep"
+    );
+
+    store.backend.zeroed_slots.clear();
+    store.backend.stats = vec![[2, 3, 4, 5, 6], [7, 8, 9, 10, 11]];
+    store.commit().await.unwrap();
+    assert!(
+        store.backend.zeroed_slots.is_empty(),
+        "unchanged rules keep their counters and token buckets"
+    );
+    let (per_rule, _) = store.stats().unwrap();
+    assert_eq!(per_rule[0].matched, 2);
+    assert_eq!(per_rule[1].matched, 7);
+}
+
+#[tokio::test]
+async fn only_the_slot_whose_rule_changed_is_reset() {
+    let mut store = store();
+    let narrow = store.add_rule(&prefix_rule("10.0.2.0", 24, 25)).unwrap();
+    store.add_rule(&prefix_rule("10.0.0.0", 8, 443)).unwrap();
+    store.commit().await.unwrap();
+    store.backend.zeroed_slots.clear();
+    store.backend.stats = vec![[2, 3, 4, 5, 6], [7, 8, 9, 10, 11]];
+
+    store.del_rule(narrow).unwrap();
+    store.add_rule(&prefix_rule("10.0.2.0", 24, 80)).unwrap();
+    store.commit().await.unwrap();
+
+    assert_eq!(store.backend.zeroed_slots, vec![0]);
+    let (per_rule, _) = store.stats().unwrap();
+    assert_eq!(per_rule[0].matched, 0, "the replaced rule starts fresh");
+    assert_eq!(
+        per_rule[1].matched, 7,
+        "the rule that kept its slot keeps its counters"
+    );
+}
+
+#[tokio::test]
+async fn add_rule_rejects_an_exact_duplicate_of_a_staged_rule() {
+    let mut store = store();
+    store.add_rule(&prefix_rule("192.0.2.0", 24, 25)).unwrap();
+
+    let err = store
+        .add_rule(&prefix_rule("192.0.2.0", 24, 25))
+        .unwrap_err();
+    assert_eq!(err.code(), "invalid_rule");
+    assert!(err.to_string().contains("duplicates rule 1"), "{err}");
+    assert_eq!(store.staged.len(), 1);
+}
+
+#[tokio::test]
+async fn add_rule_rejects_a_duplicate_of_a_published_rule() {
+    let mut store = store();
+    store.add_rule(&prefix_rule("192.0.2.0", 24, 25)).unwrap();
+    store.commit().await.unwrap();
+
+    let err = store
+        .add_rule(&prefix_rule("192.0.2.0", 24, 25))
+        .unwrap_err();
+    assert_eq!(err.code(), "invalid_rule");
+    assert!(err.to_string().contains("duplicates rule 1"), "{err}");
+}
+
+#[tokio::test]
+async fn add_rule_accepts_a_rule_that_differs_only_in_its_redirect_ifindex() {
+    let mut store = store();
+    let first = store
+        .add_rule(&redirect_rule("192.0.2.0", 24, 25, 5, 2))
+        .unwrap();
+    store.commit().await.unwrap();
+    store.del_rule(first).unwrap();
+
+    let readded = store.add_rule(&redirect_rule("192.0.2.0", 24, 25, 5, 3));
+    assert!(readded.is_ok(), "{readded:?}");
+}

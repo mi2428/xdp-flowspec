@@ -1,0 +1,178 @@
+//! flowspec-gobgpd: polls gobgpd's FlowSpec table over gRPC and keeps the
+//! flowspec-agent rule set in sync with it.
+//!
+//! By default the adapter polls `TableType::Global` — the FlowSpec routes
+//! gobgpd holds — because gobgpd v4 cannot list an AdjIn table without a
+//! neighbor name. `--neighbor <NAME>` switches the poll to that neighbor's
+//! ADJ-RIB-In (`ListPathRequest.name`) for operators who need per-neighbor
+//! semantics.
+//!
+//! Polling `ListPath` (instead of the `WatchEvent` stream) makes the loop
+//! restart-safe: every poll is a full snapshot, so a lost gobgpd connection or
+//! an adapter restart cannot leave stale rules behind.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use clap::{Parser, ValueEnum};
+use flowspec_common::wire::Family;
+
+use flowspec_gobgp::agent_client::AgentClient;
+use flowspec_gobgp::api;
+use flowspec_gobgp::convert;
+use flowspec_gobgp::sync::Reconciler;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum FamilyArg {
+    V4,
+    V6,
+}
+
+impl FamilyArg {
+    fn family(self) -> Family {
+        match self {
+            Self::V4 => Family::Ipv4,
+            Self::V6 => Family::Ipv6,
+        }
+    }
+}
+
+/// Install gobgpd FlowSpec routes into the flowspec-agent, from gobgpd's global
+/// table by default or from one neighbor's ADJ-RIB-In with --neighbor.
+#[derive(Debug, Parser)]
+#[command(name = "flowspec-gobgpd", version)]
+struct Args {
+    /// gobgpd gRPC endpoint as host:port
+    #[arg(long, default_value = "127.0.0.1:50051")]
+    gobgp: String,
+    /// flowspec-agent control socket
+    #[arg(long)]
+    agent: PathBuf,
+    /// FlowSpec address family to watch
+    #[arg(long, value_enum)]
+    family: FamilyArg,
+    /// List this neighbor's ADJ-RIB-In instead of gobgpd's global table.
+    /// gobgpd v4 cannot list AdjIn without a neighbor name.
+    #[arg(long, value_name = "NAME")]
+    neighbor: Option<String>,
+    /// Seconds between ListPath polls
+    #[arg(long, default_value_t = 5)]
+    poll_secs: u64,
+    /// Egress interface (ifindex) redirect actions resolve to. Required for
+    /// rules that carry a redirect action; rules with a redirect and no
+    /// configured ifindex are skipped.
+    #[arg(long)]
+    redirect_ifindex: Option<u32>,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+    let args = Args::parse();
+    run(args).await
+}
+
+async fn run(args: Args) -> Result<()> {
+    let family = args.family.family();
+    let agent = AgentClient::new(args.agent.clone());
+    let mut reconciler = Reconciler::new(args.redirect_ifindex);
+    let mut ticker = tokio::time::interval(Duration::from_secs(args.poll_secs.max(1)));
+    let table = args
+        .neighbor
+        .as_deref()
+        .map_or("global", |_| "neighbor-adj-rib-in");
+    tracing::info!(
+        gobgp = %args.gobgp,
+        agent = %args.agent.display(),
+        family = convert::family_name(family),
+        table,
+        neighbor = args.neighbor.as_deref().unwrap_or(""),
+        poll_secs = args.poll_secs,
+        "flowspec-gobgpd running"
+    );
+    loop {
+        ticker.tick().await;
+        match list_flowspec_paths(&args.gobgp, family, args.neighbor.as_deref()).await {
+            Ok(paths) => reconciler.apply(&agent, &paths, family).await,
+            Err(err) => tracing::warn!(
+                %err,
+                "listing gobgpd FlowSpec paths failed; keeping the installed rules"
+            ),
+        }
+    }
+}
+
+async fn list_flowspec_paths(
+    endpoint: &str,
+    family: Family,
+    neighbor: Option<&str>,
+) -> Result<Vec<api::Path>> {
+    let url = format!("http://{endpoint}");
+    let mut client = api::go_bgp_service_client::GoBgpServiceClient::connect(url.clone())
+        .await
+        .with_context(|| format!("connecting to gobgpd at {url}"))?;
+    let request = list_path_request(family, neighbor);
+    let source = match neighbor {
+        Some(name) => format!("the FlowSpec ADJ-RIB-In of neighbor {name}"),
+        None => "the global FlowSpec table".to_owned(),
+    };
+    let mut responses = client
+        .list_path(request)
+        .await
+        .with_context(|| format!("requesting {source} from gobgpd"))?
+        .into_inner();
+    let mut paths = Vec::new();
+    while let Some(response) = responses
+        .message()
+        .await
+        .context("reading the ListPath response stream")?
+    {
+        if let Some(destination) = response.destination {
+            paths.extend(destination.paths);
+        }
+    }
+    Ok(paths)
+}
+
+fn list_path_request(family: Family, neighbor: Option<&str>) -> api::ListPathRequest {
+    let (table_type, name) = match neighbor {
+        Some(name) => (api::TableType::AdjIn, name.to_owned()),
+        None => (api::TableType::Global, String::new()),
+    };
+    api::ListPathRequest {
+        table_type: i32::from(table_type),
+        family: Some(convert::api_family(family)),
+        name,
+        ..api::ListPathRequest::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_poll_reads_the_global_table_by_default() {
+        let request = list_path_request(Family::Ipv4, None);
+        assert_eq!(request.table_type, i32::from(api::TableType::Global));
+        assert!(
+            request.name.is_empty(),
+            "no neighbor name for the global table"
+        );
+        assert_eq!(request.family, Some(convert::api_family(Family::Ipv4)));
+    }
+
+    #[test]
+    fn a_neighbor_switches_the_poll_to_its_adj_rib_in() {
+        let request = list_path_request(Family::Ipv6, Some("edge-1"));
+        assert_eq!(request.table_type, i32::from(api::TableType::AdjIn));
+        assert_eq!(request.name, "edge-1");
+        assert_eq!(request.family, Some(convert::api_family(Family::Ipv6)));
+    }
+}

@@ -1,0 +1,501 @@
+//! Control-plane protocol types for the agent's unix-socket API
+//! (newline-delimited JSON). These types are the shared contract between
+//! flowspec-agent, flowspecctl and flowspec-gobgp.
+//!
+//! JSON shapes (request → response):
+//!   {"op":"add_rule","rule":{...},"commit":true}          → {"ok":true,"rule_id":3}
+//!   {"op":"del_rule","rule_id":3,"commit":true}           → {"ok":true}
+//!   {"op":"flush","commit":true}                          → {"ok":true}
+//!   {"op":"commit"}                                        → {"ok":true}
+//!   {"op":"dump"}                                          → {"ok":true,"rules":[{...}],"active":true}
+//!   {"op":"stats"}                                         → {"ok":true,"stats":[...],"global":{...}}
+//!   error                                                  → {"ok":false,"error":"...","message":"..."}
+//!
+//! del_rule/flush default to staging-only (commit:false) for backward
+//! compatibility; send "commit":true (flowspecctl does by default) to publish
+//! the change to the data plane immediately.
+//!
+//! A rule is either structured (components + actions) or raw NLRI hex with
+//! optional actions. Structured component:
+//!   {"type":"dst-prefix","addr":"192.0.2.0","prefix_len":24}
+//!   {"type":"src-prefix","addr":"2001:db8::","prefix_len":32,"offset":16}
+//!   {"type":"ip-protocol","op":"eq","value":6}
+//!   {"type":"port","op":"gte","value":1024}          (matches src OR dst)
+//!   {"type":"dst-port","op":"eq","value":443}
+//!   {"type":"src-port","op":"neq","value":8080}
+//!   {"type":"icmp-type","op":"eq","value":8}
+//!   {"type":"icmp-code","op":"eq","value":0}
+//!   {"type":"tcp-flags","op":"match","mask":2}       (op may be "match" or "not_match")
+//!   {"type":"packet-length","op":"lte","value":1500}
+//!   {"type":"dscp","op":"eq","value":46}
+//!   {"type":"fragment","op":"match","mask":1}        (mask bits: DF=1,IsF=2,FF=4,LF=8)
+//!   {"type":"flow-label","op":"eq","value":12345}
+//! A component may carry several {op,value} pairs as "pairs":
+//!   {"type":"dst-port","pairs":[{"op":"eq","value":80},{"op":"eq","value":443}]}
+//!
+//! Pair lists use the RFC 8955 §4.2.1 semantics. Pairs are ORed unless a pair
+//! sets `"and":true`, which ANDs it with the previous pair (AND binds tighter
+//! than OR). The AND bit is honoured only on a non-first pair: the first
+//! operator octet MUST have it unset and it is treated as unset on decoding,
+//! so `"and":true` on the first pair is IGNORED. A port range is therefore
+//!   {"type":"port","pairs":[{"op":"gte","value":137},{"op":"lte","value":139,"and":true}]}
+//! and encodes `04 03 89 45 8b` as in RFC 8955 §4.3.2.
+//!
+//! On bitmask components (`tcp-flags`, `fragment`) `"any":true` selects the
+//! m=0 any-of semantics of RFC 8955 §4.2.1.2: the pair matches when ANY mask
+//! bit is set in the data, instead of when all of them are. The RFC §4.3.3
+//! "fragment { DF or FF }" example is
+//!   {"type":"fragment","op":"match","any":true,"mask":5}
+//! and encodes `0c 80 05`. Combining `"op":"not_match"` with `"any":true`
+//! gives m=0 with negation ("none of the mask bits is set"). `"any"` is
+//! ignored on numeric components.
+//!
+//! Structured action:
+//!   {"kind":"discard"}                                (traffic-rate 0)
+//!   {"kind":"rate-limit","bytes_per_sec":125000.0}
+//!   {"kind":"rate-limit-packets","pps":100.5}
+//!   {"kind":"traffic-action","terminal":true,"sample":false}
+//!   {"kind":"redirect","redirect_id":7,"ifindex":5}
+//!     redirect_id is the REDIR map key and ifindex the egress interface the
+//!     agent programs into that map at commit; a redirect without both is
+//!     rejected.
+//!   {"kind":"mark","dscp":46}
+//! Numeric ops: "eq","gt","lt","gte","lte","neq","any".
+
+use serde::{Deserialize, Serialize};
+
+/// Comparison operator as spelled in the JSON API (`snake_case`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Op {
+    /// Numeric "true": lt, gt and eq all set (RFC 8955 §4.2.1.1 Table 1).
+    Any,
+    /// Numeric equality (`==`).
+    Eq,
+    /// Numeric greater-than (`>`).
+    Gt,
+    /// Numeric less-than (`<`).
+    Lt,
+    /// Numeric greater-than-or-equal (`>=`).
+    Gte,
+    /// Numeric less-than-or-equal (`<=`).
+    Lte,
+    /// Numeric not-equal (`!=`).
+    Neq,
+    /// Bitmask all-of: `(data & mask) == mask`.
+    Match,
+    /// Bitmask all-of with the NOT bit. Also accepted as `not-match` for
+    /// clients that used the dashed spelling.
+    #[serde(alias = "not-match")]
+    NotMatch,
+}
+
+impl Op {
+    /// The operator octet flags for this op (len bits are left to the pair
+    /// builder, e.g. [`crate::wire::Pair::numeric`]).
+    pub fn to_byte(self) -> u8 {
+        use crate::wire::*;
+        match self {
+            Op::Any => OP_LT | OP_GT | OP_EQ,
+            Op::Eq => OP_EQ,
+            Op::Gt => OP_GT,
+            Op::Lt => OP_LT,
+            Op::Gte => OP_GT | OP_EQ,
+            Op::Lte => OP_LT | OP_EQ,
+            Op::Neq => OP_LT | OP_GT,
+            Op::Match => OP_MATCH,
+            Op::NotMatch => OP_MATCH | OP_NOT,
+        }
+    }
+}
+
+/// One `{op, value}` (or `{op, mask}`) pair of a component's `pairs` list.
+///
+/// Unknown fields are rejected so a typo (for example a silently dropped
+/// `"and"`) cannot change the rule's meaning.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PairJson {
+    /// Comparison operator; bitmask components accept only `match`/`not_match`.
+    pub op: Op,
+    /// Numeric operand. Omitted means "no value supplied": the agent rejects
+    /// a numeric pair without a value rather than comparing against 0.
+    /// Bitmask pairs carry their operand in [`PairJson::mask`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<u64>,
+    /// Bitmask operand for tcp-flags / fragment components.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub mask: u64,
+    /// AND bit (RFC 8955 §4.2.1): AND this pair with the previous pair instead
+    /// of ORing it. Honoured only on a non-first pair; the first operator
+    /// octet MUST have the AND bit unset and it is treated as unset on
+    /// decoding, so `and: true` on the first pair is ignored.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub and: bool,
+    /// Bitmask-only any-of mode (RFC 8955 §4.2.1.2): encode the pair with the
+    /// m bit clear so it matches when ANY mask bit is set in the data. With
+    /// `not_match` this becomes m=0 plus negation. Ignored on numeric
+    /// components.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub any: bool,
+}
+
+fn is_zero(v: &u64) -> bool {
+    *v == 0
+}
+
+/// One structured component: a prefix (`addr` + `prefix_len` [+ `offset`]) or
+/// a list of operator pairs. Unknown fields are rejected to keep typos from
+/// being silently ignored.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComponentJson {
+    /// Component name: `dst-prefix`, `src-prefix`, `ip-protocol`, `port`,
+    /// `dst-port`, `src-port`, `icmp-type`, `icmp-code`, `tcp-flags`,
+    /// `packet-length`, `dscp`, `fragment` or `flow-label`.
+    pub r#type: String,
+    /// Prefix form: the IPv4/IPv6 address text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub addr: Option<String>,
+    /// Prefix form: significant prefix bits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_len: Option<u8>,
+    /// Prefix form (IPv6 only): address bits skipped before matching
+    /// (RFC 8956 §3.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u8>,
+    /// Single-pair form: the operator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op: Option<Op>,
+    /// Single-pair form: the numeric operand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<u64>,
+    /// Single-pair form: the bitmask operand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask: Option<u64>,
+    /// Multi-pair form; see the module docs for `and`/`any` semantics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairs: Option<Vec<PairJson>>,
+}
+
+/// One structured traffic filtering action (RFC 8955 §7).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActionJson {
+    /// Action name: `discard`, `rate-limit`, `rate-limit-packets`,
+    /// `traffic-action`, `redirect` or `mark`.
+    pub kind: String,
+    /// `rate-limit`: bytes per second.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_per_sec: Option<f32>,
+    /// `rate-limit-packets`: packets per second.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pps: Option<f32>,
+    /// `traffic-action`: the Terminal bit (RFC 8955 §7.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<bool>,
+    /// `traffic-action`: the Sample bit (RFC 8955 §7.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample: Option<bool>,
+    /// `redirect`: the REDIR map key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect_id: Option<u32>,
+    /// egress interface for the redirect action (REDIR map value)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ifindex: Option<u32>,
+    /// `mark`: the DSCP to write (0..=63).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dscp: Option<u8>,
+}
+
+/// A rule as exchanged, staged and dumped by the agent.
+///
+/// No `deny_unknown_fields` here: [`DumpedRule`] flattens this struct into its
+/// own object, and serde does not support `flatten` together with
+/// `deny_unknown_fields`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RuleJson {
+    /// Structured match components (empty for a raw-NLRI rule).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub components: Vec<ComponentJson>,
+    /// Actions applied when the rule matches.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<ActionJson>,
+    /// raw NLRI hex alternative (family inferred or given by "family")
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nlri_hex: Option<String>,
+    /// `"ipv4"` or `"ipv6"`; optional when the rule's family is unambiguous.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family: Option<String>,
+}
+
+/// One newline-delimited control request.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Request {
+    /// Add or replace a rule (staged unless `commit`).
+    AddRule {
+        /// The rule to install.
+        rule: RuleJson,
+        /// Publish the change to the data plane immediately.
+        #[serde(default)]
+        commit: bool,
+    },
+    /// Remove a rule by id (staged unless `commit`).
+    DelRule {
+        /// Id returned when the rule was added.
+        rule_id: u32,
+        /// publish the removal to the data plane right away
+        #[serde(default)]
+        commit: bool,
+    },
+    /// Remove every rule (staged unless `commit`).
+    Flush {
+        /// publish the emptied rule set to the data plane right away
+        #[serde(default)]
+        commit: bool,
+    },
+    /// Publish the staged rule set.
+    Commit,
+    /// Return the active rule set.
+    Dump,
+    /// Return per-rule and global counters.
+    Stats,
+}
+
+/// One rule in a dump response: its id plus the flattened [`RuleJson`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DumpedRule {
+    /// Id of the rule.
+    pub rule_id: u32,
+    /// The rule itself, flattened into the same JSON object.
+    #[serde(flatten)]
+    pub rule: RuleJson,
+}
+
+/// Per-rule (or global) counters reported by the data plane (RFC 8955 §9).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RuleStatsJson {
+    /// Id of the rule (0 for the global row).
+    pub rule_id: u32,
+    /// Packets that matched the rule.
+    pub matched: u64,
+    /// Packets that were passed by the rule.
+    pub passed: u64,
+    /// Packets selected by a traffic-action Sample bit.
+    pub sampled: u64,
+    /// Packets dropped by the rule.
+    pub dropped: u64,
+    /// Packets whose DSCP was rewritten by the rule.
+    pub marked: u64,
+}
+
+/// One response line; exactly one of the optional payloads is present for a
+/// given request.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Response {
+    /// Whether the request succeeded.
+    pub ok: bool,
+    /// `add_rule`: the id assigned to the rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_id: Option<u32>,
+    /// `dump`: the active rule set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<Vec<DumpedRule>>,
+    /// `dump`: which double-buffered map is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<bool>,
+    /// `stats`: one row per rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stats: Option<Vec<RuleStatsJson>>,
+    /// `stats`: the aggregate row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global: Option<RuleStatsJson>,
+    /// Error code for a failed request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Human-readable detail for a failed request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+impl Response {
+    /// Build a failure response with an error code and a human-readable
+    /// message.
+    pub fn err(error: &str, message: impl Into<String>) -> Response {
+        Response {
+            ok: false,
+            error: Some(error.to_string()),
+            message: Some(message.into()),
+            ..Default::default()
+        }
+    }
+
+    /// Build a success response carrying the id assigned to an added rule.
+    pub fn ok_with_rule_id(rule_id: u32) -> Response {
+        Response {
+            ok: true,
+            rule_id: Some(rule_id),
+            ..Default::default()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn add_rule_request_roundtrip() {
+        let req = Request::AddRule {
+            rule: RuleJson {
+                components: vec![ComponentJson {
+                    r#type: "dst-prefix".into(),
+                    addr: Some("192.0.2.0".into()),
+                    prefix_len: Some(24),
+                    offset: None,
+                    op: None,
+                    value: None,
+                    mask: None,
+                    pairs: None,
+                }],
+                actions: vec![ActionJson {
+                    kind: "discard".into(),
+                    bytes_per_sec: None,
+                    pps: None,
+                    terminal: None,
+                    sample: None,
+                    redirect_id: None,
+                    ifindex: None,
+                    dscp: None,
+                }],
+                nlri_hex: None,
+                family: None,
+            },
+            commit: true,
+        };
+        let line = serde_json::to_string(&req).unwrap();
+        let back: Request = serde_json::from_str(&line).unwrap();
+        assert_eq!(back, req);
+        assert!(line.contains("\"op\":\"add_rule\""));
+        assert!(line.contains("\"commit\":true"));
+    }
+
+    #[test]
+    fn response_err_shape() {
+        let r = Response::err("invalid_rule", "unknown component type 99");
+        let line = serde_json::to_string(&r).unwrap();
+        assert_eq!(
+            line,
+            r#"{"ok":false,"error":"invalid_rule","message":"unknown component type 99"}"#
+        );
+        let back: Response = serde_json::from_str(&line).unwrap();
+        assert_eq!(back, r);
+    }
+
+    #[test]
+    fn response_ok_with_rule_id() {
+        let r = Response::ok_with_rule_id(3);
+        let line = serde_json::to_string(&r).unwrap();
+        assert_eq!(line, r#"{"ok":true,"rule_id":3}"#);
+        let back: Response = serde_json::from_str(&line).unwrap();
+        assert_eq!(back, r);
+    }
+
+    #[test]
+    fn minimal_requests_roundtrip() {
+        for (line, want) in [
+            (r#"{"op":"flush"}"#, Request::Flush { commit: false }),
+            (r#"{"op":"commit"}"#, Request::Commit),
+            (r#"{"op":"dump"}"#, Request::Dump),
+            (r#"{"op":"stats"}"#, Request::Stats),
+            (
+                r#"{"op":"del_rule","rule_id":5}"#,
+                Request::DelRule {
+                    rule_id: 5,
+                    commit: false,
+                },
+            ),
+            (
+                r#"{"op":"del_rule","rule_id":5,"commit":true}"#,
+                Request::DelRule {
+                    rule_id: 5,
+                    commit: true,
+                },
+            ),
+        ] {
+            let back: Request = serde_json::from_str(line).unwrap();
+            assert_eq!(back, want, "{}", line);
+        }
+    }
+
+    // The `and`/`any` flags and the optional value keep their JSON spelling
+    // and are omitted when unset.
+    #[test]
+    fn pair_new_fields_roundtrip() {
+        let range = PairJson {
+            op: Op::Lte,
+            value: Some(139),
+            mask: 0,
+            and: true,
+            any: false,
+        };
+        let line = serde_json::to_string(&range).unwrap();
+        assert_eq!(line, r#"{"op":"lte","value":139,"and":true}"#);
+        assert_eq!(serde_json::from_str::<PairJson>(&line).unwrap(), range);
+
+        let any_of = PairJson {
+            op: Op::Match,
+            value: None,
+            mask: 5,
+            and: false,
+            any: true,
+        };
+        let line = serde_json::to_string(&any_of).unwrap();
+        assert_eq!(line, r#"{"op":"match","mask":5,"any":true}"#);
+        assert_eq!(serde_json::from_str::<PairJson>(&line).unwrap(), any_of);
+
+        // a missing value stays distinguishable from value = 0
+        let missing = serde_json::from_str::<PairJson>(r#"{"op":"eq"}"#).unwrap();
+        assert_eq!(missing.value, None);
+        let zero = serde_json::from_str::<PairJson>(r#"{"op":"eq","value":0}"#).unwrap();
+        assert_eq!(zero.value, Some(0));
+    }
+
+    #[test]
+    fn not_match_accepts_both_spellings() {
+        for spelling in ["not_match", "not-match"] {
+            let line = format!(r#"{{"op":"{spelling}","mask":2}}"#);
+            let pair = serde_json::from_str::<PairJson>(&line).unwrap();
+            assert_eq!(pair.op, Op::NotMatch, "{spelling}");
+        }
+        let pair = PairJson {
+            op: Op::NotMatch,
+            value: None,
+            mask: 2,
+            and: false,
+            any: true,
+        };
+        assert_eq!(
+            serde_json::to_string(&pair).unwrap(),
+            r#"{"op":"not_match","mask":2,"any":true}"#
+        );
+    }
+
+    // Unknown fields are rejected where an unknown field could silently
+    // change a rule (component/pair/action). RuleJson cannot deny unknown
+    // fields because DumpedRule flattens it; pin both sides of that trade-off.
+    #[test]
+    fn unknown_fields_are_rejected() {
+        assert!(serde_json::from_str::<PairJson>(r#"{"op":"eq","value":6,"bogus":1}"#).is_err());
+        assert!(
+            serde_json::from_str::<ComponentJson>(r#"{"type":"port","bogus":1}"#).is_err(),
+            "a silently dropped field would change the rule"
+        );
+        assert!(serde_json::from_str::<ActionJson>(r#"{"kind":"discard","bogus":1}"#).is_err());
+        assert!(
+            serde_json::from_str::<RuleJson>(r#"{"components":[],"bogus":1}"#).is_ok(),
+            "RuleJson is flattened by DumpedRule, so it stays permissive"
+        );
+    }
+}

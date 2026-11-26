@@ -1,0 +1,180 @@
+# xdp-flowspec
+
+A BGP FlowSpec data plane for Linux, built to RFC 8955 and RFC 8956.
+FlowSpec routes learned from a BGP daemon are installed into a rule table held in BPF maps (the FlowSpec FIB), and XDP and TC eBPF programs classify packets against that table in the kernel.
+Both planes are written in Rust: the control plane runs on tokio, the data plane is compiled to eBPF with Aya.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    pin["packets in"] --> xdp
+    xdp -- "match + act" --> tc
+    tc -- "pass / redirect" --> pout["packets out"]
+
+    subgraph userspace["Control plane — userspace"]
+        direction LR
+        ctl["flowspecctl"]
+        gobgpd["gobgpd (BGP daemon)"]
+        adapter["flowspec-gobgpd"]
+        agent["flowspec-agent"]
+    end
+
+    subgraph kernel["Kernel — data plane"]
+        direction LR
+        subgraph fib["FS-FIB (BPF maps)"]
+            rules["RULES0 / RULES1 + ACTIVE<br/>double-buffered rule table"]
+            redir["REDIR<br/>redirect id → ifindex"]
+            counters["STATS / TOKENS<br/>counters · token buckets"]
+        end
+        xdp["flowspec_xdp<br/>XDP ingress"]
+        tc["flowspec_tc<br/>TC egress"]
+    end
+
+    ctl -- "NDJSON" --> agent
+    gobgpd -- "FlowSpec routes" --> adapter
+    adapter -- "NDJSON" --> agent
+    agent -- "attach" --> xdp
+    agent -- "attach" --> tc
+    agent -- "commit" --> rules
+    agent -- "program" --> redir
+    xdp -.-> fib
+    tc -.-> fib
+```
+
+Rule updates are data-only.
+The programs are never recompiled or reloaded while rules change; on commit, the agent swaps between two rule buffers and publishes the new one atomically, so packets in flight keep seeing a consistent table.
+
+| Crate | Role |
+|---|---|
+| `flowspec-common` | `no_std` shared types: the FlowSpec NLRI wire codec, the match evaluator, the FIB contract (rule entries, stats kinds, rule capacity), and the JSON control protocol. |
+| `flowspec-ebpf` | The `flowspec_xdp` and `flowspec_tc` programs, both running the same match engine over the FS-FIB maps; the map set and entry layout contract live in [`flowspec-common/src/fib.rs`](crates/flowspec-common/src/fib.rs). |
+| `flowspec-agent` | Tokio daemon: embeds the eBPF ELF, attaches XDP (ingress) and TC (egress), serves newline-delimited JSON over a unix socket, and publishes rule sets with atomic double-buffer swaps. |
+| `flowspecctl` | CLI client for the agent's control socket. |
+| `flowspec-gobgp` | GoBGP v4 gRPC integration: `flowspec-gobgpd` reconciles the agent's rule set from gobgpd's FlowSpec table; `flowspec-gobgp-inject` pushes a FlowSpec route into gobgpd. |
+| `flowspec-qa` | Traffic generator and receiver used by the QA VM: paced UDP plus raw senders for optioned IPv4, ICMP, TCP flags, fragment pairs, and full IPv6 datagrams. |
+
+## Build
+
+[`rust-toolchain.toml`](rust-toolchain.toml) pins the nightly toolchain.
+The `flowspec-ebpf` crate targets `bpfel-unknown-none` and compiles `core` from source (`-Z build-std=core`), so the nightly install needs the `rust-src` component, and the gate needs [`cargo-nextest`](https://nexte.st) (`cargo install cargo-nextest --locked`) plus the eBPF linker (`cargo install bpf-linker --locked`).
+
+```sh
+bash scripts/gate.sh
+```
+
+The gate ([`scripts/gate.sh`](scripts/gate.sh)) checks formatting, builds the workspace plus the `no_std` build of `flowspec-common`, runs clippy with `-D warnings` and the test suite including doc tests, builds the eBPF ELF, and prints `GATE_OK` when everything passes.
+
+## Usage
+
+Start the agent on the interface whose traffic you want policed.
+
+> [!WARNING]
+> The agent needs root, or a user with CAP_BPF and CAP_NET_ADMIN, and it warns when run unprivileged.
+
+```sh
+flowspec-agent --iface eth0 --xdp-mode native --socket /tmp/flowspec.sock
+```
+
+`--iface` is required.
+`--xdp-mode` takes `native` (driver XDP) or `generic` (SKB XDP, the default).
+`--socket` defaults to `/run/flowspec/agent.sock`, and `--log-level` takes a tracing filter (default `info`; `RUST_LOG` wins).
+
+Rules are per address family: an IPv4 FlowSpec rule (RFC 8955) only ever sees IPv4 packets and an IPv6 rule (RFC 8956) only IPv6 packets, so the two families can share one table without interfering.
+
+Redirect actions name a `redirect_id` and the egress interface as `ifindex`; the agent programs that mapping into the `REDIR` map at commit and removes it when no published rule references it anymore.
+On the TC data plane the packet leaves with a fresh L2 header resolved from its L3 destination; on the XDP data plane the original L2 header is carried (suited to bridge or tunnel targets).
+A redirect whose id has no map entry passes the packet on its normal path (fail-open, visible in the per-rule stats), and a redirect to a target that cannot forward is dropped by the kernel after the data plane let it go — an unreachable target shows up as passed-but-lost rather than fail-open.
+
+Then drive the agent with `flowspecctl`.
+
+```sh
+# Discard traffic toward one host
+flowspecctl --socket /tmp/flowspec.sock add \
+  --match '[{"type":"dst-prefix","addr":"192.0.2.1","prefix_len":32}]' \
+  --action '[{"kind":"discard"}]' \
+  --commit
+
+# Add a rule from raw framed-NLRI hex; the family is inferred when --family is omitted
+flowspecctl --socket /tmp/flowspec.sock add-nlri --nlri 060120c0a86402 --commit
+
+flowspecctl --socket /tmp/flowspec.sock del 1     # remove one rule by id
+flowspecctl --socket /tmp/flowspec.sock flush     # remove every rule
+flowspecctl --socket /tmp/flowspec.sock commit    # publish staged rules
+flowspecctl --socket /tmp/flowspec.sock dump      # print the rule store
+flowspecctl --socket /tmp/flowspec.sock stats     # per-rule and global counters
+```
+
+`add` and `add-nlri` stage rules; without `--commit` nothing reaches the data plane until you run `commit`.
+`del` and `flush` publish to the data plane right away; pass `--stage` to defer them to a later `commit`.
+`add-nlri` infers the family when only one decodes; a byte string that decodes under both families is rejected, so pass `--family` for numeric-only NLRIs.
+Within one component, `"and": true` on a pair ANDs it with the previous pair (RFC 8955 §4.2.1 ranges), and bitmask components accept `"any": true` for the any-of match.
+
+### With GoBGP
+
+```sh
+flowspec-gobgp-inject --gobgp 127.0.0.1:50051 --family v4 add \
+  --nlri 060120c0a86402 \
+  --action '[{"kind":"discard"}]' \
+  --agent /run/flowspec/agent.sock
+```
+
+The adapter polls gobgpd's FlowSpec global table every `--poll-secs` (default 5) and reconciles the agent's rule set; pass `--neighbor <NAME>` to read one neighbor's ADJ-RIB-In instead (gobgpd v4 cannot list AdjIn without a neighbor name).
+`--family` takes `v4` or `v6`.
+A learned action the adapter cannot represent (for example `traffic-rate-packets`, 0x800c) refuses the rule with an error instead of installing it actionless.
+
+> [!IMPORTANT]
+> A rule whose actions include a redirect installs only when the adapter also gets `--redirect-ifindex <N>`: redirect route targets carry no local interface, so the egress interface is an operator decision.
+> Without it, BGP-learned redirect rules are skipped with a warning and never reach the data plane.
+
+`flowspec-gobgp-inject add` pushes one route into gobgpd's global table over the gRPC AddPath API, installing it in the agent too when `--agent` is given, and `flowspec-gobgp-inject list` prints the global table as NLRI hex plus actions JSON.
+
+## Capacity and Boundaries
+
+The rule table holds 2 rule slots, and a rule may use up to 4 flattened match slots (component types plus their {op, value} pairs).
+The data plane evaluates rules with a linear scan whose explored state must fit the BPF verifier's budgets (1M instructions, 512 bytes of call-chained stack); both numbers cap how far the scan can grow, and a rule needing more match slots fails at install time with an error instead of silently matching less.
+Scaling through a prefilter, chunked tables, or tail-call chains is future work.
+
+Further boundaries, each rooted in the same verifier budgets or in the BGP-speaker split of responsibilities.
+
+> [!CAUTION]
+> Packets the parser does not model — three or more VLAN tags, MPLS, PPPoE — pass unfiltered: the data plane cannot classify them, so they bypass FlowSpec policy rather than being dropped.
+
+> [!WARNING]
+> Rate limiting is a per-CPU token bucket with a 64 KiB minimum burst and whole-second refill granularity; on an N-CPU box the aggregate rate can reach N times the configured value.
+> Per-flow or globally serialized policing needs map state the verifier budget does not cover, and sub-1.0 B/s rates decode to "discard" on the data plane and are rejected at install.
+
+- **Sampling increments a counter** per matching packet (RFC 8955 §9 counting); packet mirroring or flow export is not implemented.
+- **`traffic-rate-packets` (0x800c)** works through the JSON API; gobgpd's gRPC API has no variant for it, so BGP-learned 0x800c actions are refused by the adapter with an error instead of installing a rule without its intended action.
+- **VPN FlowSpec (SAFI 134, RD-framed NLRI)** is not implemented; the adapter speaks SAFI 133 (unicast).
+- **RFC 8955 §6 validation** (originator / more-specific checks) is the BGP speaker's job; the adapter consumes already-validated Adj-RIB-In.
+  Enable flowspec validation in gobgpd.
+- **Staging is shared between control clients**: a `commit` publishes whatever is staged, whoever staged it.
+  Point one adapter per family at one agent and let it own the staging; the adapter itself never leaves deletions staged (replacements are committed flips), so only an operator's staged-but-uncommitted `add` can be published by another client's commit.
+- **Rule ids are u32 and never reused**; per-rule stats reset when a rule's entry changes, and the global row is cumulative since agent start.
+  A rule that shifts slots because a higher-precedence rule was installed loses its counters and token bucket (STATS/TOKENS are slot-indexed).
+- **A rule with an empty action list** (match-and-count) stops the evaluation scan for matching traffic, hiding lower-precedence rules; exact duplicates of a staged or published rule are rejected.
+- **Packets the parser does not model** pass unfiltered (see the caution above).
+- **Structured rules without an address or flow-label component default to the IPv4 family**; pass `--family` explicitly for family-independent rules such as icmp-type or port-only matches.
+- **Redirect to distinct VRFs per route target** needs an operator-side target→interface table; today one `--redirect-ifindex` maps every BGP-learned redirect target to one egress interface, and the JSON API's explicit (`redirect_id`, `ifindex`) pairs remain the general mechanism.
+- **TC egress filters survive an agent crash on kernels without TCX** (< 6.6): TC attachments made via netlink are not file-backed.
+  On TCX kernels (≥ 6.6) and for XDP the attachment dies with the process.
+
+## QA
+
+```sh
+bash qa/vm.sh
+```
+
+This builds release binaries, packs a custom initramfs, and boots a `qemu-system-aarch64` VM (KVM when available, TCG otherwise; `KERNEL=...` overrides the kernel, `QA_TIMEOUT=...` the timeout).
+The agent runs as root on a veth topology whose peer sits in a separate network namespace, so traffic actually crosses the hooked interface, and the scenario driver exercises every RFC 8955 and RFC 8956 match type and action over the wire — one scenario per behavior, S3 through S31.
+Each scenario's premise and its RFC reference are documented next to its implementation in [`qa/qa-scenarios.sh`](qa/qa-scenarios.sh).
+
+The harness prints one `SCENARIO <name> PASS/FAIL` line per scenario and a final `QA_RESULT pass=N fail=M`; the guest's ELF identity (`FLOWSPEC_ELF_MD5`) must match the host build or the round fails even when every scenario passes.
+Logs land in `qa/out/` (`serial.log`).
+The build gate and the XDP+TC attach are exercised outside the scenario list: by [`scripts/gate.sh`](scripts/gate.sh), and by the agent's startup inside the VM.
+
+## More Reading
+
+- [`docs/rfc/rfc8955.txt`](docs/rfc/rfc8955.txt) (Dissemination of Flow Specification Rules for IPv4).
+- [`docs/rfc/rfc8956.txt`](docs/rfc/rfc8956.txt) (the IPv6 variant).

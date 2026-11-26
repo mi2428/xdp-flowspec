@@ -1,0 +1,20 @@
+[package]
+name = "flowspec-ebpf"
+version = "0.1.0"
+authors = ["mi2428"]
+edition = "2021"
+description = "XDP and TC eBPF programs of the FlowSpec data plane"
+license = "MIT OR GPL-2.0-or-later"
+repository = "https://github.com/mi2428/xdp-flowspec"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[[bin]]
+name = "flowspec-ebpf"
+path = "src/main.rs"
+
+[target.bpfel-unknown-none.dependencies]
+aya-ebpf = "0.3"
+flowspec-common = { path = "../flowspec-common", default-features = false }

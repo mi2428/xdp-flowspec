@@ -1,0 +1,323 @@
+mod udp;
+
+use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::process::ExitCode;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, Context, Result};
+use clap::Parser;
+use flowspec_qa::{
+    build_ipv4_icmp_packet, build_ipv4_tcp_packet, build_ipv4_udp_fragments, build_ipv4_udp_packet,
+    build_ipv6_udp_packet, build_ipv6_udp_packet_ext, icmp_type_after_ipv4, packet_interval,
+    reached_expect, tos_text, verdict, Cli, Command, FragSendArgs, IcmpRecvArgs, IcmpSendArgs,
+    Raw6SendArgs, RawSendArgs, RecvArgs, SendArgs, TcpSendArgs, FRAG_ID_BASE, RAW_NOP_OPTIONS,
+    RAW_SOURCE_PORT,
+};
+
+use crate::udp::{Datagram, IcmpReceiver, RawSocket, Receiver};
+
+const MAX_DATAGRAM: usize = 65_536;
+const PAYLOAD_BYTE: u8 = 0x5a;
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(&cli.command) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("flowspec-qa: {err:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(command: &Command) -> Result<()> {
+    match command {
+        Command::Send(args) => send(args),
+        Command::Recv(args) => recv(args),
+        Command::RawSend(args) => raw_send(args),
+        Command::IcmpSend(args) => icmp_send(args),
+        Command::IcmpRecv(args) => icmp_recv(args),
+        Command::TcpSend(args) => tcp_send(args),
+        Command::FragSend(args) => frag_send(args),
+        Command::Raw6Send(args) => raw6_send(args),
+    }
+}
+
+/// Send `count` datagrams at `interval`, handing each index to `emit`.
+fn paced(count: u64, interval: Duration, mut emit: impl FnMut(u64) -> Result<()>) -> Result<()> {
+    let start = Instant::now();
+    for index in 0..count {
+        let due = interval.mul_f64(index as f64);
+        let elapsed = start.elapsed();
+        if due > elapsed {
+            thread::sleep(due - elapsed);
+        }
+        emit(index)?;
+    }
+    Ok(())
+}
+
+fn raw_send(args: &RawSendArgs) -> Result<()> {
+    let (src, dst) = match (args.bind, args.dst) {
+        (IpAddr::V4(src), IpAddr::V4(dst)) => (src, dst),
+        _ => bail!("raw-send requires IPv4 source and destination addresses"),
+    };
+    if args.size == 0 {
+        bail!("--size must be at least 1");
+    }
+    let interval = packet_interval(args.pps).map_err(|err| anyhow!(err))?;
+    let payload = vec![PAYLOAD_BYTE; args.size];
+    let packet = build_ipv4_udp_packet(
+        src,
+        dst,
+        RAW_SOURCE_PORT,
+        args.port,
+        &RAW_NOP_OPTIONS,
+        args.flags,
+        &payload,
+    )
+    .map_err(|err| anyhow!(err))?;
+    let socket = RawSocket::ipv4_hdrincl()?;
+    paced(args.count, interval, |index| {
+        socket
+            .send_to(&packet, dst)
+            .with_context(|| format!("sending raw datagram {index} to {dst}"))
+    })?;
+    println!(
+        "RAWSEND count={} dst={dst} ihl=6 sport={} dport={} flags=0x{:02x}",
+        args.count, RAW_SOURCE_PORT, args.port, args.flags
+    );
+    Ok(())
+}
+
+fn icmp_send(args: &IcmpSendArgs) -> Result<()> {
+    let (src, dst) = match (args.bind, args.dst) {
+        (IpAddr::V4(src), IpAddr::V4(dst)) => (src, dst),
+        _ => bail!("icmp-send requires IPv4 source and destination addresses"),
+    };
+    let interval = packet_interval(args.pps).map_err(|err| anyhow!(err))?;
+    let payload = vec![PAYLOAD_BYTE; 16];
+    let packet = build_ipv4_icmp_packet(src, dst, args.r#type, args.code, &payload)
+        .map_err(|err| anyhow!(err))?;
+    let socket = RawSocket::ipv4_hdrincl()?;
+    paced(args.count, interval, |index| {
+        socket
+            .send_to(&packet, dst)
+            .with_context(|| format!("sending ICMP datagram {index} to {dst}"))
+    })?;
+    println!(
+        "ICMPSEND count={} dst={dst} type=0x{:02x} code=0x{:02x}",
+        args.count, args.r#type, args.code
+    );
+    Ok(())
+}
+
+fn icmp_recv(args: &IcmpRecvArgs) -> Result<()> {
+    let timeout = Duration::try_from_secs_f64(args.timeout)
+        .with_context(|| format!("--timeout {} is not a usable duration", args.timeout))?;
+    if timeout.is_zero() {
+        bail!("--timeout must be greater than zero");
+    }
+    let bind = match args.bind {
+        IpAddr::V4(bind) => bind,
+        _ => bail!("icmp-recv requires an IPv4 address to bind"),
+    };
+    let receiver = IcmpReceiver::bind(bind, timeout)?;
+    let mut buffer = vec![0u8; MAX_DATAGRAM];
+    let mut count = 0u64;
+    let mut first_type: Option<u8> = None;
+    loop {
+        match receiver.recv(&mut buffer)? {
+            None => break,
+            Some(received) => {
+                if let Some(icmp_type) = icmp_type_after_ipv4(&buffer[..received]) {
+                    count += 1;
+                    if first_type.is_none() {
+                        first_type = Some(icmp_type);
+                    }
+                }
+                if reached_expect(count, Some(args.expect)) {
+                    break;
+                }
+            }
+        }
+    }
+    println!(
+        "ICMPRECV count={count} type_first={}",
+        first_type.map_or_else(|| "--".to_string(), |t| format!("0x{t:02x}"))
+    );
+    if !verdict(count, Some(args.expect)) {
+        bail!("expected {} ICMP datagrams, received {count}", args.expect);
+    }
+    Ok(())
+}
+
+fn tcp_send(args: &TcpSendArgs) -> Result<()> {
+    let (src, dst) = match (args.bind, args.dst) {
+        (IpAddr::V4(src), IpAddr::V4(dst)) => (src, dst),
+        _ => bail!("tcp-send requires IPv4 source and destination addresses"),
+    };
+    let interval = packet_interval(args.pps).map_err(|err| anyhow!(err))?;
+    let payload = vec![PAYLOAD_BYTE; 16];
+    let packet = build_ipv4_tcp_packet(src, dst, RAW_SOURCE_PORT, args.port, args.flags, &payload)
+        .map_err(|err| anyhow!(err))?;
+    let socket = RawSocket::ipv4_hdrincl()?;
+    paced(args.count, interval, |index| {
+        socket
+            .send_to(&packet, dst)
+            .with_context(|| format!("sending TCP datagram {index} to {dst}"))
+    })?;
+    println!(
+        "TCPSEND count={} dst={dst} sport={} dport={} flags=0x{:02x}",
+        args.count, RAW_SOURCE_PORT, args.port, args.flags
+    );
+    Ok(())
+}
+
+fn frag_send(args: &FragSendArgs) -> Result<()> {
+    let (src, dst) = match (args.bind, args.dst) {
+        (IpAddr::V4(src), IpAddr::V4(dst)) => (src, dst),
+        _ => bail!("frag-send requires IPv4 source and destination addresses"),
+    };
+    let interval = packet_interval(args.pps).map_err(|err| anyhow!(err))?;
+    let payload = vec![PAYLOAD_BYTE; 32];
+    let socket = RawSocket::ipv4_hdrincl()?;
+    paced(args.count, interval, |index| {
+        let (first, second) = build_ipv4_udp_fragments(
+            src,
+            dst,
+            RAW_SOURCE_PORT,
+            args.port,
+            FRAG_ID_BASE.wrapping_add(index as u16),
+            &payload,
+        )
+        .map_err(|err| anyhow!(err))
+        .with_context(|| format!("building fragment pair {index}"))?;
+        socket
+            .send_to(&first, dst)
+            .with_context(|| format!("sending fragment 1 of pair {index} to {dst}"))?;
+        socket
+            .send_to(&second, dst)
+            .with_context(|| format!("sending fragment 2 of pair {index} to {dst}"))
+    })?;
+    println!(
+        "FRAGSEND count={} pairs=2 dst={dst} sport={} dport={}",
+        args.count, RAW_SOURCE_PORT, args.port
+    );
+    Ok(())
+}
+
+fn raw6_send(args: &Raw6SendArgs) -> Result<()> {
+    let (src, dst) = match (args.bind, args.dst) {
+        (IpAddr::V6(src), IpAddr::V6(dst)) => (src, dst),
+        _ => bail!("raw6-send requires IPv6 source and destination addresses"),
+    };
+    let interval = packet_interval(args.pps).map_err(|err| anyhow!(err))?;
+    let payload = vec![PAYLOAD_BYTE; 24];
+    let packet = if args.ext_hdr {
+        build_ipv6_udp_packet_ext(
+            src,
+            dst,
+            RAW_SOURCE_PORT,
+            args.port,
+            args.flow_label,
+            &payload,
+        )
+    } else {
+        build_ipv6_udp_packet(
+            src,
+            dst,
+            RAW_SOURCE_PORT,
+            args.port,
+            args.flow_label,
+            &payload,
+        )
+    }
+    .map_err(|err| anyhow!(err))?;
+    let socket = RawSocket::ipv6_hdrincl()?;
+    paced(args.count, interval, |index| {
+        socket
+            .send_to6(&packet, dst)
+            .with_context(|| format!("sending raw IPv6 datagram {index} to {dst}"))
+    })?;
+    println!(
+        "RAW6SEND count={} dst={dst} sport={} dport={} flow_label=0x{:05x} ext_hdr={}",
+        args.count, RAW_SOURCE_PORT, args.port, args.flow_label, args.ext_hdr
+    );
+    Ok(())
+}
+
+fn send(args: &SendArgs) -> Result<()> {
+    if args.size == 0 {
+        bail!("--size must be at least 1");
+    }
+    let interval = packet_interval(args.pps).map_err(|err| anyhow!(err))?;
+    let bind = args.bind.unwrap_or_else(|| udp::wildcard(args.dst));
+    let socket = UdpSocket::bind(SocketAddr::new(bind, 0))
+        .with_context(|| format!("binding the source address {bind}"))?;
+    if let Some(tos) = args.tos {
+        udp::set_tos(&socket, args.dst.is_ipv6(), tos)?;
+    }
+    let destination = SocketAddr::new(args.dst, args.port);
+    let payload = vec![PAYLOAD_BYTE; args.size];
+    let start = Instant::now();
+    for index in 0..args.count {
+        let due = interval.mul_f64(index as f64);
+        let elapsed = start.elapsed();
+        if due > elapsed {
+            thread::sleep(due - elapsed);
+        }
+        socket
+            .send_to(&payload, destination)
+            .with_context(|| format!("sending datagram {index} to {destination}"))?;
+    }
+    println!(
+        "SEND count={} dst={destination} size={} pps={}",
+        args.count, args.size, args.pps
+    );
+    Ok(())
+}
+
+fn recv(args: &RecvArgs) -> Result<()> {
+    let timeout = Duration::try_from_secs_f64(args.timeout)
+        .with_context(|| format!("--timeout {} is not a usable duration", args.timeout))?;
+    if timeout.is_zero() {
+        bail!("--timeout must be greater than zero");
+    }
+    let bind = args.bind.unwrap_or(IpAddr::from([0, 0, 0, 0]));
+    let receiver = Receiver::bind(bind, args.port, timeout)?;
+    let mut buffer = vec![0u8; MAX_DATAGRAM];
+    let mut count = 0u64;
+    let mut first = None;
+    let mut first_ifindex = None;
+    let mut tos_set = false;
+    loop {
+        match receiver.recv(&mut buffer)? {
+            Datagram::TimedOut => break,
+            Datagram::Received { tos, ifindex } => {
+                count += 1;
+                tos_set |= tos.is_some();
+                if first.is_none() {
+                    first = Some(tos.unwrap_or(0));
+                    first_ifindex = ifindex;
+                }
+                if reached_expect(count, args.expect) {
+                    break;
+                }
+            }
+        }
+    }
+    println!(
+        "RECV count={count} tos_first={} tos_set={tos_set} in_ifindex={}",
+        tos_text(first.unwrap_or(0)),
+        first_ifindex.map_or_else(String::new, |index| index.to_string())
+    );
+    if !verdict(count, args.expect) {
+        bail!(
+            "expected {} datagrams, received {count}",
+            args.expect.unwrap_or(0)
+        );
+    }
+    Ok(())
+}

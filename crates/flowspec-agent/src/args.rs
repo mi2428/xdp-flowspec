@@ -1,0 +1,163 @@
+use std::ffi::{CString, OsString};
+use std::path::PathBuf;
+
+use anyhow::{anyhow, bail, Context, Result};
+
+pub(crate) const DEFAULT_SOCKET: &str = "/run/flowspec/agent.sock";
+
+pub(crate) const USAGE: &str = "\
+usage: flowspec-agent --iface <IF> [--xdp-mode native|generic] [--socket PATH] [--log-level LEVEL]
+
+  --iface <IF>        interface carrying the XDP and TC programs (required)
+  --xdp-mode <MODE>   native (driver XDP) or generic (SKB XDP); default generic
+  --socket <PATH>     control socket; default /run/flowspec/agent.sock
+  --log-level <LEVEL> tracing filter or level; default info (RUST_LOG wins)
+";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum XdpModeChoice {
+    Generic,
+    Native,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Args {
+    pub(crate) iface: String,
+    pub(crate) xdp_mode: XdpModeChoice,
+    pub(crate) socket: PathBuf,
+    pub(crate) log_level: String,
+}
+
+impl Args {
+    pub(crate) fn parse(raw: impl IntoIterator<Item = OsString>) -> Result<Self> {
+        let mut iface = None;
+        let mut args = Args {
+            iface: String::new(),
+            xdp_mode: XdpModeChoice::Generic,
+            socket: PathBuf::from(DEFAULT_SOCKET),
+            log_level: "info".to_owned(),
+        };
+        let mut raw = raw.into_iter();
+        while let Some(flag) = raw.next() {
+            match flag.to_str() {
+                Some("--iface") => iface = Some(value(&mut raw, "--iface")?),
+                Some("--xdp-mode") => args.xdp_mode = parse_mode(&value(&mut raw, "--xdp-mode")?)?,
+                Some("--socket") => args.socket = PathBuf::from(value(&mut raw, "--socket")?),
+                Some("--log-level") => args.log_level = value(&mut raw, "--log-level")?,
+                Some(other) => bail!("unknown argument {other}\n\n{USAGE}"),
+                None => bail!("argument {flag:?} is not valid UTF-8\n\n{USAGE}"),
+            }
+        }
+        args.iface = iface.ok_or_else(|| anyhow!("--iface is required\n\n{USAGE}"))?;
+        Ok(args)
+    }
+}
+
+fn value(raw: &mut impl Iterator<Item = OsString>, flag: &str) -> Result<String> {
+    let raw_value = raw
+        .next()
+        .ok_or_else(|| anyhow!("{flag} needs a value\n\n{USAGE}"))?;
+    raw_value
+        .into_string()
+        .map_err(|_| anyhow!("{flag} value is not valid UTF-8"))
+}
+
+fn parse_mode(text: &str) -> Result<XdpModeChoice> {
+    match text {
+        "generic" => Ok(XdpModeChoice::Generic),
+        "native" => Ok(XdpModeChoice::Native),
+        other => bail!("unknown --xdp-mode {other:?}: expected native or generic"),
+    }
+}
+
+/// Fail fast on a mistyped `--iface`: without this the daemon loads and
+/// verifies the embedded eBPF object (seconds of verifier work) before
+/// `attach` reports the missing interface.
+pub(crate) fn check_interface(iface: &str) -> Result<()> {
+    let name = CString::new(iface).context("--iface contains a NUL byte")?;
+    // SAFETY: `name` is a valid NUL-terminated string for the duration of the
+    // call, which is the only requirement of if_nametoindex.
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    if index == 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("--iface {iface:?} is not a local interface"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(argv: &[&str]) -> Result<Args> {
+        Args::parse(argv.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn defaults_are_generic_xdp_and_the_run_socket() {
+        let args = parse(&["--iface", "eth0"]).unwrap();
+        assert_eq!(args.iface, "eth0");
+        assert_eq!(args.xdp_mode, XdpModeChoice::Generic);
+        assert_eq!(args.socket, PathBuf::from(DEFAULT_SOCKET));
+        assert_eq!(args.log_level, "info");
+    }
+
+    #[test]
+    fn native_mode_and_socket_override_the_defaults() {
+        let args = parse(&[
+            "--iface",
+            "veth0",
+            "--xdp-mode",
+            "native",
+            "--socket",
+            "/tmp/agent.sock",
+            "--log-level",
+            "debug",
+        ])
+        .unwrap();
+        assert_eq!(args.xdp_mode, XdpModeChoice::Native);
+        assert_eq!(args.socket, PathBuf::from("/tmp/agent.sock"));
+        assert_eq!(args.log_level, "debug");
+    }
+
+    #[test]
+    fn missing_iface_is_rejected() {
+        let err = parse(&["--xdp-mode", "native"]).unwrap_err();
+        assert!(err.to_string().contains("--iface is required"), "{err}");
+    }
+
+    #[test]
+    fn unknown_xdp_mode_is_rejected() {
+        let err = parse(&["--iface", "eth0", "--xdp-mode", "offload"]).unwrap_err();
+        assert!(
+            err.to_string().contains("unknown --xdp-mode"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn flag_without_value_is_rejected() {
+        let err = parse(&["--iface"]).unwrap_err();
+        assert!(err.to_string().contains("--iface needs a value"), "{err}");
+    }
+
+    #[test]
+    fn check_interface_accepts_the_loopback_interface() {
+        check_interface("lo").expect("lo exists on every Linux host");
+    }
+
+    #[test]
+    fn check_interface_rejects_a_name_that_is_not_local() {
+        let err = check_interface("flowspec-no-such-interface").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("is not a local interface"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn check_interface_rejects_an_embedded_nul() {
+        let err = check_interface("eth\0").unwrap_err();
+        assert!(err.to_string().contains("NUL byte"), "{err}");
+    }
+}

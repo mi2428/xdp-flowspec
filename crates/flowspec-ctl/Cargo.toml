@@ -1,0 +1,21 @@
+[package]
+name = "flowspec-ctl"
+version = "0.1.0"
+authors = ["mi2428"]
+edition = "2021"
+description = "Control CLI for the flowspec-agent data-plane daemon"
+license = "MIT OR GPL-2.0-or-later"
+repository = "https://github.com/mi2428/xdp-flowspec"
+keywords = ["bgp", "flowspec", "networking"]
+categories = ["network-programming", "command-line-utilities"]
+rust-version = "1.85"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+flowspec-common = { path = "../flowspec-common" }
+serde_json = "1"
+
+[[bin]]
+name = "flowspecctl"
+path = "src/main.rs"

@@ -1,0 +1,57 @@
+name: CI
+
+# The workflow runs the PR's own scripts on a self-hosted runner by design;
+# the mitigation is the repository's GitHub Actions allowlist policy (tightened
+# at publish time), not sandboxing here.
+'on':
+  push:
+    branches: [main]
+    paths: &paths
+      - 'crates/**'
+      - '.cargo/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'rustfmt.toml'
+      - '.rustfmt.toml'
+      - 'clippy.toml'
+      - '.clippy.toml'
+      - 'scripts/gate.sh'
+      - '.github/workflows/ci.yml'
+      - '.github/workflows/actions.lock'
+  pull_request:
+    paths: *paths
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  gate:
+    name: Build, clippy, tests, eBPF
+    runs-on: ubuntu-latest-self-hosted
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@v2.0.1
+        with:
+          cache: false
+          components: rust-src
+      - name: Check eBPF toolchain prerequisites (the self-hosted runner is pre-provisioned)
+        run: |
+          command -v bpf-linker >/dev/null || { echo "::error::bpf-linker is missing (cargo install bpf-linker)"; exit 1; }
+          command -v cargo-nextest >/dev/null || { echo "::error::cargo-nextest is missing (cargo install cargo-nextest --locked)"; exit 1; }
+          rustup run nightly-2026-11-24 rustc --version
+      - name: Gate (fmt + build + no_std + clippy -D warnings + nextest + doc tests + eBPF)
+        run: |
+          bash scripts/gate.sh | tee "$RUNNER_TEMP/gate.log"
+          grep -q GATE_OK "$RUNNER_TEMP/gate.log"
