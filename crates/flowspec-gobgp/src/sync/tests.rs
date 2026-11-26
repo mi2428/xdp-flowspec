@@ -27,22 +27,36 @@ struct FakeAgent {
     requests: RequestLog,
     staged: Rules,
     active: Rules,
-    unstaged_publishes: Arc<AtomicUsize>,
+    /// Commits to refuse before accepting one (an unwritable data plane).
+    fail_commits: Arc<AtomicUsize>,
+    /// The staged set after every non-dump request: a commit by another
+    /// client publishes exactly that set, which is what the ordering
+    /// assertions read.
+    staged_log: Arc<Mutex<Vec<Vec<RuleJson>>>>,
     server: tokio::task::JoinHandle<()>,
 }
 
 impl FakeAgent {
     fn start(reject_adds: usize) -> Self {
+        Self::start_with(reject_adds, MAX_RULES)
+    }
+
+    /// `capacity` is the size of the capacity-limited table the fake enforces.
+    /// The real agent holds `MAX_RULES`; the tests that need a full table set
+    /// it small so the recovery path runs without filling the table first.
+    fn start_with(reject_adds: usize, capacity: usize) -> Self {
         let socket = socket_path();
         let listener = UnixListener::bind(&socket).expect("bind the fake agent");
         let requests: RequestLog = Arc::new(Mutex::new(Vec::new()));
         let staged: Rules = Arc::new(Mutex::new(HashMap::new()));
         let active: Rules = Arc::new(Mutex::new(HashMap::new()));
-        let unstaged_publishes = Arc::new(AtomicUsize::new(0));
+        let fail_commits = Arc::new(AtomicUsize::new(0));
+        let staged_log: Arc<Mutex<Vec<Vec<RuleJson>>>> = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&requests);
         let shared_staged = Arc::clone(&staged);
         let shared_active = Arc::clone(&active);
-        let unstaged = Arc::clone(&unstaged_publishes);
+        let shared_fail_commits = Arc::clone(&fail_commits);
+        let shared_staged_log = Arc::clone(&staged_log);
         let server = tokio::spawn(async move {
             let mut next_rule_id = 1u32;
             let mut adds = 0usize;
@@ -59,7 +73,14 @@ impl FakeAgent {
                         adds += 1;
                         if adds <= reject_adds {
                             Response::err("invalid_rule", "injected failure")
-                        } else if shared_staged.lock().await.len() >= MAX_RULES {
+                        } else if shared_staged.lock().await.values().any(|held| held == rule) {
+                            // the real store refuses a rule it already holds
+                            // (staged, or published and not staged for removal)
+                            Response::err(
+                                "invalid_rule",
+                                "the rule duplicates rule 1 (same family, components and actions)",
+                            )
+                        } else if shared_staged.lock().await.len() >= capacity {
                             Response::err("rule_table_full", "the rule table is full")
                         } else {
                             let rule_id = next_rule_id;
@@ -87,6 +108,20 @@ impl FakeAgent {
                             }
                         }
                     }
+                    Request::Commit => {
+                        // the real store publishes or leaves the staging set
+                        // untouched; a refused commit must do the same
+                        if shared_fail_commits.load(Ordering::SeqCst) > 0 {
+                            shared_fail_commits.fetch_sub(1, Ordering::SeqCst);
+                            Response::err("commit_failed", "injected commit failure")
+                        } else {
+                            publish(&shared_staged, &shared_active).await;
+                            Response {
+                                ok: true,
+                                ..Response::default()
+                            }
+                        }
+                    }
                     Request::Dump => {
                         let stored = shared_active.lock().await.clone();
                         Response {
@@ -104,15 +139,10 @@ impl FakeAgent {
                     _ => Response::err("bad_request", "unexpected request"),
                 };
                 if !matches!(request, Request::Dump) {
+                    let snapshot = shared_staged.lock().await.values().cloned().collect();
+                    shared_staged_log.lock().await.push(snapshot);
                     log.lock().await.push(request);
                 }
-                let staged_now = shared_staged.lock().await;
-                let active_now = shared_active.lock().await;
-                if active_now.keys().any(|id| !staged_now.contains_key(id)) {
-                    unstaged.fetch_add(1, Ordering::SeqCst);
-                }
-                drop(staged_now);
-                drop(active_now);
                 let mut bytes = serde_json::to_vec(&response).expect("encode the response");
                 bytes.push(b'\n');
                 reader
@@ -127,7 +157,8 @@ impl FakeAgent {
             requests,
             staged,
             active,
-            unstaged_publishes,
+            fail_commits,
+            staged_log,
             server,
         }
     }
@@ -149,8 +180,12 @@ impl FakeAgent {
         self.active.lock().await.values().cloned().collect()
     }
 
-    fn unstaged_publishes(&self) -> usize {
-        self.unstaged_publishes.load(Ordering::SeqCst)
+    async fn staged_snapshots(&self) -> Vec<Vec<RuleJson>> {
+        std::mem::take(&mut *self.staged_log.lock().await)
+    }
+
+    fn fail_next_commit(&self) {
+        self.fail_commits.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -192,6 +227,10 @@ fn other_route() -> api::Path {
     path(vec![prefix_rule(1, "192.0.2.0", 24, 0)], Vec::new())
 }
 
+fn third_route() -> api::Path {
+    path(vec![prefix_rule(1, "198.51.100.0", 24, 0)], Vec::new())
+}
+
 fn redirect_route(local_admin: u32) -> api::Path {
     path(
         vec![component_rule(T_IP_PROTOCOL.into(), &[(0x81, 6)])],
@@ -220,8 +259,28 @@ fn rule_of(path: &api::Path) -> RuleJson {
         .rule
 }
 
-fn is_add_rule(request: &Request) -> bool {
-    matches!(request, Request::AddRule { commit: true, .. })
+fn nlri_of(path: &api::Path) -> String {
+    convert::rule_from_path(path, Family::Ipv4)
+        .expect("the fixture converts")
+        .nlri_hex
+}
+
+/// The staged add a batched reconcile sends: no rule reaches the data plane
+/// before the cycle's `Commit`.
+fn add_rule(rule: RuleJson) -> Request {
+    Request::AddRule {
+        rule,
+        commit: false,
+    }
+}
+
+/// The staged removal a batched reconcile sends; the cycle's `Commit`
+/// publishes it together with every staged add.
+fn del_rule(rule_id: u32) -> Request {
+    Request::DelRule {
+        rule_id,
+        commit: false,
+    }
 }
 
 #[tokio::test]
@@ -234,9 +293,12 @@ async fn a_poll_installs_keeps_an_unchanged_rule_and_withdraws_a_gone_route() {
     reconciler
         .apply(&client, std::slice::from_ref(&route), Family::Ipv4)
         .await;
-    let installed = agent.requests().await;
-    assert_eq!(installed.len(), 1);
-    assert!(is_add_rule(&installed[0]), "{:?}", installed[0]);
+    assert_eq!(
+        agent.requests().await,
+        vec![add_rule(rule_of(&route)), Request::Commit],
+        "the install is staged and the cycle commits it"
+    );
+    assert_eq!(agent.published().await.len(), 1);
 
     reconciler
         .apply(&client, std::slice::from_ref(&route), Family::Ipv4)
@@ -249,12 +311,10 @@ async fn a_poll_installs_keeps_an_unchanged_rule_and_withdraws_a_gone_route() {
     reconciler.apply(&client, &[], Family::Ipv4).await;
     assert_eq!(
         agent.requests().await,
-        vec![Request::DelRule {
-            rule_id: 1,
-            commit: true
-        }]
+        vec![del_rule(1), Request::Commit],
+        "the removal is staged and the cycle commits it"
     );
-    assert_eq!(agent.unstaged_publishes(), 0);
+    assert!(agent.published().await.is_empty());
 }
 
 #[tokio::test]
@@ -266,24 +326,19 @@ async fn changed_actions_replace_the_rule() {
     reconciler
         .apply(&client, &[route(1_000.0)], Family::Ipv4)
         .await;
-    assert_eq!(agent.requests().await.len(), 1);
+    assert_eq!(agent.requests().await.len(), 2);
 
     reconciler
         .apply(&client, &[route(2_000.0)], Family::Ipv4)
         .await;
-    let replacement = agent.requests().await;
-    assert_eq!(replacement.len(), 2, "{replacement:?}");
-    assert!(
-        is_add_rule(&replacement[0]),
-        "the replacement is committed before the old rule leaves: {:?}",
-        replacement[0]
-    );
     assert_eq!(
-        replacement[1],
-        Request::DelRule {
-            rule_id: 1,
-            commit: true
-        }
+        agent.requests().await,
+        vec![
+            add_rule(rule_of(&route(2_000.0))),
+            del_rule(1),
+            Request::Commit,
+        ],
+        "the new rule is staged before the old rule's removal, and one commit publishes both"
     );
     let published = agent.published().await;
     assert_eq!(published.len(), 1);
@@ -292,30 +347,35 @@ async fn changed_actions_replace_the_rule() {
 
 // given: a rule advertised with one action set and installed by the adapter
 // when: gobgpd advertises different actions for the same NLRI
-// then: every step of the replacement keeps a published rule staged, so no
-//       crash or concurrent client commit can publish a deletion of a rule
-//       gobgpd still advertises
+// then: the staged set covers the advertised NLRI after every request, so a
+//       commit by another client at any step publishes a set that still
+//       enforces a rule gobgpd advertises
 #[tokio::test]
 async fn a_replacement_never_stages_a_deletion_of_the_advertised_rule() {
     let agent = FakeAgent::start(0);
     let client = agent.client();
     let mut reconciler = Reconciler::new(None);
+    let hex = nlri_of(&route(1_000.0));
 
     reconciler
         .apply(&client, &[route(1_000.0)], Family::Ipv4)
         .await;
     agent.requests().await;
+    agent.staged_snapshots().await;
 
     for rate in [2_000.0, 3_000.0, 1_000.0] {
         reconciler
             .apply(&client, &[route(rate)], Family::Ipv4)
             .await;
         agent.requests().await;
-        assert_eq!(
-            agent.unstaged_publishes(),
-            0,
-            "a replacement staged a deletion of a published rule (rate {rate})"
-        );
+        for snapshot in agent.staged_snapshots().await {
+            assert!(
+                snapshot
+                    .iter()
+                    .any(|rule| rule.nlri_hex.as_deref() == Some(hex.as_str())),
+                "a commit landing now would publish a deletion of an advertised rule (rate {rate}): {snapshot:?}"
+            );
+        }
         let published = agent.published().await;
         assert_eq!(published.len(), 1, "rate {rate}: {published:?}");
         assert_eq!(published[0].actions, rule_of(&route(rate)).actions);
@@ -357,11 +417,8 @@ async fn an_interrupted_replacement_is_collapsed_on_the_next_poll() {
         .await;
     assert_eq!(
         agent.requests().await,
-        vec![Request::DelRule {
-            rule_id: 1,
-            commit: true
-        }],
-        "the orphaned rule is withdrawn and the new one is kept"
+        vec![del_rule(1), Request::Commit],
+        "the orphaned rule is withdrawn and the new one is kept, in one commit"
     );
     let published = agent.published().await;
     assert_eq!(published.len(), 1);
@@ -386,7 +443,9 @@ async fn an_interrupted_replacement_is_collapsed_on_the_next_poll() {
 
 #[tokio::test]
 async fn a_full_table_withdraws_the_old_rule_then_commits_the_replacement() {
-    let agent = FakeAgent::start(0);
+    // a table with two slots, both taken: the replacement cannot be staged
+    // before the old rule's removal frees one
+    let agent = FakeAgent::start_with(0, 2);
     let client = agent.client();
     let mut reconciler = Reconciler::new(None);
 
@@ -399,47 +458,26 @@ async fn a_full_table_withdraws_the_old_rule_then_commits_the_replacement() {
             .await
             .expect("the table has room"),
         2,
-        "another client adds a second rule"
+        "another client adds a second rule, filling the table"
     );
-    // The remaining slots fill with distinct prefixes: the table holds
-    // MAX_RULES rules, so the reconciler's replacement cannot install
-    // before its own old rule is withdrawn. At MAX_RULES = 1024 the fill
-    // spans four /24s (i >> 8 picks the third octet, i & 0xff the fourth),
-    // because a single 192.0.2.0/24 carries only 256 distinct /32 hosts.
-    for i in 0..(MAX_RULES - 2) {
-        let addr = format!("192.0.{}.{}", i >> 8, i & 0xff);
-        client
-            .add_rule(rule_of(&path(
-                vec![prefix_rule(1, &addr, 32, 0)],
-                Vec::new(),
-            )))
-            .await
-            .expect("the table has room");
-    }
     agent.requests().await;
+    assert_eq!(agent.published().await.len(), 2, "every slot is taken");
 
     reconciler
         .apply(&client, &[route(2_000.0)], Family::Ipv4)
         .await;
-    let replacement = agent.requests().await;
-    assert_eq!(replacement.len(), 3, "{replacement:?}");
-    assert!(
-        is_add_rule(&replacement[0]),
-        "the replacement is tried before the old rule goes: {:?}",
-        replacement[0]
-    );
     assert_eq!(
-        replacement[1],
-        Request::DelRule {
-            rule_id: 1,
-            commit: true
-        },
-        "no room for both rules: the old one is withdrawn with a committed flip"
+        agent.requests().await,
+        vec![
+            add_rule(rule_of(&route(2_000.0))),
+            del_rule(1),
+            add_rule(rule_of(&route(2_000.0))),
+            Request::Commit,
+        ],
+        "the full table rejects the replacement, the withdrawal frees its slot, and the one commit publishes both"
     );
-    assert!(is_add_rule(&replacement[2]), "{:?}", replacement[2]);
-    assert_eq!(agent.unstaged_publishes(), 0);
     let published = agent.published().await;
-    assert_eq!(published.len(), MAX_RULES);
+    assert_eq!(published.len(), 2, "the table stays full: {published:?}");
     assert!(
         published
             .iter()
@@ -464,11 +502,10 @@ async fn a_withdraw_path_deletes_the_rule() {
     reconciler.apply(&client, &[withdrawn], Family::Ipv4).await;
     assert_eq!(
         agent.requests().await,
-        vec![Request::DelRule {
-            rule_id: 1,
-            commit: true
-        }]
+        vec![del_rule(1), Request::Commit],
+        "the withdraw path stages the removal and the cycle commits it"
     );
+    assert!(agent.published().await.is_empty());
 }
 
 #[tokio::test]
@@ -480,17 +517,21 @@ async fn a_rejected_install_is_retried_on_the_next_poll() {
     reconciler
         .apply(&client, &[route(1_000.0)], Family::Ipv4)
         .await;
-    assert!(
-        is_add_rule(&agent.requests().await[0]),
-        "the first attempt reaches the agent"
+    assert_eq!(
+        agent.requests().await,
+        vec![add_rule(rule_of(&route(1_000.0)))],
+        "the first attempt reaches the agent and stages nothing"
     );
 
     reconciler
         .apply(&client, &[route(1_000.0)], Family::Ipv4)
         .await;
-    let retry = agent.requests().await;
-    assert_eq!(retry.len(), 1, "{retry:?}");
-    assert!(is_add_rule(&retry[0]), "a rejected rule is installed again");
+    assert_eq!(
+        agent.requests().await,
+        vec![add_rule(rule_of(&route(1_000.0))), Request::Commit],
+        "a rejected rule is staged and published again on the next poll"
+    );
+    assert_eq!(agent.published().await.len(), 1);
 }
 
 // given: the adapter installed a route, then the agent lost its state (a
@@ -513,8 +554,12 @@ async fn an_agent_that_lost_its_state_is_repaired() {
         .apply(&client, &[route(1_000.0)], Family::Ipv4)
         .await;
     let requests = agent.requests().await;
-    assert_eq!(requests.len(), 1, "{requests:?}");
-    assert!(is_add_rule(&requests[0]), "{requests:?}");
+    assert_eq!(
+        requests,
+        vec![add_rule(rule_of(&route(1_000.0))), Request::Commit],
+        "the route is staged again and the cycle commits it"
+    );
+    assert_eq!(agent.published().await.len(), 1);
 }
 
 #[tokio::test]
@@ -527,8 +572,11 @@ async fn a_second_path_for_the_same_nlri_is_ignored() {
         .apply(&client, &[route(1_000.0), route(2_000.0)], Family::Ipv4)
         .await;
     let requests = agent.requests().await;
-    assert_eq!(requests.len(), 1, "{requests:?}");
-    assert!(is_add_rule(&requests[0]));
+    assert_eq!(
+        requests,
+        vec![add_rule(rule_of(&route(1_000.0))), Request::Commit],
+        "only the first path is staged"
+    );
     let published = agent.published().await;
     assert_eq!(published.len(), 1);
     assert_eq!(
@@ -560,7 +608,13 @@ async fn a_redirect_rule_needs_a_configured_egress_interface() {
     configured
         .apply(&client, &[redirect_route(7)], Family::Ipv4)
         .await;
-    assert_eq!(agent.requests().await.len(), 1);
+    let mut installed = rule_of(&redirect_route(7));
+    installed.actions[0].ifindex = Some(5);
+    assert_eq!(
+        agent.requests().await,
+        vec![add_rule(installed), Request::Commit],
+        "the ifindex is filled at staging time"
+    );
     let published = agent.published().await;
     let redirect = published[0]
         .actions
@@ -627,4 +681,249 @@ async fn a_withdraw_path_that_does_not_convert_is_not_reported_unenforced() {
         "a failed conversion of a withdrawal has nothing to enforce"
     );
     assert!(agent.requests().await.is_empty());
+}
+
+// given: a snapshot that installs, replaces and withdraws rules in one poll
+// when: the cycle runs
+// then: every change is staged and the whole cycle costs exactly one commit
+#[tokio::test]
+async fn a_cycle_publishes_every_staged_change_with_one_commit() {
+    let agent = FakeAgent::start(0);
+    let client = agent.client();
+    let mut reconciler = Reconciler::new(None);
+
+    reconciler
+        .apply(&client, &[route(1_000.0), other_route()], Family::Ipv4)
+        .await;
+    assert_eq!(
+        agent.requests().await,
+        vec![
+            add_rule(rule_of(&route(1_000.0))),
+            add_rule(rule_of(&other_route())),
+            Request::Commit,
+        ],
+        "two installs share the cycle's commit"
+    );
+
+    // route(1_000.0) changes, other_route() disappears, third_route() appears
+    reconciler
+        .apply(&client, &[route(2_000.0), third_route()], Family::Ipv4)
+        .await;
+    let requests = agent.requests().await;
+    assert_eq!(
+        requests,
+        vec![
+            add_rule(rule_of(&route(2_000.0))),
+            del_rule(1),
+            add_rule(rule_of(&third_route())),
+            del_rule(2),
+            Request::Commit,
+        ],
+        "one commit publishes the replacement, the install and the withdrawal"
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| matches!(request, Request::Commit))
+            .count(),
+        1,
+        "a reconcile cycle publishes once"
+    );
+    let published = agent.published().await;
+    assert_eq!(published.len(), 2, "{published:?}");
+    assert!(
+        published
+            .iter()
+            .any(|rule| rule.actions == rule_of(&route(2_000.0)).actions),
+        "the replacement is published: {published:?}"
+    );
+    assert!(
+        published
+            .iter()
+            .any(|rule| rule.nlri_hex == rule_of(&third_route()).nlri_hex),
+        "the new route is published: {published:?}"
+    );
+}
+
+// given: a cycle staged its rules and the adapter died before the commit, so
+//        the agent still holds them staged but the dump cannot show them
+// when: a fresh adapter (its in-memory state gone) reconciles the snapshot
+// then: the duplicate rejection makes it publish the staging set, and the poll
+//       after that adopts the rules from the dump
+#[tokio::test]
+async fn a_crash_before_the_commit_is_repaired_on_the_next_poll() {
+    let agent = FakeAgent::start(0);
+    let client = agent.client();
+    let route = route(1_000.0);
+
+    assert_eq!(
+        client
+            .stage_add_rule(rule_of(&route))
+            .await
+            .expect("the agent stages the rule"),
+        AddOutcome::Installed(1),
+        "the first adapter stages the rule and dies before its commit"
+    );
+    assert!(agent.published().await.is_empty());
+    agent.requests().await;
+
+    let mut restarted = Reconciler::new(None);
+    restarted
+        .apply(&client, std::slice::from_ref(&route), Family::Ipv4)
+        .await;
+    assert_eq!(
+        agent.requests().await,
+        vec![add_rule(rule_of(&route))],
+        "the restarted adapter's install is rejected as a duplicate of the staged rule"
+    );
+    assert!(
+        agent.published().await.is_empty(),
+        "the rejection alone publishes nothing"
+    );
+
+    restarted
+        .apply(&client, std::slice::from_ref(&route), Family::Ipv4)
+        .await;
+    assert_eq!(
+        agent.requests().await,
+        vec![Request::Commit],
+        "the next poll publishes the staging set the crash left behind"
+    );
+    assert_eq!(agent.published().await.len(), 1);
+
+    restarted
+        .apply(&client, std::slice::from_ref(&route), Family::Ipv4)
+        .await;
+    assert!(
+        agent.requests().await.is_empty(),
+        "the rule is adopted from the dump"
+    );
+    assert!(restarted.unsatisfied.is_empty());
+}
+
+// given: a snapshot of 1,024 rules (the count a full 0.3.0-era table holds)
+// when: the adapter reconciles it from a cold agent
+// then: 1,024 staged adds cost one commit, so the reconcile is one flip and
+//       not 1,024
+#[tokio::test]
+async fn a_table_sized_reconcile_publishes_with_one_commit() {
+    let agent = FakeAgent::start(0);
+    let client = agent.client();
+    let mut reconciler = Reconciler::new(None);
+
+    // the octets derive from the rule index, so every rule is a distinct /32
+    let paths: Vec<api::Path> = (0..1024u32)
+        .map(|i| {
+            path(
+                vec![prefix_rule(
+                    1,
+                    &format!("192.0.{}.{}", i >> 8, i & 0xff),
+                    32,
+                    0,
+                )],
+                Vec::new(),
+            )
+        })
+        .collect();
+
+    reconciler.apply(&client, &paths, Family::Ipv4).await;
+    let requests = agent.requests().await;
+    assert_eq!(requests.len(), 1025, "1,024 adds and one commit");
+    assert!(
+        requests[..1024]
+            .iter()
+            .all(|request| matches!(request, Request::AddRule { commit: false, .. })),
+        "every install is staged"
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| matches!(request, Request::Commit))
+            .count(),
+        1,
+        "the whole reconcile publishes once"
+    );
+    assert_eq!(*requests.last().expect("a request"), Request::Commit);
+    assert_eq!(agent.published().await.len(), 1024);
+}
+
+// given: a table with a single free slot and a snapshot of three rules
+// when: the cycle fills the slot and the next rule finds the table full
+// then: the rules staged before the full table are published right away and
+//       the rules that do not fit are reported unenforced, not staged
+#[tokio::test]
+async fn a_full_table_mid_batch_publishes_the_rules_staged_before_it() {
+    let agent = FakeAgent::start_with(0, 1);
+    let client = agent.client();
+    let mut reconciler = Reconciler::new(None);
+
+    reconciler
+        .apply(
+            &client,
+            &[route(1_000.0), other_route(), third_route()],
+            Family::Ipv4,
+        )
+        .await;
+    assert_eq!(
+        agent.requests().await,
+        vec![
+            add_rule(rule_of(&route(1_000.0))),
+            add_rule(rule_of(&other_route())),
+            Request::Commit,
+            add_rule(rule_of(&third_route())),
+        ],
+        "the rule that fit is published at the full table, and the rest is still reported per rule"
+    );
+    let published = agent.published().await;
+    assert_eq!(published.len(), 1, "{published:?}");
+    assert_eq!(published[0].actions, rule_of(&route(1_000.0)).actions);
+    assert_eq!(
+        reconciler.unsatisfied.len(),
+        2,
+        "both rules that did not fit are reported: {:?}",
+        reconciler.unsatisfied
+    );
+}
+
+// given: the agent refuses the cycle's commit
+// when: the next poll runs
+// then: it retries that commit before it reconciles, instead of re-staging a
+//       rule the agent still holds as staged (a duplicate)
+#[tokio::test]
+async fn a_failed_commit_is_retried_before_the_next_poll_reconciles() {
+    let agent = FakeAgent::start(0);
+    let client = agent.client();
+    let mut reconciler = Reconciler::new(None);
+    let route = route(1_000.0);
+
+    agent.fail_next_commit();
+    reconciler
+        .apply(&client, std::slice::from_ref(&route), Family::Ipv4)
+        .await;
+    assert_eq!(
+        agent.requests().await,
+        vec![add_rule(rule_of(&route)), Request::Commit],
+        "the commit that failed published nothing"
+    );
+    assert!(agent.published().await.is_empty());
+
+    reconciler
+        .apply(&client, std::slice::from_ref(&route), Family::Ipv4)
+        .await;
+    assert_eq!(
+        agent.requests().await,
+        vec![Request::Commit],
+        "the next poll publishes the staged rule before it looks at the snapshot"
+    );
+    let published = agent.published().await;
+    assert_eq!(published.len(), 1);
+    assert_eq!(published[0].actions, rule_of(&route).actions);
+
+    reconciler
+        .apply(&client, std::slice::from_ref(&route), Family::Ipv4)
+        .await;
+    assert!(
+        agent.requests().await.is_empty(),
+        "the retried commit leaves nothing to reconcile"
+    );
 }

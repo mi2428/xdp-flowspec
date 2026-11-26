@@ -175,12 +175,31 @@ struct StagedRule {
     redirects: Vec<(u32, u32)>,
 }
 
-/// Copy of the staged set taken before a mutation. The server restores it
-/// when the commit that was meant to publish the mutation fails: a commit
-/// that returns an error published nothing, so the data plane and the staged
-/// set must not drift apart.
-#[derive(Clone)]
-pub(crate) struct StagedSnapshot(Vec<StagedRule>);
+/// Rollback point over the staged set, taken before a mutation. The server
+/// restores it when the commit that was meant to publish the mutation fails:
+/// a commit that returns an error published nothing, so the data plane and
+/// the staged set must not drift apart.
+///
+/// The handle carries no copy of the rules. The store records the inverse of
+/// each staging mutation as it applies it, so a request copies only its own
+/// change; the previous shape copied the whole staged set on every mutating
+/// request, which cost n²/2 rule copies over an n-rule fill.
+pub(crate) struct StagedSnapshot {
+    /// The rollback point this handle owns; see [`RuleStore::restore`].
+    generation: u64,
+}
+
+/// The inverse of one staging mutation. The staged set is a `Vec` that
+/// `add_rule`/`del_rule`/`flush` change in place, and a rollback point has to
+/// put it back without a copy having been taken beforehand.
+enum StagedUndo {
+    /// `add_rule` pushed the rule with this id.
+    Added { id: u32 },
+    /// `del_rule` removed this rule from this position.
+    Removed { position: usize, rule: StagedRule },
+    /// `flush` emptied a set of these rules.
+    Flushed { rules: Vec<StagedRule> },
+}
 
 pub(crate) struct RuleStore<B: FibBackend, C: Clock> {
     backend: B,
@@ -189,6 +208,13 @@ pub(crate) struct RuleStore<B: FibBackend, C: Clock> {
     /// The desired rule set, changed by `add_rule`/`del_rule`/`flush` and
     /// published wholesale by `commit`.
     staged: Vec<StagedRule>,
+    /// Inverses of the staging mutations since the newest snapshot, oldest
+    /// first. They are applied newest first, which keeps the positions
+    /// `del_rule` recorded valid.
+    undo: Vec<StagedUndo>,
+    /// Bumped by every snapshot, restore and published commit, so a handle
+    /// from an earlier request can never rewind a later one.
+    undo_generation: u64,
     /// What the data plane serves, in slot (= precedence) order.
     active: Vec<StagedRule>,
     /// The REDIR entries backing `active` (union of their redirects).
@@ -210,6 +236,8 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
             clock,
             grace,
             staged: Vec::new(),
+            undo: Vec::new(),
+            undo_generation: 0,
             active: Vec::new(),
             active_redirects: Vec::new(),
             pending_redirect_removals: Vec::new(),
@@ -240,6 +268,7 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
             entry: prepared.entry,
             redirects: prepared.redirects,
         });
+        self.undo.push(StagedUndo::Added { id });
         Ok(id)
     }
 
@@ -249,20 +278,62 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
             .iter()
             .position(|rule| rule.id == rule_id)
             .ok_or(StoreError::UnknownRule(rule_id))?;
-        self.staged.remove(position);
+        let rule = self.staged.remove(position);
+        self.undo.push(StagedUndo::Removed { position, rule });
         Ok(())
     }
 
     pub(crate) fn flush(&mut self) {
-        self.staged.clear();
+        // move the set out instead of copying it: a rollback gets the same
+        // rules back, allocation included
+        let rules = std::mem::take(&mut self.staged);
+        self.undo.push(StagedUndo::Flushed { rules });
     }
 
-    pub(crate) fn snapshot(&self) -> StagedSnapshot {
-        StagedSnapshot(self.staged.clone())
+    /// Open a rollback point on the staged set without copying it. Only the
+    /// newest point counts: the inverses of a mutation a previous request
+    /// applied belong to a request that already answered, so they are dropped
+    /// here instead of being held alive.
+    pub(crate) fn snapshot(&mut self) -> StagedSnapshot {
+        self.undo.clear();
+        self.undo_generation += 1;
+        StagedSnapshot {
+            generation: self.undo_generation,
+        }
     }
 
+    /// Rewind every staging mutation applied since `snapshot`, newest first.
+    /// A handle that is not the newest rollback point is ignored: the staging
+    /// it covered was published or taken over by a later request, and
+    /// rewinding it now would undo that request's mutation instead. The server
+    /// takes its snapshot and restores it inside one hold of the store lock,
+    /// so the newest point is always the caller's own.
     pub(crate) fn restore(&mut self, snapshot: StagedSnapshot) {
-        self.staged = snapshot.0;
+        if snapshot.generation != self.undo_generation {
+            return;
+        }
+        self.undo_generation += 1;
+        while let Some(undo) = self.undo.pop() {
+            self.apply_undo(undo);
+        }
+    }
+
+    fn apply_undo(&mut self, undo: StagedUndo) {
+        match undo {
+            StagedUndo::Added { id } => {
+                if let Some(position) = self.staged.iter().rposition(|rule| rule.id == id) {
+                    self.staged.remove(position);
+                }
+            }
+            StagedUndo::Removed { position, rule } => {
+                debug_assert!(position <= self.staged.len());
+                self.staged.insert(position, rule);
+            }
+            StagedUndo::Flushed { rules } => {
+                debug_assert!(self.staged.is_empty());
+                self.staged = rules;
+            }
+        }
     }
 
     pub(crate) async fn commit(&mut self) -> Result<usize, StoreError> {
@@ -327,6 +398,11 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
         self.active = published;
         self.committed = true;
         self.grace.mark_flip();
+        // Every rollback point so far is answered by this publication: the
+        // rules it published must never be rewound by a handle taken before
+        // it.
+        self.undo.clear();
+        self.undo_generation += 1;
         // ids that just left the published set stay reachable through the
         // buffer that was ACTIVE until this flip; the next commit removes
         // them once its grace window has closed

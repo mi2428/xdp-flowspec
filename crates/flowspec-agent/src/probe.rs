@@ -54,6 +54,7 @@ pub(crate) fn run(name: &str) -> i32 {
             reason,
             insns,
             states,
+            log,
         }) => {
             let mut line = format!("PROBE_RESULT={name} outcome=rejected reason={reason}");
             if debug {
@@ -65,6 +66,14 @@ pub(crate) fn run(name: &str) -> i32 {
                 }
             }
             println!("{line}");
+            if debug {
+                // The one-line reason can miss the actual complaint when the
+                // verifier log's shape differs from the extraction patterns;
+                // the full log lets the host-side read decide.
+                for entry in log.lines() {
+                    eprintln!("VERIFIER {entry}");
+                }
+            }
             1
         }
         Err(Failure::Error(reason)) => {
@@ -82,6 +91,7 @@ enum Failure {
         reason: String,
         insns: Option<u64>,
         states: Option<u64>,
+        log: String,
     },
     Error(String),
 }
@@ -125,6 +135,7 @@ fn load(name: &str, debug: bool) -> Result<Option<u32>, Failure> {
                 reason,
                 insns: verifier_stat(&log, "processed"),
                 states: verifier_stat(&log, "peak_states"),
+                log,
             })
         }
         Err(err) => Err(Failure::Error(format!("loading {name}: {err}"))),

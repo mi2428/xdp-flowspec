@@ -1,6 +1,6 @@
 [package]
 name = "flowspec-common"
-version = "0.3.0"
+version = "0.4.0"
 authors = ["mi2428"]
 edition = "2021"
 description = "Shared no_std types for the FlowSpec data plane: NLRI codec, match evaluator, FS-FIB contract"

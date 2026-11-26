@@ -3,9 +3,11 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
+use aya::maps::ProgramArray;
 use aya::programs::tc::{self, TcAttachType, TcError};
 use aya::programs::{SchedClassifier, Xdp, XdpMode};
 use aya::{Ebpf, EbpfLoader, VerifierLogLevel};
+use flowspec_common::fib::{MAP_TIERS_TC, MAP_TIERS_XDP, TIER_COUNT};
 
 use crate::args::XdpModeChoice;
 
@@ -31,9 +33,57 @@ pub(crate) fn load_and_attach(interface: &CStr, xdp_mode: XdpModeChoice) -> Resu
         .load(EBPF_ELF)
         .context("loading the embedded eBPF object")?;
     start_log_flusher(&mut bpf);
+    // Every tier program is loaded and wired before the entry programs
+    // attach: an empty TIERS slot would silently pass traffic past the rest
+    // of the walk, and a tier that fails to verify must abort the startup
+    // instead of degrading the policy.
+    wire_tiers(&mut bpf).context("wiring the tier program arrays")?;
     attach_xdp(&mut bpf, interface, xdp_mode)?;
     attach_tc(&mut bpf, interface)?;
     Ok(bpf)
+}
+
+fn wire_tiers(bpf: &mut Ebpf) -> Result<()> {
+    // Two phases: the tier programs load first (their fds collected), then
+    // the TIERS arrays are wired — aya's map borrow cannot overlap the
+    // program borrows.
+    for (hook, map_name, prefix, count) in [
+        ("xdp", MAP_TIERS_XDP, "flowspec_xdp_tier", TIER_COUNT),
+        ("tc", MAP_TIERS_TC, "flowspec_tc_tier", TIER_COUNT),
+    ] {
+        let mut fds = Vec::new();
+        for i in 0..count as u32 {
+            let name = format!("{prefix}{i:02}");
+            if hook == "tc" {
+                let program: &mut SchedClassifier = bpf
+                    .program_mut(&name)
+                    .ok_or_else(|| anyhow!("the eBPF object has no {name} program"))?
+                    .try_into()
+                    .with_context(|| format!("{name} is not a tc classifier"))?;
+                program.load().with_context(|| format!("loading {name}"))?;
+                fds.push(program.fd()?.try_clone()?);
+            } else {
+                let program: &mut Xdp = bpf
+                    .program_mut(&name)
+                    .ok_or_else(|| anyhow!("the eBPF object has no {name} program"))?
+                    .try_into()
+                    .with_context(|| format!("{name} is not an XDP program"))?;
+                program.load().with_context(|| format!("loading {name}"))?;
+                fds.push(program.fd()?.try_clone()?);
+            }
+        }
+        let mut tiers: ProgramArray<_> = bpf
+            .map_mut(map_name)
+            .ok_or_else(|| anyhow!("the eBPF object has no {map_name} map"))?
+            .try_into()
+            .with_context(|| format!("{map_name} is not a program array"))?;
+        for (i, fd) in fds.iter().enumerate() {
+            tiers
+                .set(i as u32, fd, 0)
+                .with_context(|| format!("wiring tier {i} into {map_name}"))?;
+        }
+    }
+    Ok(())
 }
 
 fn attach_xdp(bpf: &mut Ebpf, interface: &CStr, choice: XdpModeChoice) -> Result<()> {

@@ -17,7 +17,10 @@ fi
 kernel=${KERNEL:-/boot/vmlinuz-linux-aurora}
 out=qa/out
 serial=$out/serial.log
-deadline=${QA_TIMEOUT:-900}
+# The 16,384-rule capacity scenarios (S32/S33/S34) stage every add over the
+# ctl socket before their single commit, and those fill loops dominate the
+# run: 3,600 s covers all three plus the rest of the suite in the guest.
+deadline=${QA_TIMEOUT:-3600}
 
 cargo build --release --workspace --exclude flowspec-ebpf
 bash qa/mkinitramfs.sh "$out"

@@ -1,41 +1,25 @@
-//! Load-only verifier probes for the 0.3.0 capacity work.
+//! Load-only verifier probes for capacity questions.
 //!
-//! The only probe left after the interpreter rewrite is the capacity probe:
-//! it runs the shipped walk (`engine::scan`) as a load-only program, so a
-//! future capacity question (0.4.0 and beyond) re-measures the verifier cost
-//! of the shipped configuration with one VM run instead of a bisect. The
-//! study probes that chose the interpreter construction (chunk widths, the
-//! flat-descriptor walk, the plain bounded loop) were deleted with the chain
-//! machinery; their verdicts live in `.omo/study-1024/` and
-//! `.omo/plans/rule-scaling-1024.md`.
+//! The shipped entry and tier programs double as the capacity probes: load
+//! `flowspec_xdp` (parse + tier-0 head) or a tier program
+//! (`flowspec_xdp_tierNN`) without attaching it, and the reported
+//! `verified_insns` is exactly that piece's verifier cost at the shipped
+//! `MAX_RULES` — one VM run per question, no separate probe table. The
+//! 0.3.0/0.4.0 study probes (the flat-descriptor walk, the tier feasibility
+//! chain) were deleted with their tables once their verdicts were recorded;
+//! the numbers live in `.omo/study-1024/`, `.omo/plans/rule-scaling-1024.md`
+//! and the memory reference.
 //!
-//! eBPF constraints this file still honours: the carried state is plain
-//! scalars in map memory (no `Option` field, no enum packed into a pointer —
-//! the shipped E20 failure), no `saturating_mul`/`checked_mul` (a 128-bit
-//! product lowers to a `__multi3` helper that does not exist in the eBPF
-//! runtime), and the `bpf_loop` callback context stays NULL because the
+//! eBPF constraints every program in this crate honours: the carried state is
+//! plain scalars in map memory (no `Option` field, no enum packed into a
+//! pointer — the shipped E20 failure), no `saturating_mul`/`checked_mul` (a
+//! 128-bit product lowers to a `__multi3` helper that does not exist in the
+//! eBPF runtime), the `bpf_loop` callback context stays NULL because the
 //! measured stack-context variant re-walked the callback per iteration
-//! (peak_states 131319 at 64 slots).
-
-use aya_ebpf::bindings::xdp_action;
-use aya_ebpf::macros::xdp;
-use aya_ebpf::programs::XdpContext;
-
-use crate::engine;
-use crate::packet::XdpPacket;
-
-/// Capacity probe: the shipped entry shape (parse once into the scratch,
-/// walk the ACTIVE table through the interpreter) as a load-only program.
-/// Never attached; its sole consumer is the verifier, so `PROBE_RESULT`
-/// reports exactly what the shipped configuration costs at the current
-/// `MAX_RULES`.
-#[xdp]
-#[inline(never)]
-pub fn flowspec_probe_capacity(ctx: XdpContext) -> u32 {
-    let packet = XdpPacket::new(&ctx);
-    if !engine::begin(&packet) {
-        return xdp_action::XDP_PASS;
-    }
-    engine::scan();
-    xdp_action::XDP_PASS
-}
+//! (peak_states 131319 at 64 slots), and every `bpf_tail_call`-ing program is
+//! declared with an `int` BTF return via a manual `no_mangle` entry — the
+//! kernel's check_btf hardening rejects tail calls from functions whose BTF
+//! return is not `int`, and the `#[xdp]` wrapper fixes it at `unsigned int`
+//! (measured on kernel 7.2.11: the wrapper form rejected with "tail_call is
+//! only allowed in functions that return 'int'", the manual `i32` form
+//! loaded).

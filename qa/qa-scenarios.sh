@@ -23,6 +23,17 @@ raw6_send() { "$QA" raw6-send --dst "$B_IP6" --bind "$A_IP6" "$@"; }
 staged_id() { printf '%s\n' "$1" | sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p'; }
 # the last ICMPRECV verdict line (icmp-recv runs in the root namespace)
 last_icmprecv() { sed -n 's/^\(ICMPRECV .*\)$/\1/p' "$1" | tail -1; }
+# one ctl stats snapshot taken to a file -> "<dropped of rule $1> <sampled of
+# rule $2>", both 0 when the row is absent. The columns follow STAT_COLUMNS
+# (flowspec-ctl/src/client.rs): rule_id, matched, passed, sampled, dropped,
+# marked, so sampled is the 4th field and dropped the 5th.
+pair_counts() {
+    awk -v a="$1" -v b="$2" '
+        $1 == a { dropped = $5 }
+        $1 == b { sampled = $4 }
+        END { printf "%s %s\n", (dropped == "" ? 0 : dropped), (sampled == "" ? 0 : sampled) }
+    ' "$3"
+}
 
 scenario_s3() {
     name="S3 discard"
@@ -1137,9 +1148,21 @@ scenario_s29() {
 
 scenario_s30() {
     name="S30 commit-no-burst-regrant"
-    # E6 regression: a commit that publishes no rule change must not refill
-    # the token buckets. 100000 B/s = 100 packets/s; the first phase drains
-    # the bucket, the commit must not hand the flow a fresh burst.
+    # E6 regression: a commit that publishes no rule change must not zero
+    # the rule's STATS/TOKENS rows. zero_rule_state resets both rows of a
+    # slot together, so the Matched counter is the deterministic no-reset
+    # probe: all 600 offered packets match the /32 rule, and a reset at
+    # the mid-stream commit would leave only the post-commit arrivals
+    # counted. The delivery window below is the secondary policer bound,
+    # derived from the token model (take_tokens: burst = one second of the
+    # rate = 100 packets, refills land on whole ktime seconds) instead of
+    # one measured value: round 7 measured 364 delivered on a tree where
+    # the store provably cannot reset an unchanged slot (reset_slots is
+    # empty for a byte-identical republish) and 78bab9c's parse-reject
+    # pass-through is unreachable for well-formed UDP - a guest stall
+    # pushing the send's tail past the third ktime second legitimately
+    # harvests a third 100-packet refill, which the old [230,345] window
+    # (calibrated on a single ~291 measurement) misread as a re-grant.
     id=$(add_rule '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32}]' '[{"kind":"rate-limit","bytes_per_sec":100000.0}]') || {
         fail "$name" "the agent rejected the regrant rate rule"
         return
@@ -1154,16 +1177,28 @@ scenario_s30() {
     wait "$send_pid"
     wait "$recv_pid"
     received=$(sed -n 's/^RECV count=\([0-9][0-9]*\) .*/\1/p' /tmp/s30.log)
+    matched=$(rule_stat "$id" 2)
+    passed=$(rule_stat "$id" 3)
     ctl del "$id" >/dev/null 2>&1
     ctl commit >/dev/null 2>&1
 
-    # demand 600 packets over 3 s; supply without a re-grant measured ~291
-    # (whole-second refill credits land on second boundaries). A commit that
-    # re-granted the burst would add ~97 more (~388).
-    if [ -n "$received" ] && [ "$received" -ge 230 ] && [ "$received" -le 345 ]; then
+    # supply = the burst (100 packets) plus the refills at the 1 s and 2 s
+    # boundaries (~291 measured); a tail stall may also harvest the 3 s
+    # boundary (+100), so the ceiling is the model ceiling (~400), not the
+    # single-measurement +54. A reset would zero Matched alongside the
+    # bucket, so the deterministic detector is the matched check above.
+    if [ -z "$matched" ]; then
+        fail "$name" "no stats row for rule $id (matched unreadable) $(last_recv /tmp/s30.log)"
+        return
+    fi
+    if [ "$matched" -ne 600 ]; then
+        fail "$name" "matched=$matched want 600 (the commit reset the rule's counters?) $(last_recv /tmp/s30.log)"
+        return
+    fi
+    if [ -n "$received" ] && [ "$received" -ge 230 ] && [ "$received" -le 410 ]; then
         pass "$name"
     else
-        fail "$name" "received=$received want in [230,345] (commit re-granted a burst?) $(last_recv /tmp/s30.log)"
+        fail "$name" "received=$received matched=$matched passed=$passed want received in [230,410] with matched=600 (policer open or counters reset?) $(last_recv /tmp/s30.log)"
     fi
 }
 
@@ -1229,24 +1264,24 @@ scenario_s31() {
 
 scenario_s32() {
     name="S32 rule-capacity"
-    # Capacity regression (MAX_RULES=1024, flowspec-common/src/fib.rs): the
-    # interpreter walk covers every slot in one pass, so all 1024 slots must
-    # install, match independently and keep their per-rule counters apart.
-    # dst-port 2000/2341/2682/3023 put the targeted rules in slots 0, 341,
-    # 682 and 1023 - the first, two middle and the final stretch of the walk -
-    # so a dropped walk step or a slot alias shows as a short sample on a
-    # targeted rule or a non-zero sample on an untargeted one. The sample
-    # action passes traffic (RFC 8955 7.5), so the receiver proves the
-    # matched flow is still delivered.
+    # Capacity regression (MAX_RULES=16384 = 16 tiers x 1024 slots,
+    # flowspec-common/src/fib.rs): the interpreter walk chains one tier
+    # program per 1,024 slots by tail call, so all 16,384 slots must install,
+    # match independently and keep their per-rule counters apart.
+    # dst-port 2000/7461/12922/18383 put the targeted rules in slots 0, 5461,
+    # 10922 and 16383 - the first, two middle and the final stretch of the
+    # 16-tier walk - so a dropped walk step or a slot alias shows as a short
+    # sample on a targeted rule or a non-zero sample on an untargeted one.
+    # The sample action passes traffic (RFC 8955 7.3), so the receiver proves
+    # the matched flow is still delivered.
     send_n=25
     staged=0
-    ids=""
     t0=""
-    t341=""
-    t682=""
-    t1023=""
+    t5461=""
+    t10922=""
+    t16383=""
     i=0
-    while [ "$i" -lt 1024 ]; do
+    while [ "$i" -lt 16384 ]; do
         port=$((2000 + i))
         match='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":'"$port"'}]'
         id=$(ctl add --match "$match" --action '[{"kind":"traffic-action","sample":true}]' 2>/dev/null |
@@ -1258,12 +1293,11 @@ scenario_s32() {
             return
         fi
         staged=$((staged + 1))
-        ids="$ids $id"
         case "$i" in
         0) t0=$id ;;
-        341) t341=$id ;;
-        682) t682=$id ;;
-        1023) t1023=$id ;;
+        5461) t5461=$id ;;
+        10922) t10922=$id ;;
+        16383) t16383=$id ;;
         esac
         i=$((i + 1))
     done
@@ -1272,51 +1306,48 @@ scenario_s32() {
 
     recv_in_netns --port 2000 --timeout 5 --expect "$send_n" >/tmp/s32-recv-2000.log 2>&1 &
     recv0=$!
-    recv_in_netns --port 2341 --timeout 5 --expect "$send_n" >/tmp/s32-recv-2341.log 2>&1 &
-    recv341=$!
-    recv_in_netns --port 2682 --timeout 5 --expect "$send_n" >/tmp/s32-recv-2682.log 2>&1 &
-    recv682=$!
-    recv_in_netns --port 3023 --timeout 5 --expect "$send_n" >/tmp/s32-recv-3023.log 2>&1 &
-    recv1023=$!
+    recv_in_netns --port 7461 --timeout 5 --expect "$send_n" >/tmp/s32-recv-7461.log 2>&1 &
+    recv5461=$!
+    recv_in_netns --port 12922 --timeout 5 --expect "$send_n" >/tmp/s32-recv-12922.log 2>&1 &
+    recv10922=$!
+    recv_in_netns --port 18383 --timeout 5 --expect "$send_n" >/tmp/s32-recv-18383.log 2>&1 &
+    recv16383=$!
     sleep 1
     send_flow --port 2000 --count "$send_n" >/tmp/s32-send-2000.log 2>&1
-    send_flow --port 2341 --count "$send_n" >/tmp/s32-send-2341.log 2>&1
-    send_flow --port 2682 --count "$send_n" >/tmp/s32-send-2682.log 2>&1
-    send_flow --port 3023 --count "$send_n" >/tmp/s32-send-3023.log 2>&1
+    send_flow --port 7461 --count "$send_n" >/tmp/s32-send-7461.log 2>&1
+    send_flow --port 12922 --count "$send_n" >/tmp/s32-send-12922.log 2>&1
+    send_flow --port 18383 --count "$send_n" >/tmp/s32-send-18383.log 2>&1
     if wait "$recv0"; then d0=ok; else d0=bad; fi
-    if wait "$recv341"; then d341=ok; else d341=bad; fi
-    if wait "$recv682"; then d682=ok; else d682=bad; fi
-    if wait "$recv1023"; then d1023=ok; else d1023=bad; fi
+    if wait "$recv5461"; then d5461=ok; else d5461=bad; fi
+    if wait "$recv10922"; then d10922=ok; else d10922=bad; fi
+    if wait "$recv16383"; then d16383=ok; else d16383=bad; fi
 
     # One stats read for the whole scenario: rule_stat re-runs ctl stats per
-    # id, which is quadratic in the rule count (1,024 reads x 5,125 rows).
+    # id, which is quadratic in the rule count (16,384 reads x 16,385 rows),
+    # and the untargeted sweep below is a single pass over the same snapshot.
     ctl stats >/tmp/s32-stats.txt 2>/dev/null
     s0=$(awk -v id="$t0" '$1 == id { print $4; exit }' /tmp/s32-stats.txt)
-    s341=$(awk -v id="$t341" '$1 == id { print $4; exit }' /tmp/s32-stats.txt)
-    s682=$(awk -v id="$t682" '$1 == id { print $4; exit }' /tmp/s32-stats.txt)
-    s1023=$(awk -v id="$t1023" '$1 == id { print $4; exit }' /tmp/s32-stats.txt)
-    orphans=""
-    for id in $ids; do
-        case "$id" in
-        "$t0" | "$t341" | "$t682" | "$t1023") continue ;;
-        esac
-        s=$(awk -v id="$id" '$1 == id { print $4; exit }' /tmp/s32-stats.txt)
-        [ "$s" = 0 ] || orphans="$orphans rule-$id-sampled=$s"
-    done
+    s5461=$(awk -v id="$t5461" '$1 == id { print $4; exit }' /tmp/s32-stats.txt)
+    s10922=$(awk -v id="$t10922" '$1 == id { print $4; exit }' /tmp/s32-stats.txt)
+    s16383=$(awk -v id="$t16383" '$1 == id { print $4; exit }' /tmp/s32-stats.txt)
+    orphans=$(awk -v t0="$t0" -v t5461="$t5461" -v t10922="$t10922" -v t16383="$t16383" '
+        $1 == t0 || $1 == t5461 || $1 == t10922 || $1 == t16383 || $1 == "GLOBAL" { next }
+        $1 ~ /^[0-9]+$/ && $4 != 0 { printf " rule-%s-sampled=%s", $1, $4 }
+    ' /tmp/s32-stats.txt)
     ctl flush >/dev/null 2>&1
     ctl commit >/dev/null 2>&1
 
     reason=""
-    [ "$staged" -eq 1024 ] || reason="$reason staged=$staged"
-    [ "$installed" = 1024 ] || reason="$reason installed=$installed"
+    [ "$staged" -eq 16384 ] || reason="$reason staged=$staged"
+    [ "$installed" = 16384 ] || reason="$reason installed=$installed"
     [ "$d0" = ok ] || reason="$reason port-2000-lost:$(last_recv /tmp/s32-recv-2000.log)"
-    [ "$d341" = ok ] || reason="$reason port-2341-lost:$(last_recv /tmp/s32-recv-2341.log)"
-    [ "$d682" = ok ] || reason="$reason port-2682-lost:$(last_recv /tmp/s32-recv-2682.log)"
-    [ "$d1023" = ok ] || reason="$reason port-3023-lost:$(last_recv /tmp/s32-recv-3023.log)"
+    [ "$d5461" = ok ] || reason="$reason port-7461-lost:$(last_recv /tmp/s32-recv-7461.log)"
+    [ "$d10922" = ok ] || reason="$reason port-12922-lost:$(last_recv /tmp/s32-recv-12922.log)"
+    [ "$d16383" = ok ] || reason="$reason port-18383-lost:$(last_recv /tmp/s32-recv-18383.log)"
     [ "$s0" = "$send_n" ] || reason="$reason slot0-sampled=$s0 want=$send_n"
-    [ "$s341" = "$send_n" ] || reason="$reason slot341-sampled=$s341 want=$send_n"
-    [ "$s682" = "$send_n" ] || reason="$reason slot682-sampled=$s682 want=$send_n"
-    [ "$s1023" = "$send_n" ] || reason="$reason slot1023-sampled=$s1023 want=$send_n"
+    [ "$s5461" = "$send_n" ] || reason="$reason slot5461-sampled=$s5461 want=$send_n"
+    [ "$s10922" = "$send_n" ] || reason="$reason slot10922-sampled=$s10922 want=$send_n"
+    [ "$s16383" = "$send_n" ] || reason="$reason slot16383-sampled=$s16383 want=$send_n"
     [ -z "$orphans" ] || reason="$reason untargeted-sampled:$orphans"
     if [ -z "$reason" ]; then
         pass "$name"
@@ -1328,15 +1359,18 @@ scenario_s32() {
 scenario_s34() {
     name="S34 measured-rate"
     # The capacity boundary as a measurement, not prose (the design review's
-    # L5): with the table full (1,023 discard rules on dst-port 2000-3022
-    # plus one sample rule on dst-port 4000 that the sort places in the last
+    # L5): with the table full (16,383 discard rules on dst-port 2000-18382
+    # plus one sample rule on dst-port 18383 that the sort places in the last
     # slot), packets to a port no earlier rule matches drive the worst-case
-    # walk over all 1,024 slots. The receiver counts what the walk delivered
-    # over a fixed 5 s window, so the sustained packet rate the README cites
-    # is a measured number, not a derivation. The floor is deliberately
-    # loose (the walk is not line-rate and TCG fallback must still pass).
+    # 16-tier walk over all 16,384 slots. The rate source is the sample
+    # rule's Sampled counter — the sample rule sits in the last slot, so
+    # every counted packet completed the full 16-tier walk — and the
+    # sustained rate the README cites is that counter divided by the fixed
+    # 5 s window, not a derivation. The floor is
+    # deliberately loose (the walk spans 16 tiers — 16x the 0.3.0 walk — and
+    # TCG fallback must still pass).
     i=0
-    while [ "$i" -lt 1023 ]; do
+    while [ "$i" -lt 16383 ]; do
         port=$((2000 + i))
         match='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":'"$port"'}]'
         id=$(ctl add --match "$match" --action '[{"kind":"discard"}]' 2>/tmp/s34-add.err |
@@ -1349,7 +1383,7 @@ scenario_s34() {
         fi
         i=$((i + 1))
     done
-    id=$(ctl add --match '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":4000}]' \
+    id=$(ctl add --match '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":18383}]' \
         --action '[{"kind":"traffic-action","sample":true}]' 2>/dev/null |
         sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
     if [ -z "$id" ]; then
@@ -1361,22 +1395,33 @@ scenario_s34() {
     ctl commit >/dev/null 2>&1
     installed=$(dump_count)
 
-    recv_in_netns --port 4000 --timeout 5 --expect 1000000 >/tmp/s34-recv.log 2>&1 &
+    recv_in_netns --port 18383 --timeout 5 --expect 1000000 >/tmp/s34-recv.log 2>&1 &
     recv_pid=$!
     sleep 1
-    send_flow --port 4000 --count 40000 --pps 1000000 >/tmp/s34-send.log 2>&1
+    # The offer is paced at 100,000 pps so the window's input rate is known:
+    # the Sampled counter counts only the packets the walk actually
+    # processed, and a walk that fell behind would leave qdisc drops with
+    # Sampled below the offer. The delivered count alone cannot measure the
+    # walk rate (a 500,000-packet offer fits the socket buffers, and the
+    # count reported the offered rate, not the walk rate — 0.3.0's 8,000 pps
+    # had the same artifact). The round-8 run read sampled == offered ==
+    # 500,000 with zero drops: the walk absorbed the whole paced offer, so
+    # the measured rate is a floor on the walk, not its ceiling.
+    send_flow --port 18383 --count 500000 --pps 100000 >/tmp/s34-send.log 2>&1
     # The expectation deliberately exceeds what the walk sustains, so the
     # receiver runs its full window and reports the delivered count at exit.
     wait "$recv_pid" 2>/dev/null || true
     delivered=$(last_recv /tmp/s34-recv.log | sed -n 's/^RECV count=\([0-9][0-9]*\).*$/\1/p')
+    sampled=$(rule_stat "$id" 4)
     ctl flush >/dev/null 2>&1
     ctl commit >/dev/null 2>&1
 
-    pps=$((delivered / 5))
-    hint "S34 sustained delivered rate at 1024 rules: $pps pps ($delivered packets in 5 s)"
+    pps=$((sampled / 5))
+    hint "S34 sustained walked rate at 16384 rules: $pps pps ($sampled packets walked and sampled in 5 s; $delivered delivered)"
     reason=""
-    [ "$installed" = 1024 ] || reason="$reason installed=$installed"
-    [ "$delivered" -ge 1000 ] 2>/dev/null || reason="$reason delivered=$delivered below the 1000 pps floor"
+    [ "$installed" = 16384 ] || reason="$reason installed=$installed"
+    [ "$sampled" -ge 1000 ] 2>/dev/null || reason="$reason sampled=$sampled below the 200 pps floor (1,000 walked packets in 5 s)"
+    [ "$delivered" -ge 1000 ] 2>/dev/null || reason="$reason delivered=$delivered below the receiver sanity floor"
     if [ -z "$reason" ]; then
         pass "$name"
     else
@@ -1386,17 +1431,17 @@ scenario_s34() {
 
 scenario_s33() {
     name="S33 rule-table-full"
-    # Capacity boundary: with MAX_RULES (1024 slots,
+    # Capacity boundary: with MAX_RULES (16,384 slots = 16 tiers x 1,024,
     # flowspec-common/src/fib.rs) rules staged, the store's add path refuses
     # the next one with StoreError::TableFull. The CLI renders that on stderr
-    # as "error: rule_table_full: the rule table already holds 1024 rules"
+    # as "error: rule_table_full: the rule table already holds 16384 rules"
     # (flowspec-common/src/proto.rs Response::err plus the ctl error_line
     # renderer) and exits non-zero, so both the code and the Display text are
-    # the observable. The 1025th rule is valid and not a duplicate on
+    # the observable. The 16,385th rule is valid and not a duplicate on
     # purpose: the store validates a rule and rejects duplicates before it
     # checks the table, so anything else would make invalid_rule fire first.
     i=0
-    while [ "$i" -lt 1024 ]; do
+    while [ "$i" -lt 16384 ]; do
         port=$((2100 + i))
         match='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":'"$port"'}]'
         id=$(ctl add --match "$match" --action '[{"kind":"discard"}]' 2>/dev/null |
@@ -1411,22 +1456,118 @@ scenario_s33() {
     done
     ctl commit >/dev/null 2>&1
     installed=$(dump_count)
-    ctl add --match '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":3124}]' \
-        --action '[{"kind":"discard"}]' >/tmp/s33-65.log 2>&1
+    ctl add --match '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":18484}]' \
+        --action '[{"kind":"discard"}]' >/tmp/s33-overflow.log 2>&1
     status=$?
-    overflow=$(cat /tmp/s33-65.log 2>/dev/null)
+    overflow=$(cat /tmp/s33-overflow.log 2>/dev/null)
     ctl flush >/dev/null 2>&1
     ctl commit >/dev/null 2>&1
     empty=$(dump_count)
 
     reason=""
-    [ "$installed" = 1024 ] || reason="$reason installed=$installed"
-    [ "$status" -ne 0 ] || reason="$reason the-1025th-rule-was-accepted"
+    [ "$installed" = 16384 ] || reason="$reason installed=$installed"
+    [ "$status" -ne 0 ] || reason="$reason the-16385th-rule-was-accepted"
     case "$overflow" in
-    *"error: rule_table_full: the rule table already holds 1024 rules"*) ;;
+    *"error: rule_table_full: the rule table already holds 16384 rules"*) ;;
     *) reason="$reason table-full-error-missing:[$overflow]" ;;
     esac
     [ "$empty" = 0 ] || reason="$reason dump-after-flush=$empty"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s35() {
+    name="S35 cross-tier-stop"
+    # Cross-tier scan stop (flowspec-ebpf/src/engine.rs: the stop flag rides
+    # the per-CPU STATE scratch as ScanState::stop, and tier_walk tail-calls
+    # the next tier only while it is still Keep). Rule A (discard on
+    # dst-port 5000) installs into the last slot of tier 0 and rule B
+    # (sample) into the first slot of tier 1, the slot pair a walk crosses
+    # the hand-over at (TIER_SLOTS = 1024, flowspec-common/src/fib.rs), which
+    # the dump order below pins. B carries only the dst-prefix so it matches
+    # every packet to $B_IP: a tier 1 entered after A's drop would bump B's
+    # Sampled counter, so "B sampled 0 in the drop window" pins the carry
+    # instead of being vacuously true (a port-5001 match could never see a
+    # port-5000 packet), while traffic to port 5001 walks both tiers and B
+    # samples it (RFC 8955 7.3) before the receiver proves delivery.
+    fill=1023
+    i=0
+    while [ "$i" -lt "$fill" ]; do
+        port=$((3000 + i))
+        match='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":'"$port"'}]'
+        id=$(ctl add --match "$match" --action '[{"kind":"discard"}]' 2>/dev/null |
+            sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+        if [ -z "$id" ]; then
+            fail "$name" "the agent rejected fill rule $i (dst-port $port)"
+            ctl flush >/dev/null 2>&1
+            ctl commit >/dev/null 2>&1
+            return
+        fi
+        i=$((i + 1))
+    done
+    rule_a=$(ctl add --match '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":5000}]' \
+        --action '[{"kind":"discard"}]' 2>/dev/null |
+        sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+    rule_b=$(ctl add --match '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32}]' \
+        --action '[{"kind":"traffic-action","sample":true}]' 2>/dev/null |
+        sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+    if [ -z "$rule_a" ] || [ -z "$rule_b" ]; then
+        fail "$name" "the agent rejected the cross-tier rule pair (a=$rule_a b=$rule_b)"
+        ctl flush >/dev/null 2>&1
+        ctl commit >/dev/null 2>&1
+        return
+    fi
+    ctl commit >/dev/null 2>&1
+    # The dump lists the active set in slot order, so a rule's 0-based line
+    # index is the slot the walk reaches it in.
+    ctl dump >/tmp/s35-dump.txt 2>/dev/null
+    slots=$(awk -v a="$rule_a" -v b="$rule_b" '
+        /"rule_id":/ {
+            id = $2
+            sub(/,.*/, "", id)
+            if (id == a) slot_a = n
+            if (id == b) slot_b = n
+            n += 1
+        }
+        END { print slot_a " " slot_b }
+    ' /tmp/s35-dump.txt)
+    slot_a=${slots% *}
+    slot_b=${slots#* }
+
+    # Port 5000: A drops at the last tier-0 slot, so the walk must never be
+    # handed to tier 1 and B's Sampled must not move. Port 5001: nothing
+    # matches in tier 0, tier 1 samples it and the receiver proves delivery.
+    send_n=25
+    ctl stats >/tmp/s35-before.txt 2>/dev/null
+    pair=$(pair_counts "$rule_a" "$rule_b" /tmp/s35-before.txt)
+    dropped_before=${pair% *}
+    sampled_before=${pair#* }
+    send_flow --port 5000 --count "$send_n" >/tmp/s35-send-5000.log 2>&1
+    ctl stats >/tmp/s35-drop-window.txt 2>/dev/null
+    pair=$(pair_counts "$rule_a" "$rule_b" /tmp/s35-drop-window.txt)
+    dropped_window=${pair% *}
+    sampled_window=${pair#* }
+    recv_in_netns --port 5001 --timeout 5 --expect "$send_n" >/tmp/s35-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 5001 --count "$send_n" >/tmp/s35-send-5001.log 2>&1
+    if wait "$recv_pid"; then d5001=ok; else d5001=bad; fi
+    ctl stats >/tmp/s35-after.txt 2>/dev/null
+    pair=$(pair_counts "$rule_a" "$rule_b" /tmp/s35-after.txt)
+    sampled_after=${pair#* }
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    reason=""
+    [ "$slot_a" = "$fill" ] || reason="$reason rule-a-slot=${slot_a:-missing}-want=$fill"
+    [ "$slot_b" = "$((fill + 1))" ] || reason="$reason rule-b-slot=${slot_b:-missing}-want=$((fill + 1))"
+    [ "$dropped_window" = "$((dropped_before + send_n))" ] || reason="$reason rule-a-dropped=$dropped_before-->$dropped_window want=+$send_n"
+    [ "$sampled_window" = "$sampled_before" ] || reason="$reason rule-b-sampled-in-the-drop-window=$sampled_before-->$sampled_window"
+    [ "$sampled_after" = "$((sampled_before + send_n))" ] || reason="$reason rule-b-sampled=$sampled_before-->$sampled_after want=+$send_n"
+    [ "$d5001" = ok ] || reason="$reason port-5001-lost:$(last_recv /tmp/s35-recv.log)"
     if [ -z "$reason" ]; then
         pass "$name"
     else
