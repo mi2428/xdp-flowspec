@@ -10,20 +10,30 @@
 use crate::wire::*;
 use core::cmp::Ordering;
 
-// The data plane matches rules with a linear scan whose body must fit the
-// BPF verifier's 1M-instruction complexity budget. Two measured walls shaped
-// the design: a bounded loop over the full per-rule body dies between 4 and
-// 8 slots (the verifier's state space multiplies per iteration), and the
-// rule COUNT scales through a table-driven interpreter walk instead (see
-// below).
-/// Maximum rule entries the data plane stores at once. The scan walks the
-/// ACTIVE rule array through a `bpf_loop` interpreter whose callback runs the
-/// shipped per-rule body with all carried state in map scratch, so the walk
-/// is verified once and the count scales with the map size. Measured on
-/// kernel 7.2.11 at the 0.3.0 count: 437,581 processed instructions (43.8%
-/// of the 1M budget, ~427 per iteration), which also makes 1024 the last
-/// doubling that fits - 2048 would sit at ~87%.
-pub const MAX_RULES: usize = 1024;
+// The data plane matches rules with an interpreter walk whose per-tier
+// program must fit the BPF verifier's 1M-instruction complexity budget.
+// Measured walls shaped the design: a bounded loop over the full per-rule
+// body dies between 4 and 8 slots (the verifier's state space multiplies
+// per iteration), the rule COUNT scales through a table-driven interpreter
+// walk, and the walk itself scales through tiers (see below).
+/// Maximum rule entries the data plane stores at once.
+///
+/// The table is split into [`TIER_COUNT`] precedence-contiguous tiers of
+/// [`TIER_SLOTS`] slots. Each tier is its own eBPF program (verified
+/// independently) walked by one `bpf_loop`, and tiers chain through tail
+/// calls with the scan state in the per-CPU scratch, so the count scales
+/// with the number of tiers rather than any single program's budget.
+/// Measured on kernel 7.2.11: one 1,024-slot tier with the parse in its head
+/// verifies at ~407k processed instructions (41% of the budget), and the
+/// kernel's check_btf hardening requires tail-calling functions to declare
+/// an `int` BTF return (the `#[xdp]` wrapper's `unsigned int` is rejected).
+pub const MAX_RULES: usize = 16384;
+/// Rule slots per tier program: one `bpf_loop` walk covers this many slots
+/// per tier. Measured ~407k processed instructions per tier at the 0.4.0
+/// body — the per-tier budget headroom is 2.4x.
+pub const TIER_SLOTS: usize = 1024;
+/// Number of tier programs per hook, chained by tail calls.
+pub const TIER_COUNT: usize = MAX_RULES / TIER_SLOTS;
 /// Maximum actions per rule ([`FsActionSpec`] slots); one more action fails
 /// installation with [`FibError::TooManyActions`].
 pub const MAX_ACTIONS: usize = 4;
@@ -43,8 +53,12 @@ pub const MAP_TOKENS: &str = "TOKENS";
 /// Name of the pinned redirect-target map (REDIR map key -> ifindex).
 pub const MAP_REDIR: &str = "REDIR";
 /// Name of the per-CPU scratch carrying one packet's parse result and scan
-/// state across the interpreter walk.
+/// state across the tier walk.
 pub const MAP_STATE: &str = "STATE";
+/// Name of the XDP tier program array.
+pub const MAP_TIERS_XDP: &str = "TIERS_XDP";
+/// Name of the TC tier program array.
+pub const MAP_TIERS_TC: &str = "TIERS_TC";
 
 /// [`FsActionSpec::kind`] for "no action".
 pub const ACTION_NONE: u8 = 0;
@@ -516,7 +530,8 @@ mod tests {
         assert_eq!(core::mem::size_of::<FsActionSpec>(), 20);
         assert!(core::mem::size_of::<FsRuleEntry>() <= 4096);
         assert_eq!(MAX_COMPONENTS, 4);
-        assert_eq!(MAX_RULES, 1024);
+        assert_eq!(MAX_RULES, 16384);
+        assert_eq!(TIER_COUNT * TIER_SLOTS, MAX_RULES);
     }
 
     #[test]
@@ -528,6 +543,8 @@ mod tests {
         assert_eq!(MAP_TOKENS, "TOKENS");
         assert_eq!(MAP_REDIR, "REDIR");
         assert_eq!(MAP_STATE, "STATE");
+        assert_eq!(MAP_TIERS_XDP, "TIERS_XDP");
+        assert_eq!(MAP_TIERS_TC, "TIERS_TC");
     }
 
     // Conversion: pairs flatten into same-typ runs terminated by OP_END.

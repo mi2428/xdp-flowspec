@@ -7,6 +7,7 @@ mod packet;
 mod parse;
 mod probe;
 
+use crate::maps::{TIERS_TC, TIERS_XDP};
 use aya_ebpf::{
     bindings::{xdp_action, TC_ACT_OK, TC_ACT_SHOT},
     helpers::{bpf_redirect, bpf_redirect_neigh},
@@ -16,28 +17,510 @@ use aya_ebpf::{
 use engine::Verdict;
 use packet::{TcPacket, XdpPacket};
 
-#[xdp]
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "xdp")]
 #[inline(never)]
-pub fn flowspec_xdp(ctx: XdpContext) -> u32 {
-    let packet = XdpPacket::new(&ctx);
-    if !engine::begin(&packet) {
-        return xdp_action::XDP_PASS;
+pub extern "C" fn flowspec_xdp(ctx: *mut aya_ebpf::bindings::xdp_md) -> i32 {
+    let xdp_ctx = XdpContext::new(ctx);
+    // SAFETY: a tail call never returns on success; on failure control falls
+    // through to the pass. The tier programs verify independently and are
+    // wired before this entry attaches.
+    unsafe {
+        let _ = TIERS_XDP.tail_call(&xdp_ctx, 0);
     }
-    engine::scan();
-    engine::finish(&packet);
-    map_xdp(engine::hook_verdict())
+    xdp_action::XDP_PASS as i32
 }
 
-fn map_xdp(verdict: Verdict) -> u32 {
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "xdp")]
+#[inline(never)]
+pub extern "C" fn flowspec_xdp_tier00(ctx: *mut aya_ebpf::bindings::xdp_md) -> i32 {
+    let packet = XdpPacket::new(&XdpContext::new(ctx));
+    if engine::tier_walk(&packet, 0) {
+        // SAFETY: a tail call never returns on success; on failure control
+        // falls through and this tier's collected state still applies.
+        unsafe {
+            let _ = TIERS_XDP.tail_call(&XdpContext::new(ctx), 1);
+        }
+    }
+    engine::finish(&packet);
+    map_xdp_i32(engine::hook_verdict())
+}
+
+#[classifier]
+#[inline(never)]
+pub fn flowspec_tc_tier00(ctx: TcContext) -> i32 {
+    let packet = TcPacket::new(&ctx);
+    if engine::tier_walk(&packet, 0) {
+        // SAFETY: as in the XDP tier.
+        unsafe {
+            let _ = TIERS_TC.tail_call(&ctx, 1);
+        }
+    }
+    engine::finish(&packet);
+    map_classifier(engine::hook_verdict())
+}
+
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "xdp")]
+#[inline(never)]
+pub extern "C" fn flowspec_xdp_tier01(ctx: *mut aya_ebpf::bindings::xdp_md) -> i32 {
+    let packet = XdpPacket::new(&XdpContext::new(ctx));
+    if engine::tier_walk(&packet, 1) {
+        // SAFETY: a tail call never returns on success; on failure control
+        // falls through and this tier's collected state still applies.
+        unsafe {
+            let _ = TIERS_XDP.tail_call(&XdpContext::new(ctx), 2);
+        }
+    }
+    engine::finish(&packet);
+    map_xdp_i32(engine::hook_verdict())
+}
+
+#[classifier]
+#[inline(never)]
+pub fn flowspec_tc_tier01(ctx: TcContext) -> i32 {
+    let packet = TcPacket::new(&ctx);
+    if engine::tier_walk(&packet, 1) {
+        // SAFETY: as in the XDP tier.
+        unsafe {
+            let _ = TIERS_TC.tail_call(&ctx, 2);
+        }
+    }
+    engine::finish(&packet);
+    map_classifier(engine::hook_verdict())
+}
+
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "xdp")]
+#[inline(never)]
+pub extern "C" fn flowspec_xdp_tier02(ctx: *mut aya_ebpf::bindings::xdp_md) -> i32 {
+    let packet = XdpPacket::new(&XdpContext::new(ctx));
+    if engine::tier_walk(&packet, 2) {
+        // SAFETY: a tail call never returns on success; on failure control
+        // falls through and this tier's collected state still applies.
+        unsafe {
+            let _ = TIERS_XDP.tail_call(&XdpContext::new(ctx), 3);
+        }
+    }
+    engine::finish(&packet);
+    map_xdp_i32(engine::hook_verdict())
+}
+
+#[classifier]
+#[inline(never)]
+pub fn flowspec_tc_tier02(ctx: TcContext) -> i32 {
+    let packet = TcPacket::new(&ctx);
+    if engine::tier_walk(&packet, 2) {
+        // SAFETY: as in the XDP tier.
+        unsafe {
+            let _ = TIERS_TC.tail_call(&ctx, 3);
+        }
+    }
+    engine::finish(&packet);
+    map_classifier(engine::hook_verdict())
+}
+
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "xdp")]
+#[inline(never)]
+pub extern "C" fn flowspec_xdp_tier03(ctx: *mut aya_ebpf::bindings::xdp_md) -> i32 {
+    let packet = XdpPacket::new(&XdpContext::new(ctx));
+    if engine::tier_walk(&packet, 3) {
+        // SAFETY: a tail call never returns on success; on failure control
+        // falls through and this tier's collected state still applies.
+        unsafe {
+            let _ = TIERS_XDP.tail_call(&XdpContext::new(ctx), 4);
+        }
+    }
+    engine::finish(&packet);
+    map_xdp_i32(engine::hook_verdict())
+}
+
+#[classifier]
+#[inline(never)]
+pub fn flowspec_tc_tier03(ctx: TcContext) -> i32 {
+    let packet = TcPacket::new(&ctx);
+    if engine::tier_walk(&packet, 3) {
+        // SAFETY: as in the XDP tier.
+        unsafe {
+            let _ = TIERS_TC.tail_call(&ctx, 4);
+        }
+    }
+    engine::finish(&packet);
+    map_classifier(engine::hook_verdict())
+}
+
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "xdp")]
+#[inline(never)]
+pub extern "C" fn flowspec_xdp_tier04(ctx: *mut aya_ebpf::bindings::xdp_md) -> i32 {
+    let packet = XdpPacket::new(&XdpContext::new(ctx));
+    if engine::tier_walk(&packet, 4) {
+        // SAFETY: a tail call never returns on success; on failure control
+        // falls through and this tier's collected state still applies.
+        unsafe {
+            let _ = TIERS_XDP.tail_call(&XdpContext::new(ctx), 5);
+        }
+    }
+    engine::finish(&packet);
+    map_xdp_i32(engine::hook_verdict())
+}
+
+#[classifier]
+#[inline(never)]
+pub fn flowspec_tc_tier04(ctx: TcContext) -> i32 {
+    let packet = TcPacket::new(&ctx);
+    if engine::tier_walk(&packet, 4) {
+        // SAFETY: as in the XDP tier.
+        unsafe {
+            let _ = TIERS_TC.tail_call(&ctx, 5);
+        }
+    }
+    engine::finish(&packet);
+    map_classifier(engine::hook_verdict())
+}
+
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "xdp")]
+#[inline(never)]
+pub extern "C" fn flowspec_xdp_tier05(ctx: *mut aya_ebpf::bindings::xdp_md) -> i32 {
+    let packet = XdpPacket::new(&XdpContext::new(ctx));
+    if engine::tier_walk(&packet, 5) {
+        // SAFETY: a tail call never returns on success; on failure control
+        // falls through and this tier's collected state still applies.
+        unsafe {
+            let _ = TIERS_XDP.tail_call(&XdpContext::new(ctx), 6);
+        }
+    }
+    engine::finish(&packet);
+    map_xdp_i32(engine::hook_verdict())
+}
+
+#[classifier]
+#[inline(never)]
+pub fn flowspec_tc_tier05(ctx: TcContext) -> i32 {
+    let packet = TcPacket::new(&ctx);
+    if engine::tier_walk(&packet, 5) {
+        // SAFETY: as in the XDP tier.
+        unsafe {
+            let _ = TIERS_TC.tail_call(&ctx, 6);
+        }
+    }
+    engine::finish(&packet);
+    map_classifier(engine::hook_verdict())
+}
+
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "xdp")]
+#[inline(never)]
+pub extern "C" fn flowspec_xdp_tier06(ctx: *mut aya_ebpf::bindings::xdp_md) -> i32 {
+    let packet = XdpPacket::new(&XdpContext::new(ctx));
+    if engine::tier_walk(&packet, 6) {
+        // SAFETY: a tail call never returns on success; on failure control
+        // falls through and this tier's collected state still applies.
+        unsafe {
+            let _ = TIERS_XDP.tail_call(&XdpContext::new(ctx), 7);
+        }
+    }
+    engine::finish(&packet);
+    map_xdp_i32(engine::hook_verdict())
+}
+
+#[classifier]
+#[inline(never)]
+pub fn flowspec_tc_tier06(ctx: TcContext) -> i32 {
+    let packet = TcPacket::new(&ctx);
+    if engine::tier_walk(&packet, 6) {
+        // SAFETY: as in the XDP tier.
+        unsafe {
+            let _ = TIERS_TC.tail_call(&ctx, 7);
+        }
+    }
+    engine::finish(&packet);
+    map_classifier(engine::hook_verdict())
+}
+
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "xdp")]
+#[inline(never)]
+pub extern "C" fn flowspec_xdp_tier07(ctx: *mut aya_ebpf::bindings::xdp_md) -> i32 {
+    let packet = XdpPacket::new(&XdpContext::new(ctx));
+    if engine::tier_walk(&packet, 7) {
+        // SAFETY: a tail call never returns on success; on failure control
+        // falls through and this tier's collected state still applies.
+        unsafe {
+            let _ = TIERS_XDP.tail_call(&XdpContext::new(ctx), 8);
+        }
+    }
+    engine::finish(&packet);
+    map_xdp_i32(engine::hook_verdict())
+}
+
+#[classifier]
+#[inline(never)]
+pub fn flowspec_tc_tier07(ctx: TcContext) -> i32 {
+    let packet = TcPacket::new(&ctx);
+    if engine::tier_walk(&packet, 7) {
+        // SAFETY: as in the XDP tier.
+        unsafe {
+            let _ = TIERS_TC.tail_call(&ctx, 8);
+        }
+    }
+    engine::finish(&packet);
+    map_classifier(engine::hook_verdict())
+}
+
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "xdp")]
+#[inline(never)]
+pub extern "C" fn flowspec_xdp_tier08(ctx: *mut aya_ebpf::bindings::xdp_md) -> i32 {
+    let packet = XdpPacket::new(&XdpContext::new(ctx));
+    if engine::tier_walk(&packet, 8) {
+        // SAFETY: a tail call never returns on success; on failure control
+        // falls through and this tier's collected state still applies.
+        unsafe {
+            let _ = TIERS_XDP.tail_call(&XdpContext::new(ctx), 9);
+        }
+    }
+    engine::finish(&packet);
+    map_xdp_i32(engine::hook_verdict())
+}
+
+#[classifier]
+#[inline(never)]
+pub fn flowspec_tc_tier08(ctx: TcContext) -> i32 {
+    let packet = TcPacket::new(&ctx);
+    if engine::tier_walk(&packet, 8) {
+        // SAFETY: as in the XDP tier.
+        unsafe {
+            let _ = TIERS_TC.tail_call(&ctx, 9);
+        }
+    }
+    engine::finish(&packet);
+    map_classifier(engine::hook_verdict())
+}
+
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "xdp")]
+#[inline(never)]
+pub extern "C" fn flowspec_xdp_tier09(ctx: *mut aya_ebpf::bindings::xdp_md) -> i32 {
+    let packet = XdpPacket::new(&XdpContext::new(ctx));
+    if engine::tier_walk(&packet, 9) {
+        // SAFETY: a tail call never returns on success; on failure control
+        // falls through and this tier's collected state still applies.
+        unsafe {
+            let _ = TIERS_XDP.tail_call(&XdpContext::new(ctx), 10);
+        }
+    }
+    engine::finish(&packet);
+    map_xdp_i32(engine::hook_verdict())
+}
+
+#[classifier]
+#[inline(never)]
+pub fn flowspec_tc_tier09(ctx: TcContext) -> i32 {
+    let packet = TcPacket::new(&ctx);
+    if engine::tier_walk(&packet, 9) {
+        // SAFETY: as in the XDP tier.
+        unsafe {
+            let _ = TIERS_TC.tail_call(&ctx, 10);
+        }
+    }
+    engine::finish(&packet);
+    map_classifier(engine::hook_verdict())
+}
+
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "xdp")]
+#[inline(never)]
+pub extern "C" fn flowspec_xdp_tier10(ctx: *mut aya_ebpf::bindings::xdp_md) -> i32 {
+    let packet = XdpPacket::new(&XdpContext::new(ctx));
+    if engine::tier_walk(&packet, 10) {
+        // SAFETY: a tail call never returns on success; on failure control
+        // falls through and this tier's collected state still applies.
+        unsafe {
+            let _ = TIERS_XDP.tail_call(&XdpContext::new(ctx), 11);
+        }
+    }
+    engine::finish(&packet);
+    map_xdp_i32(engine::hook_verdict())
+}
+
+#[classifier]
+#[inline(never)]
+pub fn flowspec_tc_tier10(ctx: TcContext) -> i32 {
+    let packet = TcPacket::new(&ctx);
+    if engine::tier_walk(&packet, 10) {
+        // SAFETY: as in the XDP tier.
+        unsafe {
+            let _ = TIERS_TC.tail_call(&ctx, 11);
+        }
+    }
+    engine::finish(&packet);
+    map_classifier(engine::hook_verdict())
+}
+
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "xdp")]
+#[inline(never)]
+pub extern "C" fn flowspec_xdp_tier11(ctx: *mut aya_ebpf::bindings::xdp_md) -> i32 {
+    let packet = XdpPacket::new(&XdpContext::new(ctx));
+    if engine::tier_walk(&packet, 11) {
+        // SAFETY: a tail call never returns on success; on failure control
+        // falls through and this tier's collected state still applies.
+        unsafe {
+            let _ = TIERS_XDP.tail_call(&XdpContext::new(ctx), 12);
+        }
+    }
+    engine::finish(&packet);
+    map_xdp_i32(engine::hook_verdict())
+}
+
+#[classifier]
+#[inline(never)]
+pub fn flowspec_tc_tier11(ctx: TcContext) -> i32 {
+    let packet = TcPacket::new(&ctx);
+    if engine::tier_walk(&packet, 11) {
+        // SAFETY: as in the XDP tier.
+        unsafe {
+            let _ = TIERS_TC.tail_call(&ctx, 12);
+        }
+    }
+    engine::finish(&packet);
+    map_classifier(engine::hook_verdict())
+}
+
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "xdp")]
+#[inline(never)]
+pub extern "C" fn flowspec_xdp_tier12(ctx: *mut aya_ebpf::bindings::xdp_md) -> i32 {
+    let packet = XdpPacket::new(&XdpContext::new(ctx));
+    if engine::tier_walk(&packet, 12) {
+        // SAFETY: a tail call never returns on success; on failure control
+        // falls through and this tier's collected state still applies.
+        unsafe {
+            let _ = TIERS_XDP.tail_call(&XdpContext::new(ctx), 13);
+        }
+    }
+    engine::finish(&packet);
+    map_xdp_i32(engine::hook_verdict())
+}
+
+#[classifier]
+#[inline(never)]
+pub fn flowspec_tc_tier12(ctx: TcContext) -> i32 {
+    let packet = TcPacket::new(&ctx);
+    if engine::tier_walk(&packet, 12) {
+        // SAFETY: as in the XDP tier.
+        unsafe {
+            let _ = TIERS_TC.tail_call(&ctx, 13);
+        }
+    }
+    engine::finish(&packet);
+    map_classifier(engine::hook_verdict())
+}
+
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "xdp")]
+#[inline(never)]
+pub extern "C" fn flowspec_xdp_tier13(ctx: *mut aya_ebpf::bindings::xdp_md) -> i32 {
+    let packet = XdpPacket::new(&XdpContext::new(ctx));
+    if engine::tier_walk(&packet, 13) {
+        // SAFETY: a tail call never returns on success; on failure control
+        // falls through and this tier's collected state still applies.
+        unsafe {
+            let _ = TIERS_XDP.tail_call(&XdpContext::new(ctx), 14);
+        }
+    }
+    engine::finish(&packet);
+    map_xdp_i32(engine::hook_verdict())
+}
+
+#[classifier]
+#[inline(never)]
+pub fn flowspec_tc_tier13(ctx: TcContext) -> i32 {
+    let packet = TcPacket::new(&ctx);
+    if engine::tier_walk(&packet, 13) {
+        // SAFETY: as in the XDP tier.
+        unsafe {
+            let _ = TIERS_TC.tail_call(&ctx, 14);
+        }
+    }
+    engine::finish(&packet);
+    map_classifier(engine::hook_verdict())
+}
+
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "xdp")]
+#[inline(never)]
+pub extern "C" fn flowspec_xdp_tier14(ctx: *mut aya_ebpf::bindings::xdp_md) -> i32 {
+    let packet = XdpPacket::new(&XdpContext::new(ctx));
+    if engine::tier_walk(&packet, 14) {
+        // SAFETY: a tail call never returns on success; on failure control
+        // falls through and this tier's collected state still applies.
+        unsafe {
+            let _ = TIERS_XDP.tail_call(&XdpContext::new(ctx), 15);
+        }
+    }
+    engine::finish(&packet);
+    map_xdp_i32(engine::hook_verdict())
+}
+
+#[classifier]
+#[inline(never)]
+pub fn flowspec_tc_tier14(ctx: TcContext) -> i32 {
+    let packet = TcPacket::new(&ctx);
+    if engine::tier_walk(&packet, 14) {
+        // SAFETY: as in the XDP tier.
+        unsafe {
+            let _ = TIERS_TC.tail_call(&ctx, 15);
+        }
+    }
+    engine::finish(&packet);
+    map_classifier(engine::hook_verdict())
+}
+
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "xdp")]
+#[inline(never)]
+pub extern "C" fn flowspec_xdp_tier15(ctx: *mut aya_ebpf::bindings::xdp_md) -> i32 {
+    let packet = XdpPacket::new(&XdpContext::new(ctx));
+    if engine::tier_walk(&packet, 15) {
+        // SAFETY: a tail call never returns on success; on failure control
+        // falls through and this tier's collected state still applies.
+        unsafe {
+            let _ = TIERS_XDP.tail_call(&XdpContext::new(ctx), 16);
+        }
+    }
+    engine::finish(&packet);
+    map_xdp_i32(engine::hook_verdict())
+}
+
+#[classifier]
+#[inline(never)]
+pub fn flowspec_tc_tier15(ctx: TcContext) -> i32 {
+    let packet = TcPacket::new(&ctx);
+    if engine::tier_walk(&packet, 15) {
+        // SAFETY: as in the XDP tier.
+        unsafe {
+            let _ = TIERS_TC.tail_call(&ctx, 16);
+        }
+    }
+    engine::finish(&packet);
+    map_classifier(engine::hook_verdict())
+}
+
+fn map_xdp_i32(verdict: Verdict) -> i32 {
     match verdict {
-        Verdict::Pass => xdp_action::XDP_PASS,
-        Verdict::Drop => xdp_action::XDP_DROP,
+        Verdict::Pass => xdp_action::XDP_PASS as i32,
+        Verdict::Drop => xdp_action::XDP_DROP as i32,
         Verdict::Redirect(ifindex) => {
             let code = unsafe { bpf_redirect(ifindex, 0) };
             if code < 0 {
-                xdp_action::XDP_PASS
+                xdp_action::XDP_PASS as i32
             } else {
-                code as u32
+                code as i32
             }
         }
     }
@@ -45,13 +528,12 @@ fn map_xdp(verdict: Verdict) -> u32 {
 #[classifier]
 #[inline(never)]
 pub fn flowspec_tc(ctx: TcContext) -> i32 {
-    let packet = TcPacket::new(&ctx);
-    if !engine::begin(&packet) {
-        return TC_ACT_OK;
+    // SAFETY: as in the XDP entry; the TC classifiers return int, which the
+    // check_btf tail-call hardening accepts.
+    unsafe {
+        let _ = TIERS_TC.tail_call(&ctx, 0);
     }
-    engine::scan();
-    engine::finish(&packet);
-    map_classifier(engine::hook_verdict())
+    TC_ACT_OK
 }
 
 fn map_classifier(verdict: Verdict) -> i32 {

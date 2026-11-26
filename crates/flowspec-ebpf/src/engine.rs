@@ -11,7 +11,7 @@ use core::ffi::c_void;
 
 use crate::maps::{
     active_generation, bump, bump_global, read_state, rules_for_generation, write_state, REDIR,
-    RULE_SLOTS, STATE, TOKENS,
+    STATE, TIER_SLOTS, TOKENS,
 };
 use crate::packet::PktIo;
 use crate::parse::{apply_dscp, parse, Parsed};
@@ -85,6 +85,9 @@ pub struct PendingMark {
 pub struct ScanState {
     pub parsed: Parsed,
     pub generation: u32,
+    /// Base slot of the tier currently being walked: the one `scan_cb`
+    /// serves every tier through this field, written before each `bpf_loop`.
+    pub tier_base: u32,
     pub redirect: RedirectState,
     pub matched: bool,
     pub pending: PendingMark,
@@ -113,6 +116,7 @@ pub fn begin<P: PktIo>(io: &P) -> bool {
             write_state(&ScanState {
                 parsed,
                 generation,
+                tier_base: 0,
                 redirect: RedirectState {
                     id: 0,
                     active: false,
@@ -141,16 +145,40 @@ pub fn begin<P: PktIo>(io: &P) -> bool {
 /// budget: measured on kernel 7.2.11, 1024 real-entry iterations verify at
 /// 437,581 processed instructions (43.8% of the 1M budget) where the plain
 /// bounded loop over the same body is rejected at the wall.
-pub fn scan() {
-    // SAFETY: bpf_loop (helper 181) is available to XDP and TC programs on
-    // the kernels this data plane targets; the callback is a static function
-    // of the same object and the context is NULL — the measured
-    // stack-context variant re-walked the callback per iteration
-    // (peak_states 131319 at 64 slots), so the walk carries everything in
-    // map scratch instead.
-    unsafe {
-        bpf_loop(RULE_SLOTS, scan_cb as *mut c_void, core::ptr::null_mut(), 0);
+/// Walks tier `tier` of the ACTIVE table: `bpf_loop` over the tier's
+/// [`TIER_SLOTS`]-slot slice, with the scan state carried in the per-CPU
+/// scratch. Tier 0 parses the packet and initialises the scratch (the entry
+/// is a pure trampoline — the kernel's check_btf hardening rejects a
+/// `tail_call` from a function whose call graph carries the parse
+/// subprograms, measured on kernel 7.2.11); the later tiers re-derive the
+/// packet view from the scratch. Returns whether the stop flag is still
+/// `Keep` after the walk — the caller tail-calls the next tier in that case
+/// (it owns the raw context the tail call needs), and otherwise applies the
+/// pending mark and maps the verdict from the scratch.
+pub fn tier_walk<P: PktIo>(io: &P, tier: u32) -> bool {
+    if tier == 0 && !begin(io) {
+        return false;
     }
+    let first = tier * TIER_SLOTS as u32;
+    let Some(state_ptr) = STATE.get_ptr_mut(0) else {
+        return false;
+    };
+    // SAFETY: the slot belongs to the current CPU and XDP/TC programs do not
+    // preempt each other on the same CPU.
+    let state = unsafe { &mut *state_ptr };
+    state.tier_base = first;
+    if state.stop == Stop::Keep {
+        // SAFETY: bpf_loop (helper 181) is available to XDP and TC programs
+        // on the kernels this data plane targets; the callback is a static
+        // function of the same object and the context is NULL — the measured
+        // stack-context variant re-walked the callback per iteration
+        // (peak_states 131319 at 64 slots), so the walk carries everything
+        // in map scratch instead.
+        unsafe {
+            bpf_loop(TIER_SLOTS, scan_cb as *mut c_void, core::ptr::null_mut(), 0);
+        }
+    }
+    state.stop == Stop::Keep
 }
 
 /// Applies the pending mark after the walk, where the packet context is
@@ -215,7 +243,7 @@ pub fn scan_step(rule_id: u32, entry: &FsRuleEntry, state: &mut ScanState) -> bo
 /// values the verifier accepts from a `bpf_loop` callback).
 unsafe extern "C" fn scan_cb(index: u64, _ctx: u64) -> u64 {
     // SAFETY: bpf_loop passes the zero-indexed loop counter; the walk count
-    // is RULE_SLOTS, so the u64-to-u32 narrowing is lossless.
+    // is TIER_SLOTS, so the u64-to-u32 narrowing is lossless.
     let index = index as u32;
     let Some(state_ptr) = STATE.get_ptr_mut(0) else {
         return 0;
@@ -227,15 +255,18 @@ unsafe extern "C" fn scan_cb(index: u64, _ctx: u64) -> u64 {
     if state.stop != Stop::Keep {
         return 1;
     }
-    // The generation pinned at entry selects the table for EVERY step: a
-    // commit flipping ACTIVE mid-walk must not tear one packet's scan
-    // across two rule sets (the design review's HIGH blocker, I7).
-    let Some(rule_ptr) = rules_for_generation(state.generation).get_ptr(index) else {
+    // The tier base was written before the loop: this callback serves every
+    // tier through the scratch field, and the generation pinned at entry
+    // selects the table for EVERY step (a commit flipping ACTIVE mid-walk
+    // must not tear one packet's scan across two rule sets — the design
+    // review's HIGH blocker, I7).
+    let rule_id = state.tier_base + index;
+    let Some(rule_ptr) = rules_for_generation(state.generation).get_ptr(rule_id) else {
         return 0;
     };
     // SAFETY: the pointer references the live map value for this slot.
     let entry = unsafe { &*rule_ptr };
-    if scan_step(index, entry, state) {
+    if scan_step(rule_id, entry, state) {
         1
     } else {
         0

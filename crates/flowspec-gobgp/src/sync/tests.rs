@@ -403,9 +403,10 @@ async fn a_full_table_withdraws_the_old_rule_then_commits_the_replacement() {
     );
     // The remaining slots fill with distinct prefixes: the table holds
     // MAX_RULES rules, so the reconciler's replacement cannot install
-    // before its own old rule is withdrawn. At MAX_RULES = 1024 the fill
-    // spans four /24s (i >> 8 picks the third octet, i & 0xff the fourth),
-    // because a single 192.0.2.0/24 carries only 256 distinct /32 hosts.
+    // before its own old rule is withdrawn. The fill derives its octets
+    // from the slot index ((i >> 8, i & 0xff)), spanning as many /24s as
+    // MAX_RULES/256 — a single 192.0.2.0/24 carries only 256 distinct /32
+    // hosts.
     for i in 0..(MAX_RULES - 2) {
         let addr = format!("192.0.{}.{}", i >> 8, i & 0xff);
         client
