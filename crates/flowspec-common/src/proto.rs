@@ -57,8 +57,12 @@
 //!   {"kind":"traffic-action","terminal":true,"sample":false}
 //!   {"kind":"redirect","redirect_id":7,"ifindex":5}
 //!     redirect_id is the REDIR map key and ifindex the egress interface the
-//!     agent programs into that map at commit; a redirect without both is
-//!     rejected.
+//!     agent programs into that map at commit; an explicit ifindex is
+//!     authoritative and never consults the redirect table.
+//!   {"kind":"redirect","redirect_id":7}
+//!     without an ifindex the redirect resolves through the agent's
+//!     --redirect-table at commit; a target with no table entry leaves the
+//!     rule unpublished (skipped with a warning) until the table covers it.
 //!   {"kind":"mark","dscp":46}
 //! Numeric ops: "eq","gt","lt","gte","lte","neq","any".
 

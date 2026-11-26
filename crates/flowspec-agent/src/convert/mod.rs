@@ -51,11 +51,15 @@ pub(crate) fn invalid(message: impl Into<String>) -> InvalidRule {
 }
 
 /// A rule after validation: the data-plane entry plus the redirect
-/// resolutions (REDIR map entries) the entry's redirect actions refer to.
+/// resolutions the entry's redirect actions refer to. `redirects` are the
+/// explicit (REDIR id, ifindex) pairs; `pending_redirects` are ids without
+/// an explicit ifindex, resolved through the agent's route-target table at
+/// commit.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PreparedRule {
     pub(crate) entry: FsRuleEntry,
     pub(crate) redirects: Vec<(u32, u32)>,
+    pub(crate) pending_redirects: Vec<u32>,
 }
 
 pub(crate) fn prepare_rule(rule: &RuleJson) -> Result<PreparedRule, InvalidRule> {
@@ -67,7 +71,9 @@ pub(crate) fn prepare_rule(rule: &RuleJson) -> Result<PreparedRule, InvalidRule>
         ));
     }
     let actions = actions_from_json(&rule.actions)?;
-    let redirects = redirects_from_json(&rule.actions)?;
+    let resolutions = redirects_from_json(&rule.actions)?;
+    let redirects = resolutions.resolved;
+    let pending_redirects = resolutions.pending;
     let flowspec = match &rule.nlri_hex {
         Some(hex) => {
             let (flowspec, reinterpreted) = flowspec_from_hex(hex, rule.family.as_deref())?;
@@ -80,7 +86,11 @@ pub(crate) fn prepare_rule(rule: &RuleJson) -> Result<PreparedRule, InvalidRule>
     };
     let entry = rule_from_flowspec(&flowspec, &actions)
         .map_err(|err| invalid(format!("the rule exceeds the FS-FIB limits: {err}")))?;
-    Ok(PreparedRule { entry, redirects })
+    Ok(PreparedRule {
+        entry,
+        redirects,
+        pending_redirects,
+    })
 }
 
 /// Reported when an explicit `family` reinterprets `nlri_hex` bytes that also

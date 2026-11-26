@@ -20,6 +20,7 @@
 
 use std::fmt;
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -31,6 +32,7 @@ use flowspec_common::proto::{DumpedRule, RuleJson, RuleStatsJson};
 
 use crate::convert::{invalid, prepare_rule, InvalidRule};
 use crate::dump::rule_json;
+use crate::redirect_table::RedirectTable;
 
 /// A packet may still be reading the retired rule buffer right after the
 /// ACTIVE flip; the next commit must wait this long before overwriting it.
@@ -171,8 +173,11 @@ impl From<anyhow::Error> for StoreError {
 struct StagedRule {
     id: u32,
     entry: FsRuleEntry,
-    /// REDIR (redirect id, ifindex) entries this rule's actions resolve to.
+    /// Explicit (REDIR id, ifindex) resolutions from the JSON API.
     redirects: Vec<(u32, u32)>,
+    /// Redirect ids without an explicit ifindex; each resolves through the
+    /// operator's route-target table at commit.
+    pending_redirects: Vec<u32>,
 }
 
 /// Rollback point over the staged set, taken before a mutation. The server
@@ -196,7 +201,10 @@ enum StagedUndo {
     /// `add_rule` pushed the rule with this id.
     Added { id: u32 },
     /// `del_rule` removed this rule from this position.
-    Removed { position: usize, rule: StagedRule },
+    Removed {
+        position: usize,
+        rule: Box<StagedRule>,
+    },
     /// `flush` emptied a set of these rules.
     Flushed { rules: Vec<StagedRule> },
 }
@@ -215,6 +223,12 @@ pub(crate) struct RuleStore<B: FibBackend, C: Clock> {
     /// Bumped by every snapshot, restore and published commit, so a handle
     /// from an earlier request can never rewind a later one.
     undo_generation: u64,
+    /// File the operator's route-target table is re-read from at every
+    /// commit (None: no table configured, pending redirects stay unresolved).
+    redirect_path: Option<PathBuf>,
+    /// The table in effect; a commit that cannot re-read the file keeps the
+    /// previous one instead of taking the data plane down with a bad edit.
+    redirect_table: RedirectTable,
     /// What the data plane serves, in slot (= precedence) order.
     active: Vec<StagedRule>,
     /// The REDIR entries backing `active` (union of their redirects).
@@ -238,12 +252,28 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
             staged: Vec::new(),
             undo: Vec::new(),
             undo_generation: 0,
+            redirect_path: None,
+            redirect_table: RedirectTable::empty(),
             active: Vec::new(),
             active_redirects: Vec::new(),
             pending_redirect_removals: Vec::new(),
             committed: false,
             next_id: 1,
         }
+    }
+
+    /// Own the operator's route-target table at `path`, seeded with the
+    /// parsed `initial` table. Every commit re-reads the file, so an
+    /// out-of-band edit takes effect at the next commit without a restart.
+    pub(crate) fn use_redirect_table(&mut self, path: PathBuf, initial: RedirectTable) {
+        self.redirect_path = Some(path);
+        self.redirect_table = initial;
+    }
+
+    /// Replace the table without a backing file (tests).
+    #[cfg(test)]
+    fn set_redirect_table(&mut self, table: RedirectTable) {
+        self.redirect_table = table;
     }
 
     pub(crate) fn add_rule(&mut self, rule: &RuleJson) -> Result<u32, StoreError> {
@@ -253,7 +283,11 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
         // An exact duplicate of a rule that is staged, or still published and
         // not staged for removal, can never match traffic the original does
         // not match: it would only burn one of the MAX_RULES slots.
-        if let Some(duplicate) = self.duplicate_of(&prepared.entry, &prepared.redirects) {
+        if let Some(duplicate) = self.duplicate_of(
+            &prepared.entry,
+            &prepared.redirects,
+            &prepared.pending_redirects,
+        ) {
             return Err(StoreError::InvalidRule(invalid(format!(
                 "the rule duplicates rule {duplicate} (same family, components and actions)"
             ))));
@@ -267,6 +301,7 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
             id,
             entry: prepared.entry,
             redirects: prepared.redirects,
+            pending_redirects: prepared.pending_redirects,
         });
         self.undo.push(StagedUndo::Added { id });
         Ok(id)
@@ -278,7 +313,7 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
             .iter()
             .position(|rule| rule.id == rule_id)
             .ok_or(StoreError::UnknownRule(rule_id))?;
-        let rule = self.staged.remove(position);
+        let rule = Box::new(self.staged.remove(position));
         self.undo.push(StagedUndo::Removed { position, rule });
         Ok(())
     }
@@ -327,7 +362,7 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
             }
             StagedUndo::Removed { position, rule } => {
                 debug_assert!(position <= self.staged.len());
-                self.staged.insert(position, rule);
+                self.staged.insert(position, *rule);
             }
             StagedUndo::Flushed { rules } => {
                 debug_assert!(self.staged.is_empty());
@@ -337,6 +372,7 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
     }
 
     pub(crate) async fn commit(&mut self) -> Result<usize, StoreError> {
+        self.refresh_redirect_table();
         self.wait_out_grace().await?;
 
         let active = self.backend.active_index()?;
@@ -350,7 +386,40 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
             }
         };
 
-        let mut published = self.staged.clone();
+        let mut published: Vec<StagedRule> = Vec::with_capacity(self.staged.len());
+        for rule in &self.staged {
+            let mut redirects = rule.redirects.clone();
+            let mut missing = None;
+            for id in &rule.pending_redirects {
+                match self.redirect_table.resolve(*id) {
+                    Some(ifindex) => redirects.push((*id, ifindex)),
+                    None => {
+                        missing = Some(*id);
+                        break;
+                    }
+                }
+            }
+            if let Some(redir_id) = missing {
+                // A rule whose redirect cannot resolve is not published at
+                // all: publishing it without its redirect would enforce the
+                // rest of the action set on traffic that was meant to leave
+                // through another VRF. It stays staged and retries at the
+                // next commit, so an operator who adds the missing table
+                // entry publishes it without re-submitting the rule.
+                tracing::warn!(
+                    rule = rule.id,
+                    redirect_id = redir_id,
+                    "skipping a staged rule: its redirect has no explicit ifindex and no route-target table entry"
+                );
+                continue;
+            }
+            published.push(StagedRule {
+                id: rule.id,
+                entry: rule.entry,
+                redirects,
+                pending_redirects: Vec::new(),
+            });
+        }
         published.sort_by(|left, right| {
             rule_precedence(&left.entry, &right.entry).then(left.id.cmp(&right.id))
         });
@@ -435,6 +504,24 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
         Ok(entries.len())
     }
 
+    /// Re-read the operator's route-target table. A file that fails to parse
+    /// keeps the previous table in effect: taking the data plane's redirect
+    /// resolution down because of a bad edit would turn every later commit
+    /// into a skipped-rule log stream, and the warning names the file to fix.
+    fn refresh_redirect_table(&mut self) {
+        let Some(path) = self.redirect_path.clone() else {
+            return;
+        };
+        match RedirectTable::load(&path) {
+            Ok(table) => self.redirect_table = table,
+            Err(err) => tracing::warn!(
+                %err,
+                path = %path.display(),
+                "keeping the previous redirect table; fix the file for the next commit"
+            ),
+        }
+    }
+
     /// Wait out the retired-buffer grace. The server already does this
     /// outside the lock, so a request served from there only sleeps the
     /// residual; the re-check keeps the store safe for direct callers.
@@ -493,9 +580,21 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
 
     /// The id of a staged rule with this exact entry and redirect resolution,
     /// or of a published rule that is not staged for removal.
-    fn duplicate_of(&self, entry: &FsRuleEntry, redirects: &[(u32, u32)]) -> Option<u32> {
-        let same =
-            |rule: &StagedRule| rule.entry == *entry && same_redirects(&rule.redirects, redirects);
+    fn duplicate_of(
+        &self,
+        entry: &FsRuleEntry,
+        redirects: &[(u32, u32)],
+        pending_redirects: &[u32],
+    ) -> Option<u32> {
+        let same = |rule: &StagedRule| {
+            rule.entry == *entry
+                && same_redirects(
+                    &rule.redirects,
+                    redirects,
+                    &rule.pending_redirects,
+                    pending_redirects,
+                )
+        };
         self.staged
             .iter()
             .find(|rule| same(rule))
@@ -509,10 +608,21 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
     }
 }
 
-/// Order-insensitive equality: two rules that redirect the same ids to the
-/// same interfaces carry the same action set, whatever the JSON order was.
-fn same_redirects(left: &[(u32, u32)], right: &[(u32, u32)]) -> bool {
-    left.len() == right.len() && left.iter().all(|entry| right.contains(entry))
+/// Order-insensitive equality: two rules that resolve the same ids the same
+/// way carry the same action set, whatever the JSON order was.
+fn same_redirects(
+    left: &[(u32, u32)],
+    right: &[(u32, u32)],
+    left_pending: &[u32],
+    right_pending: &[u32],
+) -> bool {
+    let pairs = |one: &[(u32, u32)], other: &[(u32, u32)]| {
+        one.len() == other.len() && one.iter().all(|entry| other.contains(entry))
+    };
+    let ids = |one: &[u32], other: &[u32]| {
+        one.len() == other.len() && one.iter().all(|id| other.contains(id))
+    };
+    pairs(left, right) && ids(left_pending, right_pending)
 }
 
 #[cfg(test)]

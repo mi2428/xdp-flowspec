@@ -2,7 +2,9 @@ use flowspec_common::fib::component_value;
 use flowspec_common::proto::{ActionJson, ComponentJson, Op, RuleJson};
 
 use super::*;
-use crate::test_support::{bitmask, discard, numeric, pairs, prefix, prefix_rule, redirect, rule};
+use crate::test_support::{
+    bitmask, discard, numeric, pairs, prefix, prefix_rule, redirect, redirect_unresolved, rule,
+};
 
 fn entry_of(rule: &RuleJson) -> PreparedRule {
     prepare_rule(rule).unwrap()
@@ -114,6 +116,24 @@ fn redirects_of_one_rule_share_the_redir_map() {
     assert_eq!(prepared.entry.action_count, 2);
     assert_eq!(prepared.entry.actions[0].redirect_id, 7);
     assert_eq!(prepared.entry.actions[1].redirect_id, 8);
+}
+
+#[test]
+fn a_redirect_without_ifindex_is_pending_for_the_route_target_table() {
+    let mut unresolved = prefix_rule("192.0.2.0", 24, 25);
+    unresolved.actions = vec![redirect_unresolved(7)];
+    let prepared = entry_of(&unresolved);
+    assert!(prepared.redirects.is_empty());
+    assert_eq!(prepared.pending_redirects, vec![7]);
+    assert_eq!(prepared.entry.actions[0].redirect_id, 7);
+
+    // an explicit pair is authoritative: a pending entry for the same id
+    // would never be consulted, so it is dropped
+    let mut mixed = prefix_rule("192.0.2.0", 24, 25);
+    mixed.actions = vec![redirect_unresolved(7), redirect(7, 5)];
+    let prepared = entry_of(&mixed);
+    assert_eq!(prepared.redirects, vec![(7, 5)]);
+    assert!(prepared.pending_redirects.is_empty());
 }
 
 #[test]
@@ -429,15 +449,19 @@ fn rejects_conflicting_redirect_resolutions() {
 }
 
 #[test]
-fn rejects_a_redirect_without_an_ifindex() {
+fn rejects_a_redirect_without_an_id() {
     let mut bad = prefix_rule("192.0.2.0", 24, 25);
     bad.actions = vec![ActionJson {
         kind: "redirect".to_owned(),
-        redirect_id: Some(7),
+        redirect_id: None,
+        ifindex: Some(5),
         ..discard()
     }];
     let err = prepare_rule(&bad).unwrap_err();
-    assert!(err.to_string().contains("redirect needs ifindex"), "{err}");
+    assert!(
+        err.to_string().contains("redirect needs redirect_id"),
+        "{err}"
+    );
 }
 
 #[test]

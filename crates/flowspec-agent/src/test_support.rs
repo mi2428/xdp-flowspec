@@ -94,6 +94,15 @@ pub(crate) fn redirect(redirect_id: u32, ifindex: u32) -> ActionJson {
     }
 }
 
+pub(crate) fn redirect_unresolved(redirect_id: u32) -> ActionJson {
+    ActionJson {
+        kind: "redirect".to_owned(),
+        redirect_id: Some(redirect_id),
+        ifindex: None,
+        ..discard()
+    }
+}
+
 pub(crate) fn rule(components: Vec<ComponentJson>) -> RuleJson {
     RuleJson {
         components,

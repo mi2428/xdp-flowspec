@@ -5,7 +5,10 @@ use flowspec_common::proto::{Op, RuleJson};
 
 use super::*;
 use crate::convert::prepare_rule;
-use crate::test_support::{numeric, prefix_rule, redirect, rule, FakeFib, Faults, ManualClock};
+use crate::redirect_table::RedirectTable;
+use crate::test_support::{
+    numeric, prefix_rule, redirect, redirect_unresolved, rule, FakeFib, Faults, ManualClock,
+};
 
 fn store() -> RuleStore<FakeFib, ManualClock> {
     RuleStore::new(FakeFib::default(), ManualClock::new())
@@ -418,6 +421,127 @@ async fn add_rule_accepts_a_rule_that_differs_only_in_its_redirect_ifindex() {
 
     let readded = store.add_rule(&redirect_rule("192.0.2.0", 24, 25, 5, 3));
     assert!(readded.is_ok(), "{readded:?}");
+}
+
+fn unresolved_redirect_rule(addr: &str, prefix_len: u8, port: u64, id: u32) -> RuleJson {
+    let mut rule = prefix_rule(addr, prefix_len, port);
+    rule.actions = vec![redirect_unresolved(id)];
+    rule
+}
+
+#[tokio::test]
+async fn a_table_entry_resolves_a_redirect_without_ifindex_at_commit() {
+    let mut store = store();
+    store.set_redirect_table(
+        RedirectTable::parse(r#"[{"target-as2":{"asn":65000,"local":42},"ifindex":5}]"#).unwrap(),
+    );
+    let rule_id = store
+        .add_rule(&unresolved_redirect_rule("192.0.2.0", 24, 25, 42))
+        .unwrap();
+
+    assert_eq!(store.commit().await.unwrap(), 1);
+    assert_eq!(store.backend.redirects, vec![(42, 5)]);
+    let (rules, _) = store.dump();
+    let dumped = rules
+        .iter()
+        .find(|dumped| dumped.rule_id == rule_id)
+        .expect("the resolved rule is published");
+    assert_eq!(dumped.rule.actions[0].redirect_id, Some(42));
+    assert_eq!(dumped.rule.actions[0].ifindex, Some(5));
+}
+
+#[tokio::test]
+async fn a_redirect_without_a_table_entry_skips_its_rule_until_the_table_covers_it() {
+    let mut store = store();
+    let rule_id = store
+        .add_rule(&unresolved_redirect_rule("192.0.2.0", 24, 25, 42))
+        .unwrap();
+
+    // today's behaviour for an unresolvable redirect: the rule is not
+    // published and the REDIR map is not touched; it stays staged so a later
+    // commit picks it up once the table lists the target
+    assert_eq!(store.commit().await.unwrap(), 0);
+    assert!(store.dump().0.is_empty());
+    assert!(store.backend.redirects.is_empty());
+    assert_eq!(staged_ids(&store), vec![rule_id]);
+
+    store.set_redirect_table(
+        RedirectTable::parse(r#"[{"target-as2":{"asn":65000,"local":42},"ifindex":5}]"#).unwrap(),
+    );
+    assert_eq!(store.commit().await.unwrap(), 1);
+    assert_eq!(store.backend.redirects, vec![(42, 5)]);
+}
+
+#[tokio::test]
+async fn an_explicit_redirect_ifindex_publishes_without_a_table() {
+    let mut store = store();
+    store
+        .add_rule(&redirect_rule("192.0.2.0", 24, 25, 7, 3))
+        .unwrap();
+
+    assert_eq!(store.commit().await.unwrap(), 1);
+    assert_eq!(store.backend.redirects, vec![(7, 3)]);
+}
+
+#[tokio::test]
+async fn a_table_resolved_id_conflicting_with_an_explicit_pair_fails_the_commit() {
+    let mut store = store();
+    store.set_redirect_table(
+        RedirectTable::parse(r#"[{"target-as2":{"asn":65000,"local":42},"ifindex":6}]"#).unwrap(),
+    );
+    store
+        .add_rule(&redirect_rule("10.0.2.0", 24, 25, 42, 5))
+        .unwrap();
+    store
+        .add_rule(&unresolved_redirect_rule("10.0.3.0", 24, 25, 42))
+        .unwrap();
+
+    let err = store.commit().await.unwrap_err();
+    assert_eq!(err.code(), "invalid_rule");
+    assert!(err.to_string().contains("resolves to both"), "{err}");
+    // the failed commit published nothing and kept both rules staged
+    assert!(store.dump().0.is_empty());
+}
+
+#[tokio::test]
+async fn a_malformed_table_file_keeps_the_previous_table_at_commit() {
+    let path = std::env::temp_dir().join(format!(
+        "flowspec-agent-store-redirect-table-{}.json",
+        std::process::id()
+    ));
+    std::fs::write(
+        &path,
+        r#"[{"target-as2":{"asn":65000,"local":42},"ifindex":5}]"#,
+    )
+    .unwrap();
+    let mut store = store();
+    store.use_redirect_table(path.clone(), RedirectTable::load(&path).unwrap());
+    store
+        .add_rule(&unresolved_redirect_rule("192.0.2.0", 24, 25, 42))
+        .unwrap();
+    store
+        .add_rule(&unresolved_redirect_rule("198.51.100.0", 24, 25, 43))
+        .unwrap();
+    assert_eq!(store.commit().await.unwrap(), 1);
+
+    // a broken edit keeps the previous table in effect: 43 stays unlisted
+    // and skipped while 42 keeps its entry and republishes unchanged
+    std::fs::write(&path, "{not json").unwrap();
+    assert_eq!(store.commit().await.unwrap(), 1);
+    assert_eq!(store.backend.redirects, vec![(42, 5)]);
+    assert_eq!(store.dump().0.len(), 1);
+
+    // the fixed file is picked up at the next commit without a restart
+    std::fs::write(
+        &path,
+        r#"[{"target-as2":{"asn":65000,"local":42},"ifindex":5},{"target-as4":{"asn":4200000000,"local":43},"ifindex":6}]"#,
+    )
+    .unwrap();
+    assert_eq!(store.commit().await.unwrap(), 2);
+    assert_eq!(store.dump().0.len(), 2);
+    assert_eq!(store.backend.redirects, vec![(42, 5), (43, 6)]);
+
+    let _ = std::fs::remove_file(&path);
 }
 
 fn staged_ids(store: &RuleStore<FakeFib, ManualClock>) -> Vec<u32> {
