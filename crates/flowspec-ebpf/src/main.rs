@@ -5,6 +5,7 @@ mod engine;
 mod maps;
 mod packet;
 mod parse;
+mod probe;
 
 use aya_ebpf::{
     bindings::{xdp_action, TC_ACT_OK, TC_ACT_SHOT},

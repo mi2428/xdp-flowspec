@@ -11,7 +11,7 @@ use flowspec_common::fib::{CHUNK_COUNT, MAP_CHUNKS_TC, MAP_CHUNKS_XDP};
 
 use crate::args::XdpModeChoice;
 
-static EBPF_ELF: &[u8] = aya::include_bytes_aligned!(env!("FLOWSPEC_EBPF_ELF"));
+pub(crate) static EBPF_ELF: &[u8] = aya::include_bytes_aligned!(env!("FLOWSPEC_EBPF_ELF"));
 
 pub(crate) const XDP_PROGRAM: &str = "flowspec_xdp";
 pub(crate) const TC_PROGRAM: &str = "flowspec_tc";

@@ -4,6 +4,7 @@ mod backend;
 mod convert;
 mod dump;
 mod loader;
+mod probe;
 mod server;
 mod store;
 
@@ -24,6 +25,12 @@ use crate::store::{RuleStore, SystemClock};
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    if let Some(name) = std::env::var("FLOWSPEC_PROBE")
+        .ok()
+        .filter(|name| !name.is_empty())
+    {
+        std::process::exit(probe::run(&name));
+    }
     let raw: Vec<_> = std::env::args_os().skip(1).collect();
     if raw
         .iter()

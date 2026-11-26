@@ -88,6 +88,7 @@ done
 
 install -m 0755 "$here/init.sh" "$stage/init"
 install -m 0755 "$here/qa-run.sh" "$stage/app/qa-run.sh"
+install -m 0755 "$here/probe-run.sh" "$stage/app/probe-run.sh"
 install -m 0644 "$here/qa-scenarios.sh" "$stage/app/qa-scenarios.sh"
 
 mkdir -p "$out"

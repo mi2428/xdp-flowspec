@@ -127,22 +127,46 @@ pub fn begin<P: PktIo>(io: &P) -> bool {
 // 1M-insn limit at 5 slots; bpf_loop re-walks a state-writing callback per
 // iteration and hit it at 64).
 pub fn chunk<P: PktIo>(io: &P, chunk_index: u32) -> Exit {
+    let base = chunk_index * RULES_PER_CHUNK as u32;
+    if scan_span::<P, RULES_PER_CHUNK>(io, base) && chunk_index + 1 < CHUNK_COUNT as u32 {
+        Exit::Tail(chunk_index + 1)
+    } else {
+        Exit::Done
+    }
+}
+
+/// Probe-only entry point: walks `N` rules from the first slot with the same
+/// per-rule body the shipped chunk uses, and never tail calls. The probe
+/// programs are load-only, so this exists purely so the verifier measures a
+/// chunk width other than RULES_PER_CHUNK; production verdicts always come
+/// through [`chunk`].
+pub fn probe_scan<P: PktIo, const N: usize>(io: &P) {
+    let _ = scan_span::<P, N>(io, 0);
+}
+
+// The shared per-rule scan behind [`chunk`] and [`probe_scan`]. `N` is a
+// compile-time width: each probe program instantiates its own bounded walk
+// (the shipped chunk passes RULES_PER_CHUNK), so a probe never turns the
+// loop bound into a runtime scalar the verifier cannot range.
+//
+// Returns whether the scan may continue: false when the scratch is missing
+// (the chain was entered out of order) or a rule already stopped the scan.
+fn scan_span<P: PktIo, const N: usize>(io: &P, base: u32) -> bool {
     let Some(mut state) = read_state() else {
         // The entry always initializes the scratch; a missing state means
         // the chain was entered out of order, and the packet passes.
-        return Exit::Done;
+        return false;
     };
     if state.stop != Stop::Keep {
         // A previous chunk stopped the scan: the scratch holds the verdict.
-        return Exit::Done;
+        return false;
     }
     let rules = rules_for_generation(state.generation);
-    let base = chunk_index * RULES_PER_CHUNK as u32;
     // Branch-light per-rule steps: rule_matches() returns false for
     // disabled/empty slots, so every slot is evaluated unconditionally (no
     // data-dependent break per slot), and each chunk program is verified
     // independently, so the per-chunk state space stays linear.
-    for k in 0..RULES_PER_CHUNK as u32 {
+    for k in 0..N as u32 {
         let rule_id = base + k;
         let entry = match rules.get(rule_id) {
             Some(entry) => entry,
@@ -172,11 +196,7 @@ pub fn chunk<P: PktIo>(io: &P, chunk_index: u32) -> Exit {
         }
     }
     write_state(&state);
-    if state.stop == Stop::Keep && chunk_index + 1 < CHUNK_COUNT as u32 {
-        Exit::Tail(chunk_index + 1)
-    } else {
-        Exit::Done
-    }
+    state.stop == Stop::Keep
 }
 
 // The final verdict from the scratch state: the global row is the no-match
