@@ -11,14 +11,22 @@ use crate::wire::*;
 use core::cmp::Ordering;
 
 // The data plane matches rules with a linear scan whose body must fit the
-// BPF verifier's 1M-instruction complexity budget. The walk cost also caps
-// the flattened component slots per rule (MAX_COMPONENTS in wire.rs): on
-// kernel 7.2.11 the 16-slot walk exceeded the budget even with MAX_RULES=2.
-// Scaling path (chunking, a prefilter, or tail-call chains) is future work.
-/// Maximum rule entries the data plane stores at once. The value is set by
-/// the eBPF verifier's 1M-instruction budget for the linear match scan, not
-/// by the RFC; see the comment above.
-pub const MAX_RULES: usize = 2;
+// BPF verifier's 1M-instruction complexity budget. That budget caps the
+// flattened component slots per rule (MAX_COMPONENTS in wire.rs): on
+// kernel 7.2.11 a 16-slot walk exceeded the budget even with two rules.
+// The rule COUNT scales through the chunked tail-call chain below: each
+// chunk program is verified independently, so the budget no longer caps it.
+/// Maximum rule entries the data plane stores at once. The scan walks the
+/// ACTIVE rule array through a chunked tail-call chain whose chunk programs
+/// are verified independently (~2k processed instructions per 2-rule chunk),
+/// so the count scales with the map size instead of the verifier budget.
+pub const MAX_RULES: usize = 64;
+/// Rules scanned per chunk program in the tail-call chain. A chunk's whole
+/// scan stays far below the 1M-instruction budget that the single-program
+/// bounded loop exhausted at 5 slots.
+pub const RULES_PER_CHUNK: usize = 2;
+/// Number of chunk programs in the tail-call chain per hook.
+pub const CHUNK_COUNT: usize = MAX_RULES / RULES_PER_CHUNK;
 /// Maximum actions per rule ([`FsActionSpec`] slots); one more action fails
 /// installation with [`FibError::TooManyActions`].
 pub const MAX_ACTIONS: usize = 4;
@@ -37,6 +45,13 @@ pub const MAP_STATS: &str = "STATS";
 pub const MAP_TOKENS: &str = "TOKENS";
 /// Name of the pinned redirect-target map (REDIR map key -> ifindex).
 pub const MAP_REDIR: &str = "REDIR";
+/// Name of the per-CPU scratch carrying one packet's parse result and scan
+/// state across the chunk chain.
+pub const MAP_STATE: &str = "STATE";
+/// Name of the XDP chunk program array.
+pub const MAP_CHUNKS_XDP: &str = "CHUNKS_XDP";
+/// Name of the TC chunk program array.
+pub const MAP_CHUNKS_TC: &str = "CHUNKS_TC";
 
 /// [`FsActionSpec::kind`] for "no action".
 pub const ACTION_NONE: u8 = 0;
@@ -508,7 +523,8 @@ mod tests {
         assert_eq!(core::mem::size_of::<FsActionSpec>(), 20);
         assert!(core::mem::size_of::<FsRuleEntry>() <= 4096);
         assert_eq!(MAX_COMPONENTS, 4);
-        assert_eq!(MAX_RULES, 2);
+        assert_eq!(MAX_RULES, 64);
+        assert_eq!(CHUNK_COUNT * RULES_PER_CHUNK, MAX_RULES);
     }
 
     #[test]
@@ -519,6 +535,9 @@ mod tests {
         assert_eq!(MAP_STATS, "STATS");
         assert_eq!(MAP_TOKENS, "TOKENS");
         assert_eq!(MAP_REDIR, "REDIR");
+        assert_eq!(MAP_STATE, "STATE");
+        assert_eq!(MAP_CHUNKS_XDP, "CHUNKS_XDP");
+        assert_eq!(MAP_CHUNKS_TC, "CHUNKS_TC");
     }
 
     // Conversion: pairs flatten into same-typ runs terminated by OP_END.

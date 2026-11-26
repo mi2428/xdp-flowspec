@@ -399,8 +399,21 @@ async fn a_full_table_withdraws_the_old_rule_then_commits_the_replacement() {
             .await
             .expect("the table has room"),
         2,
-        "another client fills the last slot"
+        "another client adds a second rule"
     );
+    // The remaining slots fill with distinct prefixes: the table holds
+    // MAX_RULES rules, so the reconciler's replacement cannot install
+    // before its own old rule is withdrawn.
+    for i in 0..(MAX_RULES - 2) {
+        let addr = format!("192.0.2.{i}");
+        client
+            .add_rule(rule_of(&path(
+                vec![prefix_rule(1, &addr, 32, 0)],
+                Vec::new(),
+            )))
+            .await
+            .expect("the table has room");
+    }
     agent.requests().await;
 
     reconciler
@@ -424,7 +437,7 @@ async fn a_full_table_withdraws_the_old_rule_then_commits_the_replacement() {
     assert!(is_add_rule(&replacement[2]), "{:?}", replacement[2]);
     assert_eq!(agent.unstaged_publishes(), 0);
     let published = agent.published().await;
-    assert_eq!(published.len(), 2);
+    assert_eq!(published.len(), MAX_RULES);
     assert!(
         published
             .iter()
