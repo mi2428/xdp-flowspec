@@ -52,7 +52,7 @@ The programs are never recompiled or reloaded while rules change; on commit, the
 | `flowspec-agent` | Tokio daemon: embeds the eBPF ELF, attaches XDP (ingress) and TC (egress), serves newline-delimited JSON over a unix socket, and publishes rule sets with atomic double-buffer swaps. |
 | `flowspecctl` | CLI client for the agent's control socket. |
 | `flowspec-gobgp` | GoBGP v4 gRPC integration: `flowspec-gobgpd` reconciles the agent's rule set from gobgpd's FlowSpec table; `flowspec-gobgp-inject` pushes a FlowSpec route into gobgpd. |
-| `flowspec-qa` | Traffic generator and receiver used by the QA VM: paced UDP plus raw senders for optioned IPv4, ICMP, TCP flags, fragment pairs, and full IPv6 datagrams. |
+| `flowspec-qa` | Traffic generator and receiver used by the QA VM: paced UDP plus raw senders for optioned IPv4, ICMP, TCP flags, fragment pairs, full IPv6 datagrams, and forged QinQ/MPLS/PPPoE Ethernet frames. |
 | `flowspec-metrics` | Prometheus exporter: polls the agent's control socket and serves the data plane counters as text. |
 
 ## Build
@@ -158,7 +158,8 @@ Further boundaries, each rooted in the bounds above or in the BGP-speaker split 
 > Packets the parser does not model — three or more VLAN tags, MPLS multicast (0x8848) and multi-label stacks, PPPoE discovery (0x8863), non-IP MPLS payloads (for example a pseudowire control word), and non-IP PPP protocols — pass unfiltered: the data plane cannot classify them, so they bypass FlowSpec policy rather than being dropped.
 
 > [!WARNING]
-> Rate limiting is a per-CPU token bucket with a 64 KiB minimum burst and whole-second refill granularity; on an N-CPU box the aggregate rate can reach N times the configured value.
+> Rate limiting is a per-CPU token bucket; refill is fractional (each packet credits `floor(elapsed_ns * rate / 1e9)` tokens, so a rule polices at its configured rate instead of in whole-second steps), the minimum burst is one 1500-octet frame (or one second of the rate when that is larger), and on an N-CPU box the aggregate rate can reach N times the configured value.
+> The supported ceiling is 18,446,744,073 B/s (about 147.6 Gbit/s); a rate above it is policed as the ceiling.
 > Per-flow or globally serialized policing needs map state the verifier budget does not cover, and sub-1.0 B/s rates decode to "discard" on the data plane and are rejected at install.
 
 - **Sampling increments a counter** per matching packet (RFC 8955 §9 counting); packet mirroring or flow export is not implemented.
@@ -203,7 +204,7 @@ bash qa/vm.sh
 ```
 
 This builds release binaries, packs a custom initramfs, and boots a `qemu-system-aarch64` VM (KVM when available, TCG otherwise; `KERNEL=...` overrides the kernel, `QA_TIMEOUT=...` the timeout).
-The agent runs as root on a veth topology whose peer sits in a separate network namespace, so traffic actually crosses the hooked interface, and the scenario driver exercises every RFC 8955 and RFC 8956 match type and action over the wire — one scenario per behavior, S3 through S35 (S32 fills all 16,384 slots and checks per-rule stats isolation across the 16-tier walk, S33 checks that the 16,385th add is refused with `rule_table_full`, S34 derives the sustained walked rate from the sample counter over a fixed 5-second window, S35 pins the cross-tier stop carry).
+The agent runs as root on a veth topology whose peer sits in a separate network namespace, so traffic actually crosses the hooked interface, and the scenario driver exercises every RFC 8955 and RFC 8956 match type and action over the wire — one scenario per behavior, S3 through S41 plus S43 (S32 fills all 16,384 slots and checks per-rule stats isolation across the 16-tier walk, S33 checks that the 16,385th add is refused with `rule_table_full`, S34 derives the sustained walked rate from the sample counter over a fixed 5-second window, S35 pins the cross-tier stop carry, S40 drives the QinQ/MPLS/PPPoE parser coverage with forged L2 frames, S41 pins the counter and token-bucket migration across a slot shift, S43 the reduced one-frame burst floor).
 Each scenario's premise and its RFC reference are documented next to its implementation in [`qa/qa-scenarios.sh`](qa/qa-scenarios.sh).
 
 The harness prints one `SCENARIO <name> PASS/FAIL` line per scenario and a final `QA_RESULT pass=N fail=M`; the guest's ELF identity (`FLOWSPEC_ELF_MD5`) must match the host build or the round fails even when every scenario passes.
