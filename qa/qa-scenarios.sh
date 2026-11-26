@@ -1372,7 +1372,12 @@ scenario_s34() {
     recv_in_netns --port 18383 --timeout 5 --expect 1000000 >/tmp/s34-recv.log 2>&1 &
     recv_pid=$!
     sleep 1
-    send_flow --port 18383 --count 40000 --pps 1000000 >/tmp/s34-send.log 2>&1
+    # Offer far above what the walk sustains for the whole window: the qdisc
+    # then drops what the walk cannot take, so the delivered count over the
+    # window measures the walk rate instead of the sender's burst being
+    # absorbed by socket buffers (a 40,000-packet burst fits the buffers and
+    # reported the offered rate, not the walk rate).
+    send_flow --port 18383 --count 500000 --pps 100000 >/tmp/s34-send.log 2>&1
     # The expectation deliberately exceeds what the walk sustains, so the
     # receiver runs its full window and reports the delivered count at exit.
     wait "$recv_pid" 2>/dev/null || true
