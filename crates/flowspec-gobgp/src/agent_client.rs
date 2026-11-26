@@ -11,13 +11,19 @@ use tokio::net::UnixStream;
 
 const UNKNOWN_RULE: &str = "unknown_rule";
 const RULE_TABLE_FULL: &str = "rule_table_full";
+const INVALID_RULE: &str = "invalid_rule";
+/// The agent answers a rule it already holds with `invalid_rule`, the code a
+/// malformed rule also gets; this message fragment is the only discriminator.
+const DUPLICATE_MESSAGE: &str = "duplicates rule";
 
-/// Result of a committed add whose caller can recover from a full table (a
-/// replacement frees a slot and retries).
+/// Result of an add whose caller can recover: a replacement frees a slot a
+/// full table refused, and a rule the agent already holds as staged only needs
+/// to be published.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AddOutcome {
     Installed(u32),
     TableFull,
+    Duplicate,
 }
 
 pub struct AgentClient {
@@ -55,20 +61,37 @@ impl AgentClient {
     }
 
     pub async fn add_rule(&self, rule: RuleJson) -> Result<u32> {
-        match self.try_add_rule(rule).await? {
+        match self.add(rule, true).await? {
             AddOutcome::Installed(rule_id) => Ok(rule_id),
             AddOutcome::TableFull => {
                 bail!("the agent rejected the rule: {RULE_TABLE_FULL} (the rule table is full)")
             }
+            AddOutcome::Duplicate => {
+                bail!("the agent already holds the rule as staged or published")
+            }
         }
     }
 
-    /// A committed add that reports a full rule table as a distinct outcome,
-    /// so a replacement can withdraw the old rule instead of failing forever.
-    pub async fn try_add_rule(&self, rule: RuleJson) -> Result<AddOutcome> {
-        let response = self
-            .request(&Request::AddRule { rule, commit: true })
-            .await?;
+    /// Stage a rule without publishing it, so a batch of changes lands with
+    /// one [`Self::commit`]. A full rule table and a rule the agent already
+    /// holds are distinct outcomes: the first needs a slot freed, the second
+    /// only needs the staging set published.
+    pub async fn stage_add_rule(&self, rule: RuleJson) -> Result<AddOutcome> {
+        self.add(rule, false).await
+    }
+
+    /// Publish every staged change — this client's and any other control
+    /// client's, because the agent holds one staging set.
+    pub async fn commit(&self) -> Result<()> {
+        let response = self.request(&Request::Commit).await?;
+        if response.ok {
+            return Ok(());
+        }
+        bail!("the agent refused to commit: {}", describe(&response))
+    }
+
+    async fn add(&self, rule: RuleJson, commit: bool) -> Result<AddOutcome> {
+        let response = self.request(&Request::AddRule { rule, commit }).await?;
         if response.ok {
             let rule_id = response
                 .rule_id
@@ -77,6 +100,14 @@ impl AgentClient {
         }
         if response.error.as_deref() == Some(RULE_TABLE_FULL) {
             return Ok(AddOutcome::TableFull);
+        }
+        if response.error.as_deref() == Some(INVALID_RULE)
+            && response
+                .message
+                .as_deref()
+                .is_some_and(|message| message.contains(DUPLICATE_MESSAGE))
+        {
+            return Ok(AddOutcome::Duplicate);
         }
         bail!("the agent rejected the rule: {}", describe(&response))
     }
@@ -169,6 +200,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stage_add_rule_sends_an_uncommitted_add_and_returns_the_rule_id() {
+        let path = socket_path();
+        let server = serve_once(&path, "{\"ok\":true,\"rule_id\":4}\n");
+
+        let outcome = AgentClient::new(&path)
+            .stage_add_rule(rule())
+            .await
+            .expect("the agent stages the rule");
+
+        let request = server.await.expect("the server task completes");
+        std::fs::remove_file(&path).ok();
+        assert_eq!(outcome, AddOutcome::Installed(4));
+        let request: Request = serde_json::from_str(request.trim_end()).expect("a JSON request");
+        assert_eq!(
+            request,
+            Request::AddRule {
+                rule: rule(),
+                commit: false,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn commit_publishes_once_with_a_standalone_request() {
+        let path = socket_path();
+        let server = serve_once(&path, "{\"ok\":true}\n");
+
+        AgentClient::new(&path)
+            .commit()
+            .await
+            .expect("the agent publishes the staged set");
+
+        let request = server.await.expect("the server task completes");
+        std::fs::remove_file(&path).ok();
+        let request: Request = serde_json::from_str(request.trim_end()).expect("a JSON request");
+        assert_eq!(request, Request::Commit);
+    }
+
+    #[tokio::test]
+    async fn a_rejected_commit_surfaces_the_agent_error() {
+        let path = socket_path();
+        let server = serve_once(
+            &path,
+            "{\"ok\":false,\"error\":\"commit_failed\",\"message\":\"the rule buffer write failed\"}\n",
+        );
+
+        let err = AgentClient::new(&path)
+            .commit()
+            .await
+            .expect_err("a refused commit is an error");
+
+        server.await.expect("the server task completes");
+        std::fs::remove_file(&path).ok();
+        assert!(
+            err.to_string()
+                .contains("commit_failed: the rule buffer write failed"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
     async fn add_rule_sends_a_committed_add_and_returns_the_rule_id() {
         let path = socket_path();
         let server = serve_once(&path, "{\"ok\":true,\"rule_id\":3}\n");
@@ -217,6 +309,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_already_staged_rule_is_reported_as_a_duplicate() {
+        let path = socket_path();
+        let server = serve_once(
+            &path,
+            "{\"ok\":false,\"error\":\"invalid_rule\",\"message\":\"the rule duplicates rule 1 (same family, components and actions)\"}\n",
+        );
+
+        let outcome = AgentClient::new(&path)
+            .stage_add_rule(rule())
+            .await
+            .expect("a rule the agent already holds is a recoverable outcome");
+
+        server.await.expect("the server task completes");
+        std::fs::remove_file(&path).ok();
+        assert_eq!(outcome, AddOutcome::Duplicate);
+    }
+
+    #[tokio::test]
     async fn a_rejected_rule_surfaces_the_agent_error() {
         let path = socket_path();
         let server = serve_once(
@@ -245,7 +355,7 @@ mod tests {
         let path = socket_path();
         let server = serve_once(&path, full);
         let outcome = AgentClient::new(&path)
-            .try_add_rule(rule())
+            .stage_add_rule(rule())
             .await
             .expect("a full table is a recoverable outcome");
         assert_eq!(outcome, AddOutcome::TableFull);

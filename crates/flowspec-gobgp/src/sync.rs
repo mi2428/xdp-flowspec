@@ -8,13 +8,29 @@
 //! not against its own send history: an agent restart or an operator flush
 //! therefore re-installs the snapshot instead of silently enforcing nothing.
 //!
-//! A replacement never stages a deletion. The agent's staging set is shared by
-//! every control client and a commit publishes it wholesale, so the new rule
-//! is committed FIRST and the old one withdrawn with its own committed flip:
-//! any commit landing in between still publishes a set that enforces the
-//! advertised rule. Only a full table reverses the order (withdraw, then
-//! install), and that withdrawal is committed too, so no staged deletion can
-//! outlive the adapter.
+//! One poll is one publication. Every change the cycle makes is staged
+//! (`commit: false`) and lands with a single standalone commit at the end,
+//! instead of the per-rule commit that made reconciling a full table pay one
+//! flip per rule. Staging keeps the order a concurrent commit stays safe under:
+//! a replacement stages the new rule BEFORE it stages the old rule's removal,
+//! so a commit landing in between still publishes a set that enforces an
+//! advertised rule.
+//!
+//! A full table is the one case that needs the opposite order: the staging set
+//! cannot hold both rules, so the old rule's removal is staged first, which
+//! frees the slot its replacement needs. Both land in the same commit, so that
+//! gap stays inside one cycle instead of outliving the adapter.
+//!
+//! A cycle that never committed (a failed commit, or an adapter crash between
+//! staging and committing) leaves its rules staged in the agent, where a dump
+//! cannot show them: re-staging one is rejected as a duplicate. The adapter
+//! answers that rejection by publishing the staging set before it reconciles
+//! again, which is what makes the rules visible and adopts them.
+//!
+//! A commit that fails leaves the cycle's changes staged in the agent (the
+//! agent either publishes the set or leaves it untouched). Re-staging a rule
+//! that is still staged would be rejected as a duplicate, so the next poll
+//! retries that commit before it reconciles anything else.
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
@@ -61,6 +77,15 @@ pub struct Reconciler {
     unsatisfied: HashMap<String, String>,
     /// Where redirect actions are applied; None refuses redirect rules.
     redirect_ifindex: Option<u32>,
+    /// A commit left changes staged: the next poll publishes them before it
+    /// stages anything new, because an add of an already-staged rule is
+    /// rejected as a duplicate.
+    pending_commit: bool,
+    /// The agent holds a rule this adapter staged in a cycle that never
+    /// committed (an adapter crash between staging and the commit). The
+    /// dump cannot show staged rules, so the next poll publishes the staging
+    /// set and reconciles against what that publication made visible.
+    orphaned_stage: bool,
 }
 
 impl Reconciler {
@@ -69,6 +94,8 @@ impl Reconciler {
             installed: HashMap::new(),
             unsatisfied: HashMap::new(),
             redirect_ifindex,
+            pending_commit: false,
+            orphaned_stage: false,
         }
     }
 
@@ -149,6 +176,11 @@ impl Reconciler {
     }
 
     pub async fn apply(&mut self, agent: &AgentClient, paths: &[api::Path], family: Family) {
+        if !self.publish_before_reconcile(agent).await {
+            return;
+        }
+        // whether this cycle staged a change that is not published yet
+        let mut staged = false;
         let mut actual = self.agent_state(agent).await;
         // the agent's view governs: entries whose (nlri, id) pair is gone
         // from the dump (restart, operator flush) are forgotten here, so the
@@ -158,7 +190,8 @@ impl Reconciler {
                 .get(hex)
                 .is_some_and(|state| state.publishes(entry.rule_id))
         });
-        self.withdraw_duplicates(agent, &mut actual).await;
+        self.withdraw_duplicates(agent, &mut actual, &mut staged)
+            .await;
         let mut seen = HashSet::new();
         // identities this poll reported (or tried to report) as unenforced
         let mut reported = HashSet::new();
@@ -188,7 +221,7 @@ impl Reconciler {
                 continue;
             }
             if path.is_withdraw {
-                self.withdraw(agent, &converted.nlri_hex).await;
+                self.withdraw(agent, &converted.nlri_hex, &mut staged).await;
                 continue;
             }
             // gobgpd can hold several paths for one NLRI (multi-path): they
@@ -204,7 +237,7 @@ impl Reconciler {
             let Some(state) = actual.get(&converted.nlri_hex) else {
                 // the agent holds nothing for this NLRI (fresh install, agent
                 // restart, operator flush): install from the snapshot
-                self.install(agent, converted).await;
+                self.install(agent, converted, &mut staged).await;
                 continue;
             };
             if state.family == converted.rule.family && state.actions == converted.rule.actions {
@@ -218,7 +251,7 @@ impl Reconciler {
                 continue;
             }
             let old_ids = state.all_ids();
-            self.replace(agent, converted, &old_ids).await;
+            self.replace(agent, converted, &old_ids, &mut staged).await;
         }
         let stale: Vec<String> = self
             .installed
@@ -227,34 +260,96 @@ impl Reconciler {
             .cloned()
             .collect();
         for key in stale {
-            self.withdraw(agent, &key).await;
+            self.withdraw(agent, &key, &mut staged).await;
         }
         // drop reasons for rules that left the snapshot, so a poison rule
         // that an operator fixed or withdrew stops being reported
         self.unsatisfied
             .retain(|key, _| seen.contains(key) || reported.contains(key));
+        if staged {
+            self.publish(agent, &mut staged).await;
+        }
+    }
+
+    /// Publish what an earlier cycle left staged: a commit that failed, or
+    /// rules this adapter staged in a cycle that crashed before its commit.
+    /// Returns false when the agent still refuses, and this poll then stages
+    /// nothing — every add would be rejected as a duplicate of a rule that is
+    /// already staged.
+    async fn publish_before_reconcile(&mut self, agent: &AgentClient) -> bool {
+        if !self.pending_commit && !self.orphaned_stage {
+            return true;
+        }
+        match agent.commit().await {
+            Ok(()) => {
+                self.pending_commit = false;
+                self.orphaned_stage = false;
+                tracing::info!("published the staged rules an earlier cycle left behind");
+                true
+            }
+            Err(err) => {
+                self.pending_commit = true;
+                tracing::error!(
+                    %err,
+                    "the agent still refuses to publish the staged rules; skipping this poll"
+                );
+                false
+            }
+        }
+    }
+
+    /// Publish the cycle's staged changes. A failure keeps them staged and
+    /// arms the next poll's retry: an abandoned staged add would be rejected
+    /// as a duplicate on every later install.
+    async fn publish(&mut self, agent: &AgentClient, staged: &mut bool) {
+        match agent.commit().await {
+            Ok(()) => {
+                *staged = false;
+                // a successful commit publishes the whole staging set, so the
+                // retry armed by an earlier failure is spent too
+                self.pending_commit = false;
+                self.orphaned_stage = false;
+            }
+            Err(err) => {
+                self.pending_commit = true;
+                tracing::error!(
+                    %err,
+                    "publishing the staged rules failed; the next poll retries the commit"
+                );
+            }
+        }
+    }
+
+    async fn publish_if_staged(&mut self, agent: &AgentClient, staged: &mut bool) {
+        if *staged {
+            self.publish(agent, staged).await;
+        }
     }
 
     /// An interrupted replacement leaves one NLRI published under two ids
     /// (the new rule committed, the old withdrawal not yet). Keep the newest
-    /// rule and withdraw the rest, so the capacity-limited shared table does
-    /// not fill with orphans.
+    /// rule and stage the rest for removal, so the capacity-limited shared
+    /// table does not fill with orphans.
     async fn withdraw_duplicates(
         &mut self,
         agent: &AgentClient,
         actual: &mut HashMap<String, AgentState>,
+        staged: &mut bool,
     ) {
         for (hex, state) in actual.iter_mut() {
             if state.duplicates.is_empty() {
                 continue;
             }
             for rule_id in std::mem::take(&mut state.duplicates) {
-                match agent.del_rule(rule_id, true).await {
-                    Ok(()) => tracing::info!(
-                        nlri_hex = %hex,
-                        rule_id,
-                        "withdrew a duplicate flowspec rule left by an interrupted replacement"
-                    ),
+                match agent.del_rule(rule_id, false).await {
+                    Ok(()) => {
+                        *staged = true;
+                        tracing::info!(
+                            nlri_hex = %hex,
+                            rule_id,
+                            "withdrew a duplicate flowspec rule left by an interrupted replacement"
+                        );
+                    }
                     Err(err) => tracing::warn!(
                         nlri_hex = %hex,
                         rule_id,
@@ -288,9 +383,22 @@ impl Reconciler {
         }
     }
 
-    async fn install(&mut self, agent: &AgentClient, converted: ConvertedRule) {
-        match agent.add_rule(converted.rule.clone()).await {
-            Ok(rule_id) => {
+    /// A duplicate rejection means the agent still holds the rule from a cycle
+    /// this adapter never committed (its own crash). Publishing the staging
+    /// set is the only way to see it: the next poll then adopts the rule from
+    /// the dump.
+    fn mark_orphaned_stage(&mut self, nlri_hex: &str) {
+        tracing::warn!(
+            nlri_hex = %nlri_hex,
+            "the agent already holds this rule as staged; publishing the staging set a crashed cycle left behind"
+        );
+        self.orphaned_stage = true;
+        self.mark_unsatisfied(nlri_hex, "staged by a cycle that never committed");
+    }
+
+    async fn install(&mut self, agent: &AgentClient, converted: ConvertedRule, staged: &mut bool) {
+        match agent.stage_add_rule(converted.rule.clone()).await {
+            Ok(AddOutcome::Installed(rule_id)) => {
                 tracing::info!(
                     nlri_hex = %converted.nlri_hex,
                     rule_id,
@@ -300,7 +408,21 @@ impl Reconciler {
                 self.installed
                     .insert(converted.nlri_hex.clone(), Installed { rule_id });
                 self.mark_satisfied(&converted.nlri_hex);
+                *staged = true;
             }
+            Ok(AddOutcome::TableFull) => {
+                // the per-rule commit published every rule that fit at the
+                // moment the table filled; publishing here keeps that
+                // recovery visible mid-cycle instead of holding the staged
+                // rules until the cycle's end
+                tracing::warn!(
+                    nlri_hex = %converted.nlri_hex,
+                    "the rule table is full; publishing the rules staged before it"
+                );
+                self.mark_unsatisfied(&converted.nlri_hex, "the rule table is full");
+                self.publish_if_staged(agent, staged).await;
+            }
+            Ok(AddOutcome::Duplicate) => self.mark_orphaned_stage(&converted.nlri_hex),
             Err(err) => {
                 tracing::warn!(
                     nlri_hex = %converted.nlri_hex,
@@ -312,54 +434,89 @@ impl Reconciler {
         }
     }
 
+    /// Stage a replacement the agent accepted, and keep it installed.
+    fn adopt(&mut self, converted: &ConvertedRule, rule_id: u32, staged: &mut bool) {
+        tracing::info!(
+            nlri_hex = %converted.nlri_hex,
+            rule_id,
+            actions = ?converted.actions,
+            "flowspec rule replaced"
+        );
+        self.installed
+            .insert(converted.nlri_hex.clone(), Installed { rule_id });
+        self.mark_satisfied(&converted.nlri_hex);
+        *staged = true;
+    }
+
+    /// Stage the removal of `old_ids` (all but `keep`).
+    async fn withdraw_ids(
+        &mut self,
+        agent: &AgentClient,
+        nlri_hex: &str,
+        old_ids: &[u32],
+        keep: Option<u32>,
+        staged: &mut bool,
+    ) {
+        for old_id in old_ids.iter().filter(|old_id| Some(**old_id) != keep) {
+            match agent.del_rule(*old_id, false).await {
+                Ok(()) => *staged = true,
+                Err(err) => tracing::warn!(
+                    nlri_hex = %nlri_hex,
+                    rule_id = %old_id,
+                    %err,
+                    "withdrawing the replaced flowspec rule failed; the next poll retries"
+                ),
+            }
+        }
+    }
+
     /// Replace the rule(s) the agent publishes for one NLRI with the
-    /// snapshot's rule. The new rule is committed first and the old ids are
-    /// withdrawn afterwards, so every intermediate published state still
-    /// enforces an advertised rule: a crash between the flips leaves the rule
-    /// installed twice, which the next poll collapses. Only a full table
-    /// needs the opposite order — the capacity-limited table cannot hold both
-    /// rules — and that withdrawal is committed as well.
-    async fn replace(&mut self, agent: &AgentClient, converted: ConvertedRule, old_ids: &[u32]) {
+    /// snapshot's rule. Both mutations are staged and land in the cycle's
+    /// single commit; the new rule is staged first so a commit landing in
+    /// between still publishes a set that enforces an advertised rule. Only a
+    /// full table needs the opposite order: the staging set cannot hold both
+    /// rules, so the removal goes first and frees the slot the replacement
+    /// needs.
+    async fn replace(
+        &mut self,
+        agent: &AgentClient,
+        converted: ConvertedRule,
+        old_ids: &[u32],
+        staged: &mut bool,
+    ) {
         let hex = converted.nlri_hex.clone();
-        match agent.try_add_rule(converted.rule.clone()).await {
+        match agent.stage_add_rule(converted.rule.clone()).await {
             Ok(AddOutcome::Installed(rule_id)) => {
-                tracing::info!(
-                    nlri_hex = %hex,
-                    rule_id,
-                    actions = ?converted.actions,
-                    "flowspec rule replaced"
-                );
-                self.installed.insert(hex.clone(), Installed { rule_id });
-                self.mark_satisfied(&hex);
-                for old_id in old_ids.iter().filter(|old_id| **old_id != rule_id) {
-                    if let Err(err) = agent.del_rule(*old_id, true).await {
-                        tracing::warn!(
-                            nlri_hex = %hex,
-                            rule_id = %old_id,
-                            %err,
-                            "withdrawing the replaced flowspec rule failed; the next poll retries"
-                        );
-                    }
-                }
+                self.adopt(&converted, rule_id, staged);
+                self.withdraw_ids(agent, &hex, old_ids, Some(rule_id), staged)
+                    .await;
             }
             Ok(AddOutcome::TableFull) => {
                 tracing::warn!(
                     nlri_hex = %hex,
                     "the rule table is full; withdrawing the old rule before installing its replacement"
                 );
-                for old_id in old_ids {
-                    if let Err(err) = agent.del_rule(*old_id, true).await {
+                self.withdraw_ids(agent, &hex, old_ids, None, staged).await;
+                self.installed.remove(&hex);
+                match agent.stage_add_rule(converted.rule.clone()).await {
+                    Ok(AddOutcome::Installed(rule_id)) => self.adopt(&converted, rule_id, staged),
+                    Ok(AddOutcome::TableFull) => {
+                        // the slot the removal freed did not take the
+                        // replacement (another client took it): publish the
+                        // removals so they cannot outlive the adapter as a
+                        // staged deletion of an advertised rule
                         tracing::warn!(
                             nlri_hex = %hex,
-                            rule_id = %old_id,
-                            %err,
-                            "withdrawing the old flowspec rule failed"
+                            "the rule table is still full; leaving the replacement unenforced"
                         );
+                        self.mark_unsatisfied(&hex, "the rule table is full");
+                        self.publish_if_staged(agent, staged).await;
                     }
+                    Ok(AddOutcome::Duplicate) => self.mark_orphaned_stage(&hex),
+                    Err(err) => self.mark_unsatisfied(&hex, &format!("{err}")),
                 }
-                self.installed.remove(&hex);
-                self.install(agent, converted).await;
             }
+            Ok(AddOutcome::Duplicate) => self.mark_orphaned_stage(&hex),
             Err(err) => {
                 tracing::warn!(
                     nlri_hex = %hex,
@@ -371,18 +528,19 @@ impl Reconciler {
         }
     }
 
-    /// Withdraw the rule installed for `nlri_hex`. The removal is committed
-    /// right away: a staged deletion would be invisible to the reconciler and
-    /// the next commit by any client would publish it.
-    async fn withdraw(&mut self, agent: &AgentClient, nlri_hex: &str) {
+    /// Stage the removal of the rule installed for `nlri_hex`; the cycle's
+    /// commit publishes it. A route gone from the snapshot is one any
+    /// client's commit may publish as a deletion, so staging it is safe.
+    async fn withdraw(&mut self, agent: &AgentClient, nlri_hex: &str, staged: &mut bool) {
         let Some(rule_id) = self.installed.get(nlri_hex).map(|entry| entry.rule_id) else {
             // the adapter never installed it (or the state was reset): the
             // agent's view governs, and an unknown id is a withdrawal already
             return;
         };
-        match agent.del_rule(rule_id, true).await {
+        match agent.del_rule(rule_id, false).await {
             Ok(()) => {
                 self.installed.remove(nlri_hex);
+                *staged = true;
                 tracing::info!(nlri_hex, rule_id, "flowspec rule withdrawn");
             }
             Err(err) => {
