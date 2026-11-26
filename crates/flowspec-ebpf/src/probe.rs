@@ -235,7 +235,7 @@ unsafe extern "C" fn contain_scan_cb(index: u64, _ctx: u64) -> u64 {
 /// bundle per bucket, and a count taken from the plan leaves the callback's
 /// counter unbounded. Measured on kernel 7.2.11, the per-bucket shape reaches
 /// the 1,000,000-instruction wall and the variable-count shape does the same,
-/// while this one verifies at 736,814 — the constant count plus the
+/// while this one verifies at 736,863 — the constant count plus the
 /// `planned` guard keeps the counter's range known, which is what the shipped
 /// walk's `bpf_loop(TIER_SLOTS, ..)` relies on too.
 #[unsafe(no_mangle)]
