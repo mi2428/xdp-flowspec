@@ -4,6 +4,7 @@ mod backend;
 mod convert;
 mod dump;
 mod loader;
+mod pins;
 mod probe;
 mod server;
 mod store;

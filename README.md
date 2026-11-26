@@ -167,7 +167,7 @@ Further boundaries, each rooted in the bounds above or in the BGP-speaker split 
 - **Staging is shared between control clients**: a `commit` publishes whatever is staged, whoever staged it.
   The adapter reconciles in batched cycles — it stages every change of a poll and lands them with one commit at the cycle's end, and a failed commit leaves the set staged for the next poll's retry.
   Point one adapter per family at one agent and let it own the staging; another client's commit can publish the adapter's staged work mid-cycle or after a failed cycle.
-- **Rule ids are u32 and never reused**; per-rule stats reset when a rule's entry changes, and the global row is cumulative since agent start.
+- **Rule ids are u32 and never reused**; per-rule stats reset when a rule's entry changes, and the global row is cumulative since the maps were pinned, so it survives an agent restart.
   A rule that shifts slots because a higher-precedence rule was installed loses its counters and token bucket (STATS/TOKENS are slot-indexed).
 - **A rule with an empty action list** (match-and-count) stops the evaluation scan for matching traffic, hiding lower-precedence rules; exact duplicates of a staged or published rule are rejected.
 - **Packets the parser does not model** pass unfiltered (see the caution above).
@@ -178,6 +178,17 @@ Further boundaries, each rooted in the bounds above or in the BGP-speaker split 
   The next agent start replaces the stale filter; see the Availability subsection.
 - **DSCP marking defers to the end of the packet's walk** (a `bpf_loop` callback cannot reach the packet context): when several marking rules match one packet, the last mark in evaluation order wins and only that rule's Marked counter advances (RFC 8955 §7.3 leaves interfering marks to the implementation); a dropped packet applies no mark, and a later dscp-match rule in the same table sees the packet's original TOS.
 - **Redirect ids cap at 16,384** (the REDIR map matches the rule table): the 16,385th distinct redirect target fails its commit while rule slots remain.
+
+### Availability
+
+The crash default is fail-open: a crashed agent stops enforcement and never drops traffic.
+The XDP hook and the TCX attachment (kernels ≥ 6.6) die with the process, so their filtering stops the moment the agent exits.
+On kernels without TCX, the TC egress filter survives the crash as a netlink attachment (see the boundary above); the next agent start detects it by its `flowspec_tc` name and replaces it before attaching.
+The detection cannot tell that filter's owner from a filter a second, still-running agent attached, cannot see filters attached under any other name, and cannot tell whether the stale filter carries a different program build.
+The FS-FIB maps (`RULES0`, `RULES1`, `ACTIVE`, `STATS`, `TOKENS`, `REDIR`) are pinned under `/sys/fs/bpf/flowspec`, so a restart reuses them and the previously published rule set keeps running unchanged until the next commit replaces it.
+Counters and token buckets survive the restart with their maps; the store's staged and published views do not, so control clients re-stage at their next poll.
+`/sys/fs/bpf` must be mounted as bpffs and the pin directory is created on start.
+After an upgrade whose map layout changed, the agent refuses to start over the incompatible pins instead of silently reusing them; removing `/sys/fs/bpf/flowspec` returns the system to a fresh boot.
 
 
 ## QA
