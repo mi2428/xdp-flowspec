@@ -80,6 +80,7 @@ flowspec-agent --iface eth0 --xdp-mode native --socket /tmp/flowspec.sock
 `--iface` is required.
 `--xdp-mode` takes `native` (driver XDP) or `generic` (SKB XDP, the default).
 `--socket` defaults to `/run/flowspec/agent.sock`, and `--log-level` takes a tracing filter (default `info`; `RUST_LOG` wins).
+`--redirect-table <FILE>` loads the operator's route-target redirect table (a JSON array of `{target-as2 | target-ipv4 | target-as4, ifindex}` entries; see the redirect boundary under Capacity and Boundaries), and a redirect action that names only its `redirect_id` resolves through it at commit.
 
 Rules are per address family: an IPv4 FlowSpec rule (RFC 8955) only ever sees IPv4 packets and an IPv6 rule (RFC 8956) only IPv6 packets, so the two families can share one table without interfering.
 
@@ -125,8 +126,9 @@ The adapter polls gobgpd's FlowSpec global table every `--poll-secs` (default 5)
 A learned action the adapter cannot represent (for example `traffic-rate-packets`, 0x800c) refuses the rule with an error instead of installing it actionless.
 
 > [!IMPORTANT]
-> A rule whose actions include a redirect installs only when the adapter also gets `--redirect-ifindex <N>`: redirect route targets carry no local interface, so the egress interface is an operator decision.
-> Without it, BGP-learned redirect rules are skipped with a warning and never reach the data plane.
+> A rule whose actions include a redirect needs an operator-chosen egress interface: redirect route targets carry no local interface.
+> The simple default is the adapter's `--redirect-ifindex <N>`, which maps every BGP-learned redirect target to one interface; without it, BGP-learned redirect rules are skipped with a warning and never reach the data plane.
+> For distinct egress interfaces per route target, give the agent `--redirect-table <FILE>` and submit redirects that carry only their `redirect_id` (see the redirect boundary under Capacity and Boundaries).
 
 `flowspec-gobgp-inject add` pushes one route into gobgpd's global table over the gRPC AddPath API, installing it in the agent too when `--agent` is given, and `flowspec-gobgp-inject list` prints the global table as NLRI hex plus actions JSON.
 
@@ -161,7 +163,7 @@ Further boundaries, each rooted in the bounds above or in the BGP-speaker split 
 
 - **Sampling increments a counter** per matching packet (RFC 8955 §9 counting); packet mirroring or flow export is not implemented.
 - **`traffic-rate-packets` (0x800c)** works through the JSON API; gobgpd's gRPC API has no variant for it, so BGP-learned 0x800c actions are refused by the adapter with an error instead of installing a rule without its intended action.
-- **VPN FlowSpec (SAFI 134, RD-framed NLRI)** is not implemented; the adapter speaks SAFI 133 (unicast).
+- **VPN FlowSpec (SAFI 134) stops at the codec and the gobgpd tooling**: the RD-framed NLRI (RFC 8955 §8, RD types 0/1/2) decodes and encodes in `flowspec-common`, and `flowspec-gobgp-inject --family vpnv4|vpnv6 list|add` lists and injects SAFI 134 paths (gobgpd v4 `ListPath`/`AddPath` both carry `VPNFlowSpecNLRI`), but `flowspec-gobgpd` still installs SAFI 133 only because the data plane has one global rule table with no RD/VRF dimension, so an installed VPN rule would apply to every matching packet regardless of VPN.
 - **RFC 8955 §6 validation** (originator / more-specific checks) is the BGP speaker's job; the adapter consumes already-validated Adj-RIB-In.
   Enable flowspec validation in gobgpd.
 - **Staging is shared between control clients**: a `commit` publishes whatever is staged, whoever staged it.
@@ -172,7 +174,10 @@ Further boundaries, each rooted in the bounds above or in the BGP-speaker split 
 - **A rule with an empty action list** (match-and-count) stops the evaluation scan for matching traffic, hiding lower-precedence rules; exact duplicates of a staged or published rule are rejected.
 - **Packets the parser does not model** pass unfiltered (see the caution above).
 - **Structured rules without an address or flow-label component default to the IPv4 family**; pass `--family` explicitly for family-independent rules such as icmp-type or port-only matches.
-- **Redirect to distinct VRFs per route target** needs an operator-side target→interface table; today one `--redirect-ifindex` maps every BGP-learned redirect target to one egress interface, and the JSON API's explicit (`redirect_id`, `ifindex`) pairs remain the general mechanism.
+- **Redirect to distinct VRFs per route target** is available through the agent's `--redirect-table <FILE>`: a JSON array of `{target-as2 | target-ipv4 | target-as4, ifindex}` entries mapping one route target (RFC 8955 §7.4) to one egress interface, keyed for the REDIR map by the target's local-administrator value.
+  A redirect action submitted without an `ifindex` resolves through this table at commit; a target with no entry leaves the rule unpublished (skipped with a warning) until the table covers it, while explicit (`redirect_id`, `ifindex`) pairs stay authoritative and never consult the table.
+  The agent re-reads the file at every commit, so an out-of-band edit takes effect without a restart, and a malformed file keeps the previous table.
+  The adapter's single `--redirect-ifindex` remains the simple default and still governs BGP-learned redirect rules: the adapter fills the ifindex before the rule reaches the agent (or skips the rule when it is unset), so per-target egress through the table applies to rules submitted over the JSON API.
 - **TC egress filters survive an agent crash on kernels without TCX** (< 6.6): TC attachments made via netlink are not file-backed.
   On TCX kernels (≥ 6.6) and for XDP the attachment dies with the process.
   The next agent start replaces the stale filter; see the Availability subsection.
