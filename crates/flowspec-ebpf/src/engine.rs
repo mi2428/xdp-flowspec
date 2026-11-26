@@ -3,6 +3,9 @@ use flowspec_common::fib::{
     FsRuleEntry, StatsKind, ACTION_MARKING, ACTION_RATE_BYTES, ACTION_RATE_PACKETS,
     ACTION_REDIRECT, ACTION_TRAFFIC_ACTION, MAX_ACTIONS,
 };
+use flowspec_common::rate::{
+    refill_span_ns, refill_tokens, MAX_RATE, MIN_BYTE_BURST, MIN_BYTE_COST, MIN_PACKET_BURST,
+};
 use flowspec_common::wire::{TA_SAMPLE, TA_TERMINAL};
 
 use aya_ebpf::helpers::bpf_loop;
@@ -16,12 +19,6 @@ use crate::maps::{
 use crate::packet::PktIo;
 use crate::parse::{apply_dscp, parse, Parsed};
 use aya_ebpf::helpers::bpf_ktime_get_ns;
-
-const NS_PER_SEC: u64 = 1_000_000_000;
-const MIN_BYTE_BURST: u64 = 64 * 1024;
-const MIN_BYTE_COST: u64 = 64;
-const MIN_PACKET_BURST: u64 = 1;
-const MAX_RATE: u64 = 1 << 50;
 
 pub enum Verdict {
     Pass,
@@ -338,13 +335,15 @@ fn apply_actions(
                     return Outcome::Drop;
                 }
                 // E17 design values: the burst is one second of the
-                // configured rate or 64 KiB, whichever is larger, so a
-                // 1000 B/s rule still admits a 64 KiB burst; the cost is the
-                // packet length with a 64-octet floor so tiny frames cannot
-                // ride the byte rate. TOKENS is keyed by the rule slot, so a
-                // rule carrying both a byte and a packet rate shares one
-                // bucket and the two actions interfere — explicitly allowed
-                // by RFC 8955 §7.1/§7.2.
+                // configured rate or the frame floor (MIN_BYTE_BURST),
+                // whichever is larger; the cost is the packet length with a
+                // 64-octet floor so tiny frames cannot ride the byte rate.
+                // With fractional refill (flowspec_common::rate) this is the
+                // whole burst tolerance the model grants: it no longer has to
+                // absorb a whole refill period for a slow rule. TOKENS is
+                // keyed by the rule slot, so a rule carrying both a byte and
+                // a packet rate shares one bucket and the two actions
+                // interfere — explicitly allowed by RFC 8955 §7.1/§7.2.
                 let rate = Rate {
                     per_sec,
                     cost: u64::from(parsed.view.packet_len).max(MIN_BYTE_COST),
@@ -421,19 +420,25 @@ fn take_tokens(rule_id: u32, rate: Rate) -> bool {
         bucket.last_ns = now;
     } else {
         // last_ns is the REFILL HORIZON, not the last packet time: it moves
-        // only by the whole seconds actually credited. Setting it to `now`
-        // per packet (as this code once did) made a flow that never went
-        // quiet for a full second refill nothing, so the policer passed its
-        // burst and then dropped every packet of a continuous stream (E1).
+        // only by the time the credited tokens buy (refill_span_ns), so the
+        // sub-token remainder stays pending. Crediting whole seconds only
+        // (as this code once did) made a flow that never went quiet for a
+        // full second refill nothing, so the policer passed its burst and
+        // then dropped every packet of a continuous stream (E1); moving the
+        // horizon to `now` per packet would discard that remainder and starve
+        // a rule slower than its own packet rate. The credit is
+        // flowspec_common::rate's: whole seconds plus the sub-second
+        // remainder, both plain 64-bit multiplies (a 128-bit product would
+        // need the __multi3 helper, which the eBPF runtime lacks).
         let elapsed = now.saturating_sub(bucket.last_ns);
-        let seconds = elapsed / NS_PER_SEC;
-        // seconds * NS_PER_SEC <= elapsed by construction, and elapsed is a
-        // ktime delta, so the product cannot wrap: a plain multiply keeps the
-        // 128-bit saturating_mul (which lowers to a __multi3 helper the eBPF
-        // runtime does not provide) out of the object.
-        bucket.last_ns = bucket.last_ns.saturating_add(seconds * NS_PER_SEC);
-        let refill = refill_tokens(rate.per_sec, seconds, rate.burst);
-        bucket.tokens = bucket.tokens.saturating_add(refill).min(rate.burst);
+        let credit = refill_tokens(elapsed, rate.per_sec, rate.burst);
+        // The step never exceeds `elapsed`, so the horizon never passes
+        // `now`; a credit clamped to the burst discards its excess and still
+        // advances by the time it bought. Both adds are bounded: the credit
+        // and the tokens are each at most the burst, and `refill_span_ns` of a
+        // credit below the burst is at most the elapsed time.
+        bucket.tokens = (bucket.tokens + credit).min(rate.burst);
+        bucket.last_ns += refill_span_ns(credit, rate.per_sec);
     }
     if bucket.tokens >= rate.cost {
         bucket.tokens -= rate.cost;
@@ -441,25 +446,6 @@ fn take_tokens(rule_id: u32, rate: Rate) -> bool {
     } else {
         false
     }
-}
-
-/// Whole-second refill. The sub-second remainder is intentionally not
-/// accumulated in the bucket: an ns-level accumulator term made the
-/// verifier's precision tracking explode (mark_precise walks over the rule
-/// loop × token paths), so `last_ns` keeps the remainder implicitly by only
-/// advancing across credited seconds and at most one second of credit is
-/// deferred. The elapsed division lives in `take_tokens`; the per_sec == 0
-/// guard here keeps a corrupt zero rate from crediting tokens (the action
-/// paths already drop a zero rate before calling in). Clamped to burst.
-fn refill_tokens(per_sec: u64, seconds: u64, burst: u64) -> u64 {
-    if per_sec == 0 {
-        return 0;
-    }
-    // a plain multiply, not saturating_mul: the helper call a 128-bit
-    // product needs (__multi3) does not exist in the eBPF runtime, and the
-    // result is clamped to burst right after, so a wrap on absurd inputs is
-    // invisible here
-    (per_sec * seconds).min(burst)
 }
 
 // inline(never): f32 decode locals stay off the apply_actions frame (512B
@@ -485,14 +471,18 @@ fn rate_to_u64(rate: f32) -> u64 {
         return MAX_RATE;
     }
     if unbiased < -1 {
+        // A rate below 1.0 B/s decodes to 0, which the caller turns into
+        // discard-all: sub-byte rates are not expressible in the integer
+        // token model, and RFC 8955 §7.1 leaves the sub-rate case to the
+        // implementation.
         return 0;
     }
     let mantissa = u64::from(bits & 0x007f_ffff) | 0x0080_0000;
     // value = mantissa * 2^(unbiased - 23). The shift amount is clamped to
     // [-63, 63]: an unbounded shift register makes the verifier reject the
     // program (E22). A large negative shift saturates to 0, which is the
-    // correct decode for tiny rates; positive overflow is clamped by
-    // .min(MAX_RATE) afterwards.
+    // correct decode for tiny rates; a value above the supported ceiling is
+    // clamped by .min(MAX_RATE) afterwards.
     let shift = (unbiased - 23).clamp(-63, 63);
     let value = if shift >= 0 {
         mantissa << (shift as u32)
