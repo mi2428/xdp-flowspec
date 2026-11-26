@@ -5,8 +5,8 @@
 //!
 //! - [`wire`]: operator/component constants and types, per-pair evaluation
 //!   (RFC 8955 §4.2.1) and the RFC 8955 §5.1 precedence ordering;
-//! - [`nlri`]: the RFC 8955 §4 / RFC 8956 §3 NLRI codec and the RFC 8955 §7
-//!   extended-community action codec;
+//! - [`nlri`]: the RFC 8955 §4 / RFC 8956 §3 NLRI codec, the RD-framed VPN
+//!   form of RFC 8955 §8, and the RFC 8955 §7 extended-community action codec;
 //! - [`fib`]: the `#[repr(C)]` FS-FIB contract shared with the eBPF program
 //!   (map names, rule entries, capacity constants);
 //! - [`eval`]: the packet match evaluator used by both planes;

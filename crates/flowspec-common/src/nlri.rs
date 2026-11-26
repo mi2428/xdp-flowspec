@@ -1,5 +1,6 @@
-//! NLRI codec for IPv4 (RFC 8955 §4) and IPv6 (RFC 8956 §3) Flow Specs,
-//! plus the extended-community action codec (RFC 8955 §7, Table 8).
+//! NLRI codec for IPv4 (RFC 8955 §4) and IPv6 (RFC 8956 §3) Flow Specs, the
+//! RD-framed VPN form (RFC 8955 §8, AFI 1/2 SAFI 134), plus the
+//! extended-community action codec (RFC 8955 §7, Table 8).
 //!
 //! Decoding is strict: truncation, unknown types, type-order violations and
 //! duplicate types are rejected (RFC 8955 §4.2: "Components MUST follow
@@ -235,23 +236,30 @@ pub fn parse_nlri(bytes: &[u8], family: Family) -> Result<Flowspec, NlriError> {
 /// Parse a framed NLRI: <length (1 octet, or 2 octets 0xfnnn)>, value.
 /// Returns the Flowspec and the total number of bytes consumed.
 pub fn parse_nlri_frame(bytes: &[u8], family: Family) -> Result<(Flowspec, usize), NlriError> {
-    if bytes.is_empty() {
-        return Err(NlriError::BadFraming);
-    }
-    let (vlen, hdr) = if bytes[0] >= OUTER_LEN_EXT_FLAG {
-        if bytes.len() < 2 {
-            return Err(NlriError::BadFraming);
-        }
-        let lo = bytes[0] as usize & 0x0f;
-        (((lo << 8) | bytes[1] as usize), 2usize)
-    } else {
-        (bytes[0] as usize, 1usize)
-    };
+    let (vlen, hdr) = frame_len(bytes)?;
     if bytes.len() < hdr + vlen {
         return Err(NlriError::BadFraming);
     }
     let fs = parse_nlri(&bytes[hdr..hdr + vlen], family)?;
     Ok((fs, hdr + vlen))
+}
+
+/// Read the RFC 8955 §4.1 outer length: 1 octet below 240, else 2 octets
+/// whose low nibble of the first octet is the high length nibble.
+/// Returns (value length, header length).
+fn frame_len(bytes: &[u8]) -> Result<(usize, usize), NlriError> {
+    if bytes.is_empty() {
+        return Err(NlriError::BadFraming);
+    }
+    if bytes[0] >= OUTER_LEN_EXT_FLAG {
+        if bytes.len() < 2 {
+            return Err(NlriError::BadFraming);
+        }
+        let lo = bytes[0] as usize & 0x0f;
+        Ok(((lo << 8) | bytes[1] as usize, 2usize))
+    } else {
+        Ok((bytes[0] as usize, 1usize))
+    }
 }
 
 fn write_be(out: &mut [u8], v: u64, n: usize) -> usize {
@@ -322,18 +330,61 @@ pub fn write_nlri(fs: &Flowspec, out: &mut [u8]) -> Result<usize, NlriError> {
     Ok(n)
 }
 
-/// Serialize a framed NLRI (outer 1/2-octet length per RFC 8955 §4.1).
-pub fn write_nlri_frame(fs: &Flowspec, out: &mut [u8]) -> Result<usize, NlriError> {
-    let vlen = write_nlri(fs, &mut out[2..])?;
+/// Write the RFC 8955 §4.1 outer length for a `vlen`-octet value whose bytes
+/// start at `out[2]`, compacting one octet away when the single-octet form
+/// fits. Returns the framed length.
+fn write_frame(vlen: usize, out: &mut [u8]) -> usize {
     if vlen <= OUTER_LEN_SINGLE_MAX {
         out[0] = vlen as u8;
         out.copy_within(2..2 + vlen, 1);
-        Ok(1 + vlen)
+        1 + vlen
     } else {
         out[0] = OUTER_LEN_EXT_FLAG | ((vlen >> 8) as u8 & 0x0f);
         out[1] = (vlen & 0xff) as u8;
-        Ok(2 + vlen)
+        2 + vlen
     }
+}
+
+/// Serialize a framed NLRI (outer 1/2-octet length per RFC 8955 §4.1).
+pub fn write_nlri_frame(fs: &Flowspec, out: &mut [u8]) -> Result<usize, NlriError> {
+    let vlen = write_nlri(fs, &mut out[2..])?;
+    Ok(write_frame(vlen, out))
+}
+
+/// Parse a framed VPN NLRI (RFC 8955 §8): the outer length covers the
+/// 8-octet Route Distinguisher AND the §4.2 Flow Specification value, and the
+/// components decode under `family` (AFI 1 with [`Family::Ipv4`], AFI 2 with
+/// [`Family::Ipv6`] per RFC 8956 §2).
+///
+/// Returns the VPN Flow Spec and the total number of bytes consumed. The
+/// value after the RD is decoded with the same strictness as [`parse_nlri`],
+/// so an RD-only NLRI is rejected: a component-less rule matches every packet
+/// in the VPN.
+pub fn parse_vpn_nlri_frame(
+    bytes: &[u8],
+    family: Family,
+) -> Result<(VpnFlowspec, usize), NlriError> {
+    let (vlen, hdr) = frame_len(bytes)?;
+    if bytes.len() < hdr + vlen {
+        return Err(NlriError::BadFraming);
+    }
+    let value = &bytes[hdr..hdr + vlen];
+    // Rd::parse rejects a value shorter than the 8-octet RD, so the slice
+    // below is always in bounds.
+    let rd = Rd::parse(value)?;
+    let flowspec = parse_nlri(&value[RD_LEN..], family)?;
+    Ok((VpnFlowspec { rd, flowspec }, hdr + vlen))
+}
+
+/// Serialize a framed VPN NLRI: the RD then the §4.2 components, with the
+/// §4.1 outer length covering both (RFC 8955 §8 Figure 7).
+pub fn write_vpn_nlri_frame(vpn: &VpnFlowspec, out: &mut [u8]) -> Result<usize, NlriError> {
+    if out.len() < 2 + RD_LEN {
+        return Err(NlriError::Truncated);
+    }
+    vpn.rd.write(&mut out[2..2 + RD_LEN])?;
+    let body = write_nlri(&vpn.flowspec, &mut out[2 + RD_LEN..])?;
+    Ok(write_frame(RD_LEN + body, out))
 }
 
 /// Encode one structured action as a transitive extended community
@@ -715,6 +766,151 @@ mod tests {
         assert_eq!(back, fs);
         let fl = &back.components[1];
         assert_eq!(ComponentSpec::pair_value_len(fl.pairs[0].op), 4);
+    }
+
+    // RFC 8955 §8 Figure 7: the outer length covers the 8-octet Route
+    // Distinguisher plus the Flow Specification value, and the RD uses the
+    // RFC 4364 §4.2 types 0/1/2. The components are the RFC 8955 §4.3.1
+    // value (dst 192.0.2.0/24, tcp, dst port 25), so the frame length is
+    // 8 + 11 = 19 (0x13).
+    #[test]
+    fn vpn_roundtrip_all_rd_types() {
+        let components = [
+            0x01, 0x18, 0xc0, 0x00, 0x02, 0x03, 0x81, 0x06, 0x04, 0x81, 0x19,
+        ];
+        let cases: [(Rd, [u8; 8]); 3] = [
+            (
+                Rd::As2 {
+                    asn: 65000,
+                    assigned: 1,
+                },
+                [0x00, 0x00, 0xfd, 0xe8, 0x00, 0x00, 0x00, 0x01],
+            ),
+            (
+                Rd::Ipv4 {
+                    addr: [10, 0, 0, 1],
+                    assigned: 7,
+                },
+                [0x00, 0x01, 0x0a, 0x00, 0x00, 0x01, 0x00, 0x07],
+            ),
+            (
+                Rd::As4 {
+                    asn: 4_200_000_000,
+                    assigned: 9,
+                },
+                [0x00, 0x02, 0xfa, 0x56, 0xea, 0x00, 0x00, 0x09],
+            ),
+        ];
+        for (rd, rd_bytes) in cases {
+            let mut framed = vec![0x13u8];
+            framed.extend_from_slice(&rd_bytes);
+            framed.extend_from_slice(&components);
+            let (vpn, consumed) = parse_vpn_nlri_frame(&framed, Family::Ipv4).unwrap();
+            assert_eq!(consumed, framed.len());
+            assert_eq!(vpn.rd, rd);
+            assert_eq!(vpn.flowspec.count, 3);
+            assert_eq!(vpn.flowspec.components[0].prefix.len, 24);
+            assert_eq!(vpn.flowspec.components[2].pairs[0].value, 0x19);
+            // the RD type octet is not a component type, so the two-family
+            // entry point rejects these bytes instead of misreading the RD
+            assert!(
+                parse_nlri_frame(&framed, Family::Ipv4).is_err(),
+                "a SAFI-134 frame must not decode as SAFI 133"
+            );
+            let mut out = [0u8; 64];
+            let n = write_vpn_nlri_frame(&vpn, &mut out).unwrap();
+            assert_eq!(&out[..n], &framed[..]);
+        }
+        // the display form is the RFC 4364 spelling of each type
+        assert_eq!(
+            Rd::As2 {
+                asn: 65000,
+                assigned: 1
+            }
+            .to_string(),
+            "65000:1"
+        );
+        assert_eq!(
+            Rd::Ipv4 {
+                addr: [10, 0, 0, 1],
+                assigned: 7
+            }
+            .to_string(),
+            "10.0.0.1:7"
+        );
+    }
+
+    // RFC 8955 §8 frames an RD in front of the §4.2 value, so every
+    // malformed case the SAFI-133 decoder rejects stays rejected here, and an
+    // RD the RFC 4364 §4.2 types do not define is rejected before the
+    // components are read.
+    #[test]
+    fn vpn_malformed_rejected() {
+        // RD type 3 is not defined by RFC 4364 §4.2
+        let unknown_rd = [0x09, 0x00, 0x03, 0, 0, 0, 0, 0, 0, 0x03];
+        assert_eq!(
+            parse_vpn_nlri_frame(&unknown_rd, Family::Ipv4).unwrap_err(),
+            NlriError::UnknownRdType(3)
+        );
+        // a length below the 8-octet RD
+        let short_rd = [0x07, 0x00, 0x00, 0xfd, 0xe8, 0x00, 0x00, 0x00];
+        assert_eq!(
+            parse_vpn_nlri_frame(&short_rd, Family::Ipv4).unwrap_err(),
+            NlriError::Truncated
+        );
+        // an RD with no components would match every packet in the VPN
+        let rd_only = [0x08, 0x00, 0x00, 0xfd, 0xe8, 0x00, 0x00, 0x00, 0x01];
+        assert_eq!(
+            parse_vpn_nlri_frame(&rd_only, Family::Ipv4).unwrap_err(),
+            NlriError::Empty
+        );
+        // a component cut inside its own encoding
+        let cut = [
+            0x0a, 0x00, 0x00, 0xfd, 0xe8, 0x00, 0x00, 0x00, 0x01, 0x01, 0x18,
+        ];
+        assert_eq!(
+            parse_vpn_nlri_frame(&cut, Family::Ipv4).unwrap_err(),
+            NlriError::Truncated
+        );
+        // the outer length pointing past the buffer
+        let overrun = [0x13, 0x00, 0x00, 0xfd, 0xe8, 0x00, 0x00, 0x00, 0x01];
+        assert_eq!(
+            parse_vpn_nlri_frame(&overrun, Family::Ipv4).unwrap_err(),
+            NlriError::BadFraming
+        );
+    }
+
+    // RFC 8955 §8 keeps the §4.1 framing, so a value longer than 239 octets
+    // takes the two-octet 0xfnnn form with the RD counted inside it.
+    #[test]
+    fn vpn_extended_length_framing() {
+        let wide = Pair {
+            op: (3 << OP_LEN_SHIFT) | OP_EQ,
+            value: 0x0102_0304_0506_0708,
+        };
+        let mut vpn = VpnFlowspec {
+            rd: Rd::As4 {
+                asn: 4_200_000_000,
+                assigned: 9,
+            },
+            flowspec: Flowspec::empty(Family::Ipv4),
+        };
+        // 4 components x 8 pairs x 9 octets = 292 value octets, plus the RD,
+        // with the end-of-list bit only on each component's last pair
+        let mut pairs = [wide; 8];
+        pairs[7].op |= OP_END;
+        for typ in [T_PORT, T_DST_PORT, T_SRC_PORT, T_PACKET_LENGTH] {
+            vpn.flowspec
+                .push(ComponentSpec::pairs(typ, &pairs).unwrap())
+                .unwrap();
+        }
+        let mut out = [0u8; 320];
+        let n = write_vpn_nlri_frame(&vpn, &mut out).unwrap();
+        assert_eq!(n, 2 + 8 + 292);
+        assert_eq!(&out[..2], &[0xf1, 0x2c]);
+        let (back, consumed) = parse_vpn_nlri_frame(&out[..n], Family::Ipv4).unwrap();
+        assert_eq!(consumed, n);
+        assert_eq!(back, vpn);
     }
 
     #[test]

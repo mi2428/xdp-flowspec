@@ -2,8 +2,8 @@
 //!
 //! All semantics here are taken from the RFC texts bundled at docs/rfc/.
 //! Key sections: RFC 8955 §4.2 (NLRI encoding), §4.2.1 (operators, Table 1),
-//! §5.1 (ordering), §7 (actions, Table 8); RFC 8956 §3 (IPv6 components), §4
-//! (ordering with prefix offset).
+//! §5.1 (ordering), §7 (actions, Table 8), §8 (the RD-framed VPN NLRI);
+//! RFC 8956 §3 (IPv6 components), §4 (ordering with prefix offset).
 
 use core::cmp::Ordering;
 
@@ -150,6 +150,8 @@ pub enum NlriError {
     BadFraming,
     /// An empty NLRI (RFC 8955 §4.2 requires one or more components).
     Empty,
+    /// A Route Distinguisher type outside 0/1/2 (RFC 4364 §4.2 defines three).
+    UnknownRdType(u16),
 }
 
 impl NlriError {
@@ -166,6 +168,7 @@ impl NlriError {
             NlriError::BadValue => "a value violates the encoding constraints",
             NlriError::BadFraming => "bad outer length framing",
             NlriError::Empty => "empty NLRI",
+            NlriError::UnknownRdType(_) => "unknown route distinguisher type",
         }
     }
 }
@@ -175,6 +178,7 @@ impl core::fmt::Display for NlriError {
         match self {
             NlriError::UnknownType(t) => write!(f, "unknown component type {}", t),
             NlriError::DuplicateType(t) => write!(f, "duplicate component type {}", t),
+            NlriError::UnknownRdType(t) => write!(f, "unknown route distinguisher type {}", t),
             other => f.write_str(other.as_str()),
         }
     }
@@ -387,6 +391,124 @@ impl Flowspec {
     /// Iterate the used components in type order.
     pub fn iter(&self) -> impl Iterator<Item = &ComponentSpec> {
         self.components[..self.count].iter()
+    }
+}
+
+/// A VPN Flow Specification (AFI 1 or 2, SAFI 134): the RFC 8955 §8 NLRI
+/// adds an 8-octet Route Distinguisher ahead of the §4.2 components.
+///
+/// This is deliberately not a [`Family`]: the RD is not an address family but
+/// the VPN scope the rule applies in, and no data-plane rule can carry that
+/// scope (the FS-FIB entry keys one global table). The two-family entry points
+/// therefore never decode these bytes, and a VPN rule is only reachable
+/// through this type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VpnFlowspec {
+    /// The VPN scope the components apply in (RFC 8955 §8).
+    pub rd: Rd,
+    /// The §4.2 components, decoded under their address family.
+    pub flowspec: Flowspec,
+}
+
+/// Route Distinguisher length in octets (RFC 8955 §8 Figure 7).
+pub const RD_LEN: usize = 8;
+
+/// The 8-octet Route Distinguisher that prefixes a VPN Flow Specification
+/// NLRI (RFC 8955 §8).
+///
+/// The encoding is the RFC 4364 §4.2 one: a 2-octet type field followed by
+/// the type's administrator and assigned fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Rd {
+    /// Type 0: 2-octet AS number and a 4-octet assigned value.
+    As2 {
+        /// 2-octet AS number.
+        asn: u16,
+        /// 4-octet assigned value.
+        assigned: u32,
+    },
+    /// Type 1: 4-octet IPv4 address and a 2-octet assigned value.
+    Ipv4 {
+        /// 4-octet administrator address.
+        addr: [u8; 4],
+        /// 2-octet assigned value.
+        assigned: u16,
+    },
+    /// Type 2: 4-octet AS number and a 2-octet assigned value.
+    As4 {
+        /// 4-octet AS number.
+        asn: u32,
+        /// 2-octet assigned value.
+        assigned: u16,
+    },
+}
+
+impl Rd {
+    /// Decode the RD at the start of `bytes`. Any type other than 0, 1 and 2
+    /// is rejected: RFC 8955 §8 defers the encoding to RFC 4364 §4.2, which
+    /// defines exactly these three.
+    pub fn parse(bytes: &[u8]) -> Result<Rd, NlriError> {
+        if bytes.len() < RD_LEN {
+            return Err(NlriError::Truncated);
+        }
+        let typ = u16::from_be_bytes([bytes[0], bytes[1]]);
+        Ok(match typ {
+            0 => Rd::As2 {
+                asn: u16::from_be_bytes([bytes[2], bytes[3]]),
+                assigned: u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+            },
+            1 => Rd::Ipv4 {
+                addr: [bytes[2], bytes[3], bytes[4], bytes[5]],
+                assigned: u16::from_be_bytes([bytes[6], bytes[7]]),
+            },
+            2 => Rd::As4 {
+                asn: u32::from_be_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]),
+                assigned: u16::from_be_bytes([bytes[6], bytes[7]]),
+            },
+            other => return Err(NlriError::UnknownRdType(other)),
+        })
+    }
+
+    /// Encode the RD into the first [`RD_LEN`] octets of `out`.
+    pub fn write(&self, out: &mut [u8]) -> Result<(), NlriError> {
+        if out.len() < RD_LEN {
+            return Err(NlriError::Truncated);
+        }
+        out[..2].copy_from_slice(
+            &match self {
+                Rd::As2 { .. } => 0u16,
+                Rd::Ipv4 { .. } => 1,
+                Rd::As4 { .. } => 2,
+            }
+            .to_be_bytes(),
+        );
+        match *self {
+            Rd::As2 { asn, assigned } => {
+                out[2..4].copy_from_slice(&asn.to_be_bytes());
+                out[4..8].copy_from_slice(&assigned.to_be_bytes());
+            }
+            Rd::Ipv4 { addr, assigned } => {
+                out[2..6].copy_from_slice(&addr);
+                out[6..8].copy_from_slice(&assigned.to_be_bytes());
+            }
+            Rd::As4 { asn, assigned } => {
+                out[2..6].copy_from_slice(&asn.to_be_bytes());
+                out[6..8].copy_from_slice(&assigned.to_be_bytes());
+            }
+        }
+        Ok(())
+    }
+}
+
+impl core::fmt::Display for Rd {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Rd::As2 { asn, assigned } => write!(f, "{asn}:{assigned}"),
+            Rd::As4 { asn, assigned } => write!(f, "{asn}:{assigned}"),
+            Rd::Ipv4 { addr, assigned } => {
+                write!(f, "{}:{assigned}", core::net::Ipv4Addr::from(*addr))
+            }
+        }
     }
 }
 
