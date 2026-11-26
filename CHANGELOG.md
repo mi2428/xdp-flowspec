@@ -18,7 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 
 - Rate limiting refills fractionally: each packet credits `floor(elapsed_ns * rate / 1e9)` tokens (split into whole seconds plus a scaled remainder so no 128-bit product reaches the eBPF runtime), the minimum burst drops from 64 KiB to one 1500-octet frame or one second of the rate, and the supported ceiling is `u64::MAX / 1e9` (about 147.6 Gbit/s), at which a larger rate polices as the ceiling.
-- The verifier budgets after the parse expansion: the composed containment probe loads at 765,593 processed instructions (the 800,000 probe threshold holds, 4.3% margin) and the shipped tier0 head at 765,104 (the 1,000,000 wall holds); the same-walk DSCP visibility change was measured and rejected at the wall, so 0.5.0 ships the 0.3.0 matching semantics unchanged (parse-time TOS snapshot, deferred packet write, last mark wins).
+- The verifier budgets of the shipped code (re-measured after all four data-plane changes): the composed containment probe loads at 772,168 processed instructions (the 800,000 probe threshold holds, 3.5% margin) and the shipped tier0 head at 771,642 (the 1,000,000 wall holds); the same-walk DSCP visibility change was measured and rejected at the wall, so 0.5.0 ships the 0.3.0 matching semantics unchanged (parse-time TOS snapshot, deferred packet write, last mark wins).
 
 ## [0.4.0] - 2026-11-26
 
