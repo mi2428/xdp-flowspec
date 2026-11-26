@@ -1,6 +1,6 @@
 [package]
 name = "flowspec-gobgp"
-version = "0.2.0"
+version = "0.3.0"
 authors = ["mi2428"]
 edition = "2021"
 description = "GoBGP gRPC integration for the xdp-flowspec data plane"
