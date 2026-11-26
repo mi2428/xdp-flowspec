@@ -17,10 +17,13 @@ bash qa/mkinitramfs.sh "$out"
 
 rm -f "$serial"
 status=0
+# 4 GiB: the verifier's state exploration for the scaled rule table
+# (bpf_copy_verifier_state per visited state) needs more memory than the
+# 1 GiB this harness used to give the guest.
 timeout --foreground --kill-after=15 "$deadline" \
     qemu-system-aarch64 \
     -machine accel=kvm:tcg -M virt,gic-version=host -cpu host \
-    -m 1024 -smp 4 \
+    -m 4096 -smp 4 \
     -kernel "$kernel" \
     -initrd "$out/initramfs.cpio.gz" \
     -append "console=ttyAMA0 earlycon=pl011,0x9000000 loglevel=7 panic=-1" \
