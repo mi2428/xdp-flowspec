@@ -13,7 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
-- DSCP marking defers to the end of the packet's walk (a `bpf_loop` callback cannot reach the packet context): the last mark in evaluation order wins and only that rule's Marked counter advances, a dropped packet applies no mark, and a later dscp-match rule sees the packet's original TOS — RFC 8955 §7.3 leaves interfering marks to the implementation.
+- DSCP marking defers to the end of the packet's walk (a `bpf_loop` callback cannot reach the packet context): the last mark in evaluation order wins and only that rule's Marked counter advances, and a dropped packet applies no mark — RFC 8955 §7.3 leaves interfering marks to the implementation.
 - The REDIR map matches the rule table (1024 redirect targets), and the gobgp sync test's full-table fill spans four /24s for its 1022 distinct /32 prefixes.
 
 ### Removed

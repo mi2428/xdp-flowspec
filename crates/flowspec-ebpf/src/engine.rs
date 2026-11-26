@@ -42,8 +42,8 @@ enum Outcome {
     },
 }
 
-/// The first redirect in evaluation order, shared by the chunk scan and
-/// `apply_actions` through one pointer: two separate `&mut` scalars pushed
+/// The first redirect in evaluation order, shared by the interpreter walk
+/// and `apply_actions` through one pointer: two separate `&mut` scalars pushed
 /// the call past the five-register BPF calling convention and the spilled
 /// sixth argument became an invalid stack-arg read in the callee (E21).
 #[derive(Clone, Copy)]
@@ -100,7 +100,7 @@ pub enum Stop {
 }
 
 // The entry hook: parse, initialize the scratch, and tell the caller to
-// tail_call chunk 0. A packet the parser cannot attribute passes now and is
+// walk the ACTIVE table. A packet the parser cannot attribute passes now and is
 // counted in the global (no-match) row: the data plane cannot attribute it
 // to a rule, so no per-rule counter can hold it (E5).
 pub fn begin<P: PktIo>(io: &P) -> bool {
