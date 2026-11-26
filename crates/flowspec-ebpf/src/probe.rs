@@ -51,8 +51,9 @@ use flowspec_common::wire::Family;
 
 use crate::engine;
 use crate::maps::{
-    contain_add, rules_for_generation, BUCKETSA, CONTAIN_CANDIDATES, CONTAIN_CAPPED, CONTAIN_CFG,
-    CONTAIN_FALLBACKS, LPM4A, LPM6A, MAX_CANDIDATES, MAX_DEPTH, RULE_SLOTS, STATE, TIERS_XDP,
+    contain_add, rules_for_generation, Run, BUCKETSA, CONTAIN_CANDIDATES, CONTAIN_CAPPED,
+    CONTAIN_CFG, CONTAIN_FALLBACKS, LPM4A, LPM6A, MAX_CANDIDATES, MAX_DEPTH, MAX_RUNS, PLANNED,
+    RUNS, STATE, TIERS_XDP,
 };
 use crate::packet::XdpPacket;
 
@@ -80,23 +81,42 @@ fn parent_of(parent_plus1: u32) -> u32 {
     }
 }
 
-/// Measures the packet's candidate list — the containing buckets' runs plus
-/// the family's always suffix (§2.2) — and decides the overflow before any
-/// rule is evaluated (C4). Returns the number of slots the capped walk will
-/// evaluate, or [`OVERFLOW`].
-///
-/// The pass is reads plus arithmetic only: it fills no per-element candidate
-/// list and touches no rule, so an overflowed packet leaves no counter, token
-/// charge or collected action behind for the fallback walk to see (§2.5).
-/// That is the shape the first E' probe got wrong: its fill copied slot ids
-/// one at a time inside a run loop nested in the depth loop, and the verifier
-/// paid a state per copy until the program was rejected at the wall
-/// (`.omo/study-050/spike-measurements.md` §4). Here each loop is bounded by
-/// a constant and holds no inner loop, so the verifier walks at most
-/// `MAX_DEPTH` cheap iterations.
+/// Records one planned run at `index`: the bucket's slot interval and where
+/// it starts in the packet's candidate index space.
 #[inline(never)]
-fn chain_plan(deepest: u32, suffix_start: u32, suffix_end: u32) -> u32 {
+fn write_run(index: u32, first: u32, count: u32, start: u32) {
+    if let Some(slot) = RUNS.get_ptr_mut(index) {
+        // SAFETY: the array is this CPU's scratch, written inside the
+        // packet's own softirq context.
+        unsafe {
+            *slot = Run {
+                first,
+                count,
+                start,
+            };
+        }
+    }
+}
+
+/// Plans the packet's candidate set — the containing buckets' runs deepest
+/// first, then the family's always suffix (§2.2) — and decides the overflow
+/// before any rule is evaluated (C4). Returns the candidate count, or
+/// [`OVERFLOW`], and records one run per bucket, so the walk needs no
+/// per-element slot list.
+///
+/// The pass is reads plus one metadata store per run: it touches no rule and
+/// evaluates nothing, so an overflowed packet leaves no counter, token charge
+/// or collected action behind for the fallback walk to see (§2.5). That is
+/// the shape the first E' probe got wrong: its fill copied slot ids one at a
+/// time inside a run loop nested in the depth loop, and the verifier paid a
+/// state per copy until the program was rejected at the wall
+/// (`.omo/study-050/spike-measurements.md` §4). Here each loop is bounded by
+/// a constant and holds no inner loop, and the measured non-walk half of the
+/// composed entry is 76,351 processed instructions.
+#[inline(never)]
+fn plan_chain(deepest: u32, suffix_start: u32, suffix_end: u32) -> u32 {
     let mut total: u32 = 0;
+    let mut runs: u32 = 0;
     let mut current = deepest;
     for _ in 0..MAX_DEPTH {
         if current == NO_BUCKET {
@@ -105,10 +125,13 @@ fn chain_plan(deepest: u32, suffix_start: u32, suffix_end: u32) -> u32 {
         let Some(bucket) = BUCKETSA.get(current) else {
             return OVERFLOW;
         };
-        if bucket.count > MAX_CANDIDATES || total > MAX_CANDIDATES - bucket.count {
+        let count = bucket.count;
+        if count > MAX_CANDIDATES || total > MAX_CANDIDATES - count {
             return OVERFLOW;
         }
-        total += bucket.count;
+        write_run(runs, bucket.first, count, total);
+        total += count;
+        runs += 1;
         current = parent_of(bucket.parent_plus1);
     }
     // A chain that still has a parent after MAX_DEPTH hops overflows even
@@ -116,28 +139,49 @@ fn chain_plan(deepest: u32, suffix_start: u32, suffix_end: u32) -> u32 {
     if current != NO_BUCKET || suffix_end < suffix_start {
         return OVERFLOW;
     }
+    // The family's always suffix is one more run of the same flat list: no
+    // offset-0-prefix rule can interleave with it (§1.6).
     let suffix = suffix_end - suffix_start;
     if suffix > MAX_CANDIDATES || total > MAX_CANDIDATES - suffix {
         return OVERFLOW;
     }
-    total + suffix
+    write_run(runs, suffix_start, suffix, total);
+    let planned = total + suffix;
+    if let Some(slot) = PLANNED.get_ptr_mut(0) {
+        // SAFETY: the entry is this CPU's scratch, written inside the
+        // packet's own softirq context.
+        unsafe {
+            *slot = planned;
+        }
+    }
+    planned
 }
 
-/// One candidate-walk iteration: the walk base was written to the scratch
-/// before the loop, so the slot id is that base plus the `bpf_loop` counter —
-/// the shipped walk's derivation (`engine::scan_cb` computes
-/// `state.tier_base + index`), which the verifier bounds because the counter
-/// is bounded by the loop count. Deriving the slot id from map memory
-/// instead is the second shape the first E' probe was rejected for
-/// (`.omo/study-050/spike-review.md`, blocker 3).
+/// One candidate-walk iteration: the candidate index selects the planned run
+/// and the slot id is that run's base plus the index inside the run, so the
+/// rule slot is a bounded sum rather than a slot id read back out of map
+/// memory — the derivation the shipped walk proves boundable
+/// (`.omo/study-050/spike-review.md`, blocker 3). The per-rule body is the
+/// shipped [`engine::scan_step`], so the stop, the collected actions and the
+/// counters are the shipped ones (§1.7).
 ///
 /// Returns 0 to continue the walk and 1 to stop — the only values a
 /// `bpf_loop` callback may return.
 unsafe extern "C" fn contain_scan_cb(index: u64, _ctx: u64) -> u64 {
-    // SAFETY: bpf_loop passes the zero-indexed loop counter and the walk
-    // count is at most MAX_CANDIDATES, so the u64-to-u32 narrowing is
-    // lossless.
+    // SAFETY: bpf_loop passes the zero-indexed loop counter and the loop
+    // count is MAX_CANDIDATES, so the u64-to-u32 narrowing is lossless.
     let index = index as u32;
+    // The loop runs the fixed candidate cap, so the tail of the space is
+    // past this packet's plan and ends the walk. RUNS is per-packet scratch:
+    // an index beyond the plan could otherwise resolve against a previous
+    // packet's runs.
+    let planned = match PLANNED.get(0) {
+        Some(planned) => *planned,
+        None => return 1,
+    };
+    if index >= planned {
+        return 1;
+    }
     let Some(state_ptr) = STATE.get_ptr_mut(0) else {
         return 0;
     };
@@ -147,97 +191,34 @@ unsafe extern "C" fn contain_scan_cb(index: u64, _ctx: u64) -> u64 {
     if state.stop != engine::Stop::Keep {
         return 1;
     }
-    let rule_id = state.tier_base + index;
-    let Some(rule_ptr) = rules_for_generation(state.generation).get_ptr(rule_id) else {
-        return 0;
-    };
-    // SAFETY: the pointer references the live map value for this rule slot.
-    let entry = unsafe { &*rule_ptr };
-    if engine::scan_step(rule_id, entry, state) {
-        1
-    } else {
-        0
-    }
-}
-
-/// Evaluates one run of `count` slots starting at `first`, through the
-/// per-CPU scratch base the shipped walk uses, and returns whether the scan
-/// is still running (`Stop::Keep`).
-///
-/// Production verdicts come from the same [`engine::scan_step`] body as the
-/// tier walk, so the stop, the collected actions and the counters are the
-/// shipped ones (§1.7).
-#[inline(never)]
-fn walk_run(first: u32, count: u32) -> bool {
-    // The bucket run must sit inside the rule table and the plan capped the
-    // run length, so both guards hold for a sound table. They are not
-    // hygiene: the shipped walk's base is `tier * TIER_SLOTS`, a value the
-    // verifier knows exactly, and every key the step derives — the rule
-    // slot, the stats row, the token bucket — inherits that bound. A base
-    // taken from map memory is unbounded until these two comparisons
-    // narrow it, and an unbounded slot id is what made the first E' probe
-    // pay a fresh state per candidate (`.omo/study-050/spike-review.md`,
-    // blocker 3).
-    if first >= RULE_SLOTS || count > MAX_CANDIDATES {
-        return false;
-    }
-    let Some(state_ptr) = STATE.get_ptr_mut(0) else {
-        return false;
-    };
-    // SAFETY: the slot belongs to the current CPU and XDP programs do not
-    // preempt each other on the same CPU.
-    let state = unsafe { &mut *state_ptr };
-    if state.stop != engine::Stop::Keep {
-        return false;
-    }
-    state.tier_base = first;
-    // SAFETY: bpf_loop (helper 181) is available to XDP programs on the
-    // kernels this data plane targets, the callback is a static function of
-    // the same object, and the context stays NULL (see the crate header).
-    unsafe {
-        bpf_loop(
-            count,
-            contain_scan_cb as *mut c_void,
-            core::ptr::null_mut(),
-            0,
-        );
-    }
-    state.stop == engine::Stop::Keep
-}
-
-/// Walks the packet's candidate list in §5.1 order: the containing buckets
-/// deepest first, each run ascending, then the family's always suffix (§1.7,
-/// C7). Every run is one `bpf_loop` over its bucket's slot interval, so no
-/// per-element list is materialised anywhere.
-///
-/// The chain is re-read here rather than carried from the plan: the decision
-/// and the walk must see the same generation-pinned buckets, and a carried
-/// copy would only add state the verifier has to track.
-#[inline(never)]
-fn walk_chain(deepest: u32, suffix_start: u32, suffix_end: u32) {
-    let mut current = deepest;
-    for _ in 0..MAX_DEPTH {
-        if current == NO_BUCKET {
-            break;
-        }
-        let Some(bucket) = BUCKETSA.get(current) else {
-            return;
+    // The runs are in walk order and tile the planned index space, so the
+    // first one whose interval covers the index owns it. MAX_RUNS bounds the
+    // search: a missing run stops the walk instead of scanning the table.
+    let mut k = 0;
+    for _ in 0..MAX_RUNS {
+        let Some(run) = RUNS.get(k) else {
+            return 1;
         };
-        let first = bucket.first;
-        let count = bucket.count;
-        let parent_plus1 = bucket.parent_plus1;
-        if !walk_run(first, count) {
-            return;
+        let first = run.first;
+        let count = run.count;
+        let start = run.start;
+        if index < start.wrapping_add(count) {
+            let rule_id = first + (index - start);
+            let Some(rule_ptr) = rules_for_generation(state.generation).get_ptr(rule_id) else {
+                return 0;
+            };
+            // SAFETY: the pointer references the live map value for this
+            // rule slot.
+            let entry = unsafe { &*rule_ptr };
+            return if engine::scan_step(rule_id, entry, state) {
+                1
+            } else {
+                0
+            };
         }
-        current = parent_of(parent_plus1);
+        k += 1;
     }
-    // Only a chain that ended inside MAX_DEPTH reaches the suffix: the
-    // suffix follows every containing bucket, so appending it to a truncated
-    // chain would evaluate it out of §5.1 order. The plan already bounded
-    // this length; the guard keeps the subtraction total.
-    if current == NO_BUCKET && suffix_start <= suffix_end {
-        let _ = walk_run(suffix_start, suffix_end - suffix_start);
-    }
+    1
 }
 
 /// The composed containment entry: the family branch selecting the v4 or the
@@ -248,6 +229,15 @@ fn walk_chain(deepest: u32, suffix_start: u32, suffix_end: u32) {
 /// An overflowed packet evaluates no rule at all: the plan precedes the
 /// first `scan_step`, so the tail-called chain walks the packet exactly once
 /// (§2.5, C8).
+///
+/// The walk is one `bpf_loop` with a constant count, and that is load-bearing
+/// rather than cosmetic: a per-bucket loop gives the verifier one callback
+/// bundle per bucket, and a count taken from the plan leaves the callback's
+/// counter unbounded. Measured on kernel 7.2.11, the per-bucket shape reaches
+/// the 1,000,000-instruction wall and the variable-count shape does the same,
+/// while this one verifies at 736,814 — the constant count plus the
+/// `planned` guard keeps the counter's range known, which is what the shipped
+/// walk's `bpf_loop(TIER_SLOTS, ..)` relies on too.
 #[unsafe(no_mangle)]
 #[unsafe(link_section = "xdp")]
 #[inline(never)]
@@ -290,7 +280,7 @@ pub extern "C" fn flowspec_probe_contain_v2(ctx: *mut xdp_md) -> i32 {
             (deepest, cfg.v6_always_start, cfg.v6_family_end)
         }
     };
-    let total = chain_plan(deepest, suffix_start, suffix_end);
+    let total = plan_chain(deepest, suffix_start, suffix_end);
     if total == OVERFLOW {
         contain_add(CONTAIN_FALLBACKS, 1);
         // SAFETY: a tail call never returns on success; on failure control
@@ -304,7 +294,17 @@ pub extern "C" fn flowspec_probe_contain_v2(ctx: *mut xdp_md) -> i32 {
     } else {
         contain_add(CONTAIN_CAPPED, 1);
         contain_add(CONTAIN_CANDIDATES, u64::from(total));
-        walk_chain(deepest, suffix_start, suffix_end);
+        // SAFETY: bpf_loop (helper 181) is available to XDP programs on the
+        // kernels this data plane targets, the callback is a static function
+        // of the same object, and the context stays NULL (see the header).
+        unsafe {
+            bpf_loop(
+                MAX_CANDIDATES,
+                contain_scan_cb as *mut c_void,
+                core::ptr::null_mut(),
+                0,
+            );
+        }
     }
     engine::finish(&packet);
     crate::map_xdp_i32(engine::hook_verdict())

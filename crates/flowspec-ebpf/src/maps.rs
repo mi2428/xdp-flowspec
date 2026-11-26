@@ -116,6 +116,35 @@ pub static BUCKETSA: Array<Bucket> = Array::with_max_entries(RULE_SLOTS, 0);
 #[map]
 pub static CONTAIN_CFG: Array<ContainCfg> = Array::with_max_entries(2, 0);
 
+/// One planned run of the candidate walk: a containing bucket's slot
+/// interval, or the family's always suffix, plus where it starts in the
+/// packet's candidate index space — so one walk step resolves its rule slot
+/// from the run alone and no per-element slot list is ever built (§2.2).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Run {
+    /// First slot of the run.
+    pub first: u32,
+    /// Number of slots in the run.
+    pub count: u32,
+    /// Candidate index this run starts at: the sum of the counts before it.
+    pub start: u32,
+}
+
+// The most runs one packet can walk: one per chain level plus the suffix.
+pub const MAX_RUNS: u32 = MAX_DEPTH + 1;
+
+// The plan's runs: rebuilt inside the packet's own softirq context, so per
+// CPU rather than per generation, like STATE.
+#[map]
+pub static RUNS: PerCpuArray<Run> = PerCpuArray::with_max_entries(MAX_RUNS, 0);
+
+// How many candidates this packet's plan covers. The walk runs the fixed
+// candidate cap and stops here, so a stale run from an earlier packet can
+// never resolve a candidate index (see `contain_scan_cb`).
+#[map]
+pub static PLANNED: PerCpuArray<u32> = PerCpuArray::with_max_entries(1, 0);
+
 // CONTAIN_STATS rows, read by QA and by the operator.
 pub const CONTAIN_CAPPED: u32 = 0;
 pub const CONTAIN_FALLBACKS: u32 = 1;
