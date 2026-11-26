@@ -1,8 +1,10 @@
 use aya_ebpf::{
     macros::map,
-    maps::{Array, HashMap, PerCpuArray},
+    maps::{Array, HashMap, PerCpuArray, ProgramArray},
 };
-use flowspec_common::fib::{FsRuleEntry, StatsKind, MAX_RULES};
+use flowspec_common::fib::{FsRuleEntry, StatsKind, CHUNK_COUNT, MAX_RULES};
+
+use crate::engine::ChunkState;
 
 pub const RULE_SLOTS: u32 = MAX_RULES as u32;
 
@@ -38,6 +40,44 @@ pub static TOKENS: PerCpuArray<TokenBucket> = PerCpuArray::with_max_entries(RULE
 
 #[map]
 pub static REDIR: HashMap<u32, u32> = HashMap::with_max_entries(64, 0);
+
+// One slot per CPU: the entry hook fills it and the chunk chain reads and
+// rewrites it on the same CPU (a tail-call chain never migrates).
+#[map]
+pub static STATE: PerCpuArray<ChunkState> = PerCpuArray::with_max_entries(1, 0);
+
+// The chunk jump tables: one entry per chunk program per hook.
+#[map]
+pub static CHUNKS_XDP: ProgramArray = ProgramArray::with_max_entries(CHUNK_COUNT as u32, 0);
+
+#[map]
+pub static CHUNKS_TC: ProgramArray = ProgramArray::with_max_entries(CHUNK_COUNT as u32, 0);
+
+pub fn active_generation() -> u32 {
+    ACTIVE.get(0).copied().unwrap_or(0)
+}
+
+pub fn rules_for_generation(generation: u32) -> &'static Array<FsRuleEntry> {
+    if generation & 1 == 0 {
+        &RULES0
+    } else {
+        &RULES1
+    }
+}
+
+pub fn read_state() -> Option<ChunkState> {
+    STATE.get(0).copied()
+}
+
+pub fn write_state(state: &ChunkState) {
+    if let Some(slot) = STATE.get_ptr_mut(0) {
+        // SAFETY: the slot belongs to the current CPU and XDP/TC programs do
+        // not preempt each other on the same CPU.
+        unsafe {
+            *slot = *state;
+        }
+    }
+}
 
 pub fn selected_rules() -> &'static Array<FsRuleEntry> {
     // E16: ACTIVE only selects a table. The agent publishes a rule set by

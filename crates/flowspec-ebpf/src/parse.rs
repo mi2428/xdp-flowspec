@@ -35,6 +35,10 @@ const IPPROTO_SHIM6: u8 = 140;
 // boundary rather than a silent mis-parse (E11).
 const MAX_EXTENSIONS: u8 = 4;
 
+// The parsed packet view carried through the chunk chain in the per-CPU
+// scratch: Copy keeps the handoff a plain map store instead of a borrow the
+// tail-call boundary cannot carry.
+#[derive(Clone, Copy)]
 pub struct Parsed {
     pub view: PacketView,
     pub l3_offset: usize,
