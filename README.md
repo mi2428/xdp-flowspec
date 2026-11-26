@@ -133,7 +133,7 @@ A learned action the adapter cannot represent (for example `traffic-rate-packets
 
 The rule table holds 16,384 rule slots.
 The data plane evaluates them through a 16-tier interpreter walk: the table splits into 16 precedence-contiguous tiers of 1,024 slots, each tier its own eBPF program walked by one `bpf_loop` with every scan value carried in map scratch, and the tiers chain by tail calls with the entry pinned to one generation — each tier verifies independently, so the rule count scales with the tier count and the tail-call budget allows up to 32 tiers (measured on kernel 7.2.11: a tier with the parse in its head verifies at ~407k processed verifier instructions, 41% of the 1M budget; the kernel's check_btf hardening requires tail-calling functions to declare an `int` BTF return, which the `#[xdp]` wrapper's `unsigned int` violates, so the tail-calling entries are declared manually).
-At 16,384 rules scenario S34 counted 500,000 packets walked and matched at the table's last slot over its 5 s window (a ≥100,000 pps lower bound — the window's offered rate exceeded the walk, so the count is a floor): the table is a policy-capacity boundary, not a line-rate claim — 10 Gbps small-frame line rate would need ~14.9 Mpps.
+At 16,384 rules scenario S34 counted 500,000 packets walked and matched at the table's last slot over its 5 s window (a ≥100,000 pps lower bound — the paced offer was fully absorbed with zero drops, so the walk was never the limiter and its ceiling above this rate is unmeasured): the table is a policy-capacity boundary, not a line-rate claim — 10 Gbps small-frame line rate would need ~14.9 Mpps.
 A rule may use up to 4 flattened match slots (component types plus their {op, value} pairs) and 4 actions; a rule needing more fails at install time with an error instead of silently matching less.
 
 Further boundaries, each rooted in the bounds above or in the BGP-speaker split of responsibilities.
@@ -151,7 +151,8 @@ Further boundaries, each rooted in the bounds above or in the BGP-speaker split 
 - **RFC 8955 §6 validation** (originator / more-specific checks) is the BGP speaker's job; the adapter consumes already-validated Adj-RIB-In.
   Enable flowspec validation in gobgpd.
 - **Staging is shared between control clients**: a `commit` publishes whatever is staged, whoever staged it.
-  Point one adapter per family at one agent and let it own the staging; the adapter itself never leaves deletions staged (replacements are committed flips), so only an operator's staged-but-uncommitted `add` can be published by another client's commit.
+  The adapter reconciles in batched cycles — it stages every change of a poll and lands them with one commit at the cycle's end, and a failed commit leaves the set staged for the next poll's retry.
+  Point one adapter per family at one agent and let it own the staging; another client's commit can publish the adapter's staged work mid-cycle or after a failed cycle.
 - **Rule ids are u32 and never reused**; per-rule stats reset when a rule's entry changes, and the global row is cumulative since agent start.
   A rule that shifts slots because a higher-precedence rule was installed loses its counters and token bucket (STATS/TOKENS are slot-indexed).
 - **A rule with an empty action list** (match-and-count) stops the evaluation scan for matching traffic, hiding lower-precedence rules; exact duplicates of a staged or published rule are rejected.
@@ -171,7 +172,7 @@ bash qa/vm.sh
 ```
 
 This builds release binaries, packs a custom initramfs, and boots a `qemu-system-aarch64` VM (KVM when available, TCG otherwise; `KERNEL=...` overrides the kernel, `QA_TIMEOUT=...` the timeout).
-The agent runs as root on a veth topology whose peer sits in a separate network namespace, so traffic actually crosses the hooked interface, and the scenario driver exercises every RFC 8955 and RFC 8956 match type and action over the wire — one scenario per behavior, S3 through S35 (S32 fills all 16,384 slots and checks per-rule stats isolation across the 16-tier walk, S33 checks that the 16,385th add is refused with `rule_table_full`, S34 derives the sustained walked rate from the sample counter over a saturated window, S35 pins the cross-tier stop carry).
+The agent runs as root on a veth topology whose peer sits in a separate network namespace, so traffic actually crosses the hooked interface, and the scenario driver exercises every RFC 8955 and RFC 8956 match type and action over the wire — one scenario per behavior, S3 through S35 (S32 fills all 16,384 slots and checks per-rule stats isolation across the 16-tier walk, S33 checks that the 16,385th add is refused with `rule_table_full`, S34 derives the sustained walked rate from the sample counter over a fixed 5-second window, S35 pins the cross-tier stop carry).
 Each scenario's premise and its RFC reference are documented next to its implementation in [`qa/qa-scenarios.sh`](qa/qa-scenarios.sh).
 
 The harness prints one `SCENARIO <name> PASS/FAIL` line per scenario and a final `QA_RESULT pass=N fail=M`; the guest's ELF identity (`FLOWSPEC_ELF_MD5`) must match the host build or the round fails even when every scenario passes.

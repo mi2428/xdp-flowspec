@@ -1362,9 +1362,11 @@ scenario_s34() {
     # L5): with the table full (16,383 discard rules on dst-port 2000-18382
     # plus one sample rule on dst-port 18383 that the sort places in the last
     # slot), packets to a port no earlier rule matches drive the worst-case
-    # 16-tier walk over all 16,384 slots. The receiver counts what the walk
-    # delivered over a fixed 5 s window, so the sustained packet rate the
-    # README cites is a measured number, not a derivation. The floor is
+    # 16-tier walk over all 16,384 slots. The rate source is the sample
+    # rule's Sampled counter — the sample rule sits in the last slot, so
+    # every counted packet completed the full 16-tier walk — and the
+    # sustained rate the README cites is that counter divided by the fixed
+    # 5 s window, not a derivation. The floor is
     # deliberately loose (the walk spans 16 tiers — 16x the 0.3.0 walk — and
     # TCG fallback must still pass).
     i=0
@@ -1396,12 +1398,15 @@ scenario_s34() {
     recv_in_netns --port 18383 --timeout 5 --expect 1000000 >/tmp/s34-recv.log 2>&1 &
     recv_pid=$!
     sleep 1
-    # Offer far above what the walk sustains for the whole window: the qdisc
-    # drops what the walk cannot take, so the sample rule's Sampled counter
-    # counts only the packets the walk actually processed. The delivered
-    # count alone cannot measure the walk rate (a 500,000-packet offer fits
-    # the socket buffers, and the count reported the offered rate, not the
-    # walk rate — 0.3.0's 8,000 pps had the same artifact).
+    # The offer is paced at 100,000 pps so the window's input rate is known:
+    # the Sampled counter counts only the packets the walk actually
+    # processed, and a walk that fell behind would leave qdisc drops with
+    # Sampled below the offer. The delivered count alone cannot measure the
+    # walk rate (a 500,000-packet offer fits the socket buffers, and the
+    # count reported the offered rate, not the walk rate — 0.3.0's 8,000 pps
+    # had the same artifact). The round-8 run read sampled == offered ==
+    # 500,000 with zero drops: the walk absorbed the whole paced offer, so
+    # the measured rate is a floor on the walk, not its ceiling.
     send_flow --port 18383 --count 500000 --pps 100000 >/tmp/s34-send.log 2>&1
     # The expectation deliberately exceeds what the walk sustains, so the
     # receiver runs its full window and reports the delivered count at exit.
