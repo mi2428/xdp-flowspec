@@ -11,7 +11,7 @@ use crate::maps::{TIERS_TC, TIERS_XDP};
 use aya_ebpf::{
     bindings::{xdp_action, TC_ACT_OK, TC_ACT_SHOT},
     helpers::{bpf_redirect, bpf_redirect_neigh},
-    macros::{classifier, xdp},
+    macros::classifier,
     programs::{TcContext, XdpContext},
 };
 use engine::Verdict;

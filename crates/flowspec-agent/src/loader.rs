@@ -54,19 +54,23 @@ fn wire_tiers(bpf: &mut Ebpf) -> Result<()> {
         let mut fds = Vec::new();
         for i in 0..count as u32 {
             let name = format!("{prefix}{i:02}");
-            let program: &mut SchedClassifier = if hook == "tc" {
-                bpf.program_mut(&name)
+            if hook == "tc" {
+                let program: &mut SchedClassifier = bpf
+                    .program_mut(&name)
                     .ok_or_else(|| anyhow!("the eBPF object has no {name} program"))?
                     .try_into()
-                    .with_context(|| format!("{name} is not a tc classifier"))?
+                    .with_context(|| format!("{name} is not a tc classifier"))?;
+                program.load().with_context(|| format!("loading {name}"))?;
+                fds.push(program.fd()?.try_clone()?);
             } else {
-                bpf.program_mut(&name)
+                let program: &mut Xdp = bpf
+                    .program_mut(&name)
                     .ok_or_else(|| anyhow!("the eBPF object has no {name} program"))?
                     .try_into()
-                    .with_context(|| format!("{name} is not an XDP program"))?
-            };
-            program.load().with_context(|| format!("loading {name}"))?;
-            fds.push(program.fd()?.try_clone()?);
+                    .with_context(|| format!("{name} is not an XDP program"))?;
+                program.load().with_context(|| format!("loading {name}"))?;
+                fds.push(program.fd()?.try_clone()?);
+            }
         }
         let mut tiers: ProgramArray<_> = bpf
             .map_mut(map_name)
