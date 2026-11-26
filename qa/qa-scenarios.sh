@@ -2016,17 +2016,28 @@ scenario_s41() {
         fail "$name" "no rule id for the policed rule"
         return
     fi
-    recv_in_netns --port 7402 --timeout 6 --expect 200 >/tmp/s41-recv.log 2>&1 &
-    recv_pid=$!
-    sleep 1
+    # The before-shift dump is taken here, before any traffic and before the
+    # receiver: the layout is static from the add onward, and keeping console
+    # I/O out of the phase-A-to-phase-B gap matters because the policed
+    # bucket's burst is one second of its rate - a serial-line dump inside the
+    # gap refills the bucket and would fake a re-grant.
     ctl dump >/tmp/s41-before.txt 2>/dev/null
     slot_before=$(awk -v r="$id_r" 'BEGIN { n = 0 } /"rule_id":/ { id = $2; sub(/,.*/, "", id); if (id == r) print n; n += 1 }' /tmp/s41-before.txt)
-    # A transient ctl failure produces an empty dump; one retry keeps the
-    # scenario from failing on the dump read instead of the migration.
-    if [ -z "$slot_before" ] && [ ! -s /tmp/s41-before.txt ]; then
+    # A raced dump (read before the commit's flip was visible) lacks the rule;
+    # two bounded retries re-read the same static layout.
+    if [ -z "$slot_before" ]; then
+        sleep 0.3
         ctl dump >/tmp/s41-before.txt 2>/dev/null
         slot_before=$(awk -v r="$id_r" 'BEGIN { n = 0 } /"rule_id":/ { id = $2; sub(/,.*/, "", id); if (id == r) print n; n += 1 }' /tmp/s41-before.txt)
     fi
+    if [ -z "$slot_before" ]; then
+        sleep 0.5
+        ctl dump >/tmp/s41-before.txt 2>/dev/null
+        slot_before=$(awk -v r="$id_r" 'BEGIN { n = 0 } /"rule_id":/ { id = $2; sub(/,.*/, "", id); if (id == r) print n; n += 1 }' /tmp/s41-before.txt)
+    fi
+    recv_in_netns --port 7402 --timeout 6 --expect 200 >/tmp/s41-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
     # Phase A drains the 200-packet burst: 1,200 packets at 1,200 pps to an
     # unlistened port, so the bucket ends in steady state (~0 tokens).
     send_flow --port 7401 --count 1200 --pps 1200 >/tmp/s41-a.log 2>&1
@@ -2035,22 +2046,24 @@ scenario_s41() {
     # from slot 0 to slot 1.
     id_h=$(add_rule "$match_h" '[{"kind":"traffic-action","sample":true,"terminal":true}]') || id_h=""
     matched_shift=$(rule_stat "$id_r" 2)
-    ctl dump >/tmp/s41-after.txt 2>/dev/null
-    slot_after=$(awk -v r="$id_r" 'BEGIN { n = 0 } /"rule_id":/ { id = $2; sub(/,.*/, "", id); if (id == r) print n; n += 1 }' /tmp/s41-after.txt)
     # Phase B offers 200 packets right after the shift: a carried-over steady
-    # bucket admits only the refill (~200 pps * the 0.2 s offer, plus whatever
-    # refilled in the short gap), while a re-granted bucket admits a fresh
-    # 200-packet burst on top and delivers the whole offer.
+    # bucket admits only the refill (about 200 pps times the 0.2 s offer plus
+    # the milliseconds the add takes), while a re-granted bucket admits a
+    # fresh 200-packet burst and delivers the whole offer. No console I/O in
+    # this gap - the post-shift layout is dumped after phase B instead (the
+    # layout persists).
     send_flow --port 7402 --count 200 --pps 1000 >/tmp/s41-b.log 2>&1
     wait "$recv_pid"
     delivered=$(sed -n 's/^RECV count=\([0-9][0-9]*\) .*/\1/p' /tmp/s41-recv.log)
     matched_final=$(rule_stat "$id_r" 2)
+    ctl dump >/tmp/s41-after.txt 2>/dev/null
+    slot_after=$(awk -v r="$id_r" 'BEGIN { n = 0 } /"rule_id":/ { id = $2; sub(/,.*/, "", id); if (id == r) print n; n += 1 }' /tmp/s41-after.txt)
     ctl flush >/dev/null 2>&1
     ctl commit >/dev/null 2>&1
 
     reason=""
     [ -n "$id_h" ] || reason="$reason the-higher-precedence-rule-was-rejected"
-    [ "$slot_before" = 0 ] || reason="$reason slot-before=${slot_before:-missing}-want=0 dump=$(head -c 400 /tmp/s41-before.txt 2>/dev/null | tr '\n' ' ')"
+    [ "$slot_before" = 0 ] || reason="$reason slot-before=${slot_before:-missing}-want=0 id=$id_r dump=$(head -c 300 /tmp/s41-before.txt 2>/dev/null | tr '\n' ' ')"
     [ "$slot_after" = 1 ] || reason="$reason slot-after=${slot_after:-missing}-want=1"
     [ "$matched_a" = 1200 ] || reason="$reason matched-before-shift=$matched_a-want=1200"
     [ "$matched_shift" = "$matched_a" ] || reason="$reason matched-after-shift=$matched_shift-want=$matched_a (the slot move reset the counters?)"
