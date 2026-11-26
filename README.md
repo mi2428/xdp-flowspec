@@ -53,6 +53,7 @@ The programs are never recompiled or reloaded while rules change; on commit, the
 | `flowspecctl` | CLI client for the agent's control socket. |
 | `flowspec-gobgp` | GoBGP v4 gRPC integration: `flowspec-gobgpd` reconciles the agent's rule set from gobgpd's FlowSpec table; `flowspec-gobgp-inject` pushes a FlowSpec route into gobgpd. |
 | `flowspec-qa` | Traffic generator and receiver used by the QA VM: paced UDP plus raw senders for optioned IPv4, ICMP, TCP flags, fragment pairs, and full IPv6 datagrams. |
+| `flowspec-metrics` | Prometheus exporter: polls the agent's control socket and serves the data plane counters as text. |
 
 ## Build
 
@@ -128,6 +129,19 @@ A learned action the adapter cannot represent (for example `traffic-rate-packets
 > Without it, BGP-learned redirect rules are skipped with a warning and never reach the data plane.
 
 `flowspec-gobgp-inject add` pushes one route into gobgpd's global table over the gRPC AddPath API, installing it in the agent too when `--agent` is given, and `flowspec-gobgp-inject list` prints the global table as NLRI hex plus actions JSON.
+
+### Metrics
+
+`flowspec-metrics` polls the agent's control socket on an interval and serves the counters as Prometheus text.
+
+```sh
+flowspec-metrics --listen 127.0.0.1:9105 --socket /run/flowspec/agent.sock --poll-secs 10
+```
+
+The endpoint exposes `flowspec_rule_matched_packets`, `flowspec_rule_passed_packets`, `flowspec_rule_sampled_packets`, `flowspec_rule_dropped_packets` and `flowspec_rule_marked_packets` with a `rule_id` label per rule, plus the agent's aggregate row as `rule_id="global"`.
+`flowspec_agent_up` is 1 while the last poll succeeded and 0 otherwise, and `flowspec_agent_uptime_seconds` counts the time the agent has been continuously reachable: the control protocol carries no agent start time, so the clock runs from the first successful poll and resets after any failed poll.
+While the agent is down the exporter keeps serving the counters from the last successful poll next to `flowspec_agent_up 0`, so scrape series do not churn on an outage.
+For systemd deployments [`systemd/`](systemd) ships unit files for the agent, the gobgpd adapter and the exporter, and [`pkg/PKGBUILD`](pkg/PKGBUILD) packages the binaries and units for Arch Linux.
 
 ## Capacity and Boundaries
 
