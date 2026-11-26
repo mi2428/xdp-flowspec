@@ -10,7 +10,7 @@ cd "$root"
 
 probe=${PROBE:-}
 if [ -z "$probe" ]; then
-    echo "qa/probe.sh: set PROBE=<program-name> (e.g. flowspec_probe_capacity)" >&2
+    echo "qa/probe.sh: set PROBE=<program-name> (e.g. flowspec_probe_contain)" >&2
     exit 2
 fi
 
