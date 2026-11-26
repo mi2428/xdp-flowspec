@@ -47,14 +47,20 @@ pub extern "C" fn flowspec_xdp_tier00(ctx: *mut aya_ebpf::bindings::xdp_md) -> i
     map_xdp_i32(engine::hook_verdict())
 }
 
-#[classifier]
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "classifier")]
 #[inline(never)]
-pub fn flowspec_tc_tier00(ctx: TcContext) -> i32 {
-    let packet = TcPacket::new(&ctx);
+pub extern "C" fn flowspec_tc_tier00(ctx: *mut aya_ebpf::bindings::__sk_buff) -> i32 {
+    let tc_ctx = TcContext::new(unsafe {
+        // SAFETY: the classifier entry point always receives a live skb
+        // pointer from the kernel; it is never null.
+        core::ptr::NonNull::new_unchecked(ctx)
+    });
+    let packet = TcPacket::new(&tc_ctx);
     if engine::tier_walk(&packet, 0) {
         // SAFETY: as in the XDP tier.
         unsafe {
-            let _ = TIERS_TC.tail_call(&ctx, 1);
+            let _ = TIERS_TC.tail_call(&tc_ctx, 1);
         }
     }
     engine::finish(&packet);
@@ -77,14 +83,20 @@ pub extern "C" fn flowspec_xdp_tier01(ctx: *mut aya_ebpf::bindings::xdp_md) -> i
     map_xdp_i32(engine::hook_verdict())
 }
 
-#[classifier]
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "classifier")]
 #[inline(never)]
-pub fn flowspec_tc_tier01(ctx: TcContext) -> i32 {
-    let packet = TcPacket::new(&ctx);
+pub extern "C" fn flowspec_tc_tier01(ctx: *mut aya_ebpf::bindings::__sk_buff) -> i32 {
+    let tc_ctx = TcContext::new(unsafe {
+        // SAFETY: the classifier entry point always receives a live skb
+        // pointer from the kernel; it is never null.
+        core::ptr::NonNull::new_unchecked(ctx)
+    });
+    let packet = TcPacket::new(&tc_ctx);
     if engine::tier_walk(&packet, 1) {
         // SAFETY: as in the XDP tier.
         unsafe {
-            let _ = TIERS_TC.tail_call(&ctx, 2);
+            let _ = TIERS_TC.tail_call(&tc_ctx, 2);
         }
     }
     engine::finish(&packet);
@@ -107,14 +119,20 @@ pub extern "C" fn flowspec_xdp_tier02(ctx: *mut aya_ebpf::bindings::xdp_md) -> i
     map_xdp_i32(engine::hook_verdict())
 }
 
-#[classifier]
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "classifier")]
 #[inline(never)]
-pub fn flowspec_tc_tier02(ctx: TcContext) -> i32 {
-    let packet = TcPacket::new(&ctx);
+pub extern "C" fn flowspec_tc_tier02(ctx: *mut aya_ebpf::bindings::__sk_buff) -> i32 {
+    let tc_ctx = TcContext::new(unsafe {
+        // SAFETY: the classifier entry point always receives a live skb
+        // pointer from the kernel; it is never null.
+        core::ptr::NonNull::new_unchecked(ctx)
+    });
+    let packet = TcPacket::new(&tc_ctx);
     if engine::tier_walk(&packet, 2) {
         // SAFETY: as in the XDP tier.
         unsafe {
-            let _ = TIERS_TC.tail_call(&ctx, 3);
+            let _ = TIERS_TC.tail_call(&tc_ctx, 3);
         }
     }
     engine::finish(&packet);
@@ -137,14 +155,20 @@ pub extern "C" fn flowspec_xdp_tier03(ctx: *mut aya_ebpf::bindings::xdp_md) -> i
     map_xdp_i32(engine::hook_verdict())
 }
 
-#[classifier]
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "classifier")]
 #[inline(never)]
-pub fn flowspec_tc_tier03(ctx: TcContext) -> i32 {
-    let packet = TcPacket::new(&ctx);
+pub extern "C" fn flowspec_tc_tier03(ctx: *mut aya_ebpf::bindings::__sk_buff) -> i32 {
+    let tc_ctx = TcContext::new(unsafe {
+        // SAFETY: the classifier entry point always receives a live skb
+        // pointer from the kernel; it is never null.
+        core::ptr::NonNull::new_unchecked(ctx)
+    });
+    let packet = TcPacket::new(&tc_ctx);
     if engine::tier_walk(&packet, 3) {
         // SAFETY: as in the XDP tier.
         unsafe {
-            let _ = TIERS_TC.tail_call(&ctx, 4);
+            let _ = TIERS_TC.tail_call(&tc_ctx, 4);
         }
     }
     engine::finish(&packet);
@@ -167,14 +191,20 @@ pub extern "C" fn flowspec_xdp_tier04(ctx: *mut aya_ebpf::bindings::xdp_md) -> i
     map_xdp_i32(engine::hook_verdict())
 }
 
-#[classifier]
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "classifier")]
 #[inline(never)]
-pub fn flowspec_tc_tier04(ctx: TcContext) -> i32 {
-    let packet = TcPacket::new(&ctx);
+pub extern "C" fn flowspec_tc_tier04(ctx: *mut aya_ebpf::bindings::__sk_buff) -> i32 {
+    let tc_ctx = TcContext::new(unsafe {
+        // SAFETY: the classifier entry point always receives a live skb
+        // pointer from the kernel; it is never null.
+        core::ptr::NonNull::new_unchecked(ctx)
+    });
+    let packet = TcPacket::new(&tc_ctx);
     if engine::tier_walk(&packet, 4) {
         // SAFETY: as in the XDP tier.
         unsafe {
-            let _ = TIERS_TC.tail_call(&ctx, 5);
+            let _ = TIERS_TC.tail_call(&tc_ctx, 5);
         }
     }
     engine::finish(&packet);
@@ -197,14 +227,20 @@ pub extern "C" fn flowspec_xdp_tier05(ctx: *mut aya_ebpf::bindings::xdp_md) -> i
     map_xdp_i32(engine::hook_verdict())
 }
 
-#[classifier]
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "classifier")]
 #[inline(never)]
-pub fn flowspec_tc_tier05(ctx: TcContext) -> i32 {
-    let packet = TcPacket::new(&ctx);
+pub extern "C" fn flowspec_tc_tier05(ctx: *mut aya_ebpf::bindings::__sk_buff) -> i32 {
+    let tc_ctx = TcContext::new(unsafe {
+        // SAFETY: the classifier entry point always receives a live skb
+        // pointer from the kernel; it is never null.
+        core::ptr::NonNull::new_unchecked(ctx)
+    });
+    let packet = TcPacket::new(&tc_ctx);
     if engine::tier_walk(&packet, 5) {
         // SAFETY: as in the XDP tier.
         unsafe {
-            let _ = TIERS_TC.tail_call(&ctx, 6);
+            let _ = TIERS_TC.tail_call(&tc_ctx, 6);
         }
     }
     engine::finish(&packet);
@@ -227,14 +263,20 @@ pub extern "C" fn flowspec_xdp_tier06(ctx: *mut aya_ebpf::bindings::xdp_md) -> i
     map_xdp_i32(engine::hook_verdict())
 }
 
-#[classifier]
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "classifier")]
 #[inline(never)]
-pub fn flowspec_tc_tier06(ctx: TcContext) -> i32 {
-    let packet = TcPacket::new(&ctx);
+pub extern "C" fn flowspec_tc_tier06(ctx: *mut aya_ebpf::bindings::__sk_buff) -> i32 {
+    let tc_ctx = TcContext::new(unsafe {
+        // SAFETY: the classifier entry point always receives a live skb
+        // pointer from the kernel; it is never null.
+        core::ptr::NonNull::new_unchecked(ctx)
+    });
+    let packet = TcPacket::new(&tc_ctx);
     if engine::tier_walk(&packet, 6) {
         // SAFETY: as in the XDP tier.
         unsafe {
-            let _ = TIERS_TC.tail_call(&ctx, 7);
+            let _ = TIERS_TC.tail_call(&tc_ctx, 7);
         }
     }
     engine::finish(&packet);
@@ -257,14 +299,20 @@ pub extern "C" fn flowspec_xdp_tier07(ctx: *mut aya_ebpf::bindings::xdp_md) -> i
     map_xdp_i32(engine::hook_verdict())
 }
 
-#[classifier]
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "classifier")]
 #[inline(never)]
-pub fn flowspec_tc_tier07(ctx: TcContext) -> i32 {
-    let packet = TcPacket::new(&ctx);
+pub extern "C" fn flowspec_tc_tier07(ctx: *mut aya_ebpf::bindings::__sk_buff) -> i32 {
+    let tc_ctx = TcContext::new(unsafe {
+        // SAFETY: the classifier entry point always receives a live skb
+        // pointer from the kernel; it is never null.
+        core::ptr::NonNull::new_unchecked(ctx)
+    });
+    let packet = TcPacket::new(&tc_ctx);
     if engine::tier_walk(&packet, 7) {
         // SAFETY: as in the XDP tier.
         unsafe {
-            let _ = TIERS_TC.tail_call(&ctx, 8);
+            let _ = TIERS_TC.tail_call(&tc_ctx, 8);
         }
     }
     engine::finish(&packet);
@@ -287,14 +335,20 @@ pub extern "C" fn flowspec_xdp_tier08(ctx: *mut aya_ebpf::bindings::xdp_md) -> i
     map_xdp_i32(engine::hook_verdict())
 }
 
-#[classifier]
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "classifier")]
 #[inline(never)]
-pub fn flowspec_tc_tier08(ctx: TcContext) -> i32 {
-    let packet = TcPacket::new(&ctx);
+pub extern "C" fn flowspec_tc_tier08(ctx: *mut aya_ebpf::bindings::__sk_buff) -> i32 {
+    let tc_ctx = TcContext::new(unsafe {
+        // SAFETY: the classifier entry point always receives a live skb
+        // pointer from the kernel; it is never null.
+        core::ptr::NonNull::new_unchecked(ctx)
+    });
+    let packet = TcPacket::new(&tc_ctx);
     if engine::tier_walk(&packet, 8) {
         // SAFETY: as in the XDP tier.
         unsafe {
-            let _ = TIERS_TC.tail_call(&ctx, 9);
+            let _ = TIERS_TC.tail_call(&tc_ctx, 9);
         }
     }
     engine::finish(&packet);
@@ -317,14 +371,20 @@ pub extern "C" fn flowspec_xdp_tier09(ctx: *mut aya_ebpf::bindings::xdp_md) -> i
     map_xdp_i32(engine::hook_verdict())
 }
 
-#[classifier]
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "classifier")]
 #[inline(never)]
-pub fn flowspec_tc_tier09(ctx: TcContext) -> i32 {
-    let packet = TcPacket::new(&ctx);
+pub extern "C" fn flowspec_tc_tier09(ctx: *mut aya_ebpf::bindings::__sk_buff) -> i32 {
+    let tc_ctx = TcContext::new(unsafe {
+        // SAFETY: the classifier entry point always receives a live skb
+        // pointer from the kernel; it is never null.
+        core::ptr::NonNull::new_unchecked(ctx)
+    });
+    let packet = TcPacket::new(&tc_ctx);
     if engine::tier_walk(&packet, 9) {
         // SAFETY: as in the XDP tier.
         unsafe {
-            let _ = TIERS_TC.tail_call(&ctx, 10);
+            let _ = TIERS_TC.tail_call(&tc_ctx, 10);
         }
     }
     engine::finish(&packet);
@@ -347,14 +407,20 @@ pub extern "C" fn flowspec_xdp_tier10(ctx: *mut aya_ebpf::bindings::xdp_md) -> i
     map_xdp_i32(engine::hook_verdict())
 }
 
-#[classifier]
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "classifier")]
 #[inline(never)]
-pub fn flowspec_tc_tier10(ctx: TcContext) -> i32 {
-    let packet = TcPacket::new(&ctx);
+pub extern "C" fn flowspec_tc_tier10(ctx: *mut aya_ebpf::bindings::__sk_buff) -> i32 {
+    let tc_ctx = TcContext::new(unsafe {
+        // SAFETY: the classifier entry point always receives a live skb
+        // pointer from the kernel; it is never null.
+        core::ptr::NonNull::new_unchecked(ctx)
+    });
+    let packet = TcPacket::new(&tc_ctx);
     if engine::tier_walk(&packet, 10) {
         // SAFETY: as in the XDP tier.
         unsafe {
-            let _ = TIERS_TC.tail_call(&ctx, 11);
+            let _ = TIERS_TC.tail_call(&tc_ctx, 11);
         }
     }
     engine::finish(&packet);
@@ -377,14 +443,20 @@ pub extern "C" fn flowspec_xdp_tier11(ctx: *mut aya_ebpf::bindings::xdp_md) -> i
     map_xdp_i32(engine::hook_verdict())
 }
 
-#[classifier]
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "classifier")]
 #[inline(never)]
-pub fn flowspec_tc_tier11(ctx: TcContext) -> i32 {
-    let packet = TcPacket::new(&ctx);
+pub extern "C" fn flowspec_tc_tier11(ctx: *mut aya_ebpf::bindings::__sk_buff) -> i32 {
+    let tc_ctx = TcContext::new(unsafe {
+        // SAFETY: the classifier entry point always receives a live skb
+        // pointer from the kernel; it is never null.
+        core::ptr::NonNull::new_unchecked(ctx)
+    });
+    let packet = TcPacket::new(&tc_ctx);
     if engine::tier_walk(&packet, 11) {
         // SAFETY: as in the XDP tier.
         unsafe {
-            let _ = TIERS_TC.tail_call(&ctx, 12);
+            let _ = TIERS_TC.tail_call(&tc_ctx, 12);
         }
     }
     engine::finish(&packet);
@@ -407,14 +479,20 @@ pub extern "C" fn flowspec_xdp_tier12(ctx: *mut aya_ebpf::bindings::xdp_md) -> i
     map_xdp_i32(engine::hook_verdict())
 }
 
-#[classifier]
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "classifier")]
 #[inline(never)]
-pub fn flowspec_tc_tier12(ctx: TcContext) -> i32 {
-    let packet = TcPacket::new(&ctx);
+pub extern "C" fn flowspec_tc_tier12(ctx: *mut aya_ebpf::bindings::__sk_buff) -> i32 {
+    let tc_ctx = TcContext::new(unsafe {
+        // SAFETY: the classifier entry point always receives a live skb
+        // pointer from the kernel; it is never null.
+        core::ptr::NonNull::new_unchecked(ctx)
+    });
+    let packet = TcPacket::new(&tc_ctx);
     if engine::tier_walk(&packet, 12) {
         // SAFETY: as in the XDP tier.
         unsafe {
-            let _ = TIERS_TC.tail_call(&ctx, 13);
+            let _ = TIERS_TC.tail_call(&tc_ctx, 13);
         }
     }
     engine::finish(&packet);
@@ -437,14 +515,20 @@ pub extern "C" fn flowspec_xdp_tier13(ctx: *mut aya_ebpf::bindings::xdp_md) -> i
     map_xdp_i32(engine::hook_verdict())
 }
 
-#[classifier]
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "classifier")]
 #[inline(never)]
-pub fn flowspec_tc_tier13(ctx: TcContext) -> i32 {
-    let packet = TcPacket::new(&ctx);
+pub extern "C" fn flowspec_tc_tier13(ctx: *mut aya_ebpf::bindings::__sk_buff) -> i32 {
+    let tc_ctx = TcContext::new(unsafe {
+        // SAFETY: the classifier entry point always receives a live skb
+        // pointer from the kernel; it is never null.
+        core::ptr::NonNull::new_unchecked(ctx)
+    });
+    let packet = TcPacket::new(&tc_ctx);
     if engine::tier_walk(&packet, 13) {
         // SAFETY: as in the XDP tier.
         unsafe {
-            let _ = TIERS_TC.tail_call(&ctx, 14);
+            let _ = TIERS_TC.tail_call(&tc_ctx, 14);
         }
     }
     engine::finish(&packet);
@@ -467,14 +551,20 @@ pub extern "C" fn flowspec_xdp_tier14(ctx: *mut aya_ebpf::bindings::xdp_md) -> i
     map_xdp_i32(engine::hook_verdict())
 }
 
-#[classifier]
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "classifier")]
 #[inline(never)]
-pub fn flowspec_tc_tier14(ctx: TcContext) -> i32 {
-    let packet = TcPacket::new(&ctx);
+pub extern "C" fn flowspec_tc_tier14(ctx: *mut aya_ebpf::bindings::__sk_buff) -> i32 {
+    let tc_ctx = TcContext::new(unsafe {
+        // SAFETY: the classifier entry point always receives a live skb
+        // pointer from the kernel; it is never null.
+        core::ptr::NonNull::new_unchecked(ctx)
+    });
+    let packet = TcPacket::new(&tc_ctx);
     if engine::tier_walk(&packet, 14) {
         // SAFETY: as in the XDP tier.
         unsafe {
-            let _ = TIERS_TC.tail_call(&ctx, 15);
+            let _ = TIERS_TC.tail_call(&tc_ctx, 15);
         }
     }
     engine::finish(&packet);
@@ -497,14 +587,20 @@ pub extern "C" fn flowspec_xdp_tier15(ctx: *mut aya_ebpf::bindings::xdp_md) -> i
     map_xdp_i32(engine::hook_verdict())
 }
 
-#[classifier]
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "classifier")]
 #[inline(never)]
-pub fn flowspec_tc_tier15(ctx: TcContext) -> i32 {
-    let packet = TcPacket::new(&ctx);
+pub extern "C" fn flowspec_tc_tier15(ctx: *mut aya_ebpf::bindings::__sk_buff) -> i32 {
+    let tc_ctx = TcContext::new(unsafe {
+        // SAFETY: the classifier entry point always receives a live skb
+        // pointer from the kernel; it is never null.
+        core::ptr::NonNull::new_unchecked(ctx)
+    });
+    let packet = TcPacket::new(&tc_ctx);
     if engine::tier_walk(&packet, 15) {
         // SAFETY: as in the XDP tier.
         unsafe {
-            let _ = TIERS_TC.tail_call(&ctx, 16);
+            let _ = TIERS_TC.tail_call(&tc_ctx, 16);
         }
     }
     engine::finish(&packet);
@@ -525,13 +621,21 @@ fn map_xdp_i32(verdict: Verdict) -> i32 {
         }
     }
 }
-#[classifier]
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "classifier")]
 #[inline(never)]
-pub fn flowspec_tc(ctx: TcContext) -> i32 {
-    // SAFETY: as in the XDP entry; the TC classifiers return int, which the
-    // check_btf tail-call hardening accepts.
+pub extern "C" fn flowspec_tc(ctx: *mut aya_ebpf::bindings::__sk_buff) -> i32 {
+    // SAFETY: as in the XDP entry. Declared without the #[classifier]
+    // wrapper: the check_btf tail-call hardening inspects the BTF return of
+    // the tail-calling function, and the XDP side measured the manual
+    // no_mangle int form loading where the wrapper form is rejected.
+    let tc_ctx = TcContext::new(unsafe {
+        // SAFETY: the classifier entry point always receives a live skb
+        // pointer from the kernel; it is never null.
+        core::ptr::NonNull::new_unchecked(ctx)
+    });
     unsafe {
-        let _ = TIERS_TC.tail_call(&ctx, 0);
+        let _ = TIERS_TC.tail_call(&tc_ctx, 0);
     }
     TC_ACT_OK
 }
