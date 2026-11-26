@@ -79,21 +79,6 @@ pub fn write_state(state: &ChunkState) {
     }
 }
 
-pub fn selected_rules() -> &'static Array<FsRuleEntry> {
-    // E16: ACTIVE only selects a table. The agent publishes a rule set by
-    // writing the inactive table, sleeping ~200 ms (store/mod.rs) and then
-    // flipping this value; the sleep is a torn-read HEURISTIC, not a kernel
-    // ordering guarantee — a packet-side reader suspended across it can
-    // still observe a half-written FsRuleEntry, while XDP/TC runs are
-    // microsecond-scale, so packet input alone cannot reach the window.
-    let generation = ACTIVE.get(0).copied().unwrap_or(0);
-    if generation & 1 == 0 {
-        &RULES0
-    } else {
-        &RULES1
-    }
-}
-
 pub fn bump(rule_id: u32, kind: StatsKind) {
     bump_at(rule_id * STATS_STRIDE + u32::from(kind.as_u8()));
 }
