@@ -7,7 +7,7 @@ use flowspec_common::fib::{
     MAX_RULES,
 };
 
-use crate::store::FibBackend;
+use crate::store::{FibBackend, SlotMove};
 
 /// `Pod` is a foreign trait, so map values need a local wrapper around the
 /// shared `FsRuleEntry` layout.
@@ -22,13 +22,13 @@ struct MapRuleEntry(FsRuleEntry);
 // value on either side; only the named fields are.
 unsafe impl Pod for MapRuleEntry {}
 
-/// Mirror of the eBPF-side `TokenBucket` (maps.rs) for zeroing a slot's
-/// per-CPU buckets at commit.
+/// Mirror of the eBPF-side `TokenBucket` (maps.rs) for copying a slot's
+/// per-CPU buckets to another slot at commit, and for zeroing them.
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct MapTokenBucket {
-    last_ns: u64,
-    tokens: u64,
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct MapTokenBucket {
+    pub(crate) last_ns: u64,
+    pub(crate) tokens: u64,
 }
 
 // SAFETY: `#[repr(C)]` over two `u64`s; every bit pattern is a valid value.
@@ -111,6 +111,10 @@ impl FibBackend for AyaFib {
         Ok(())
     }
 
+    fn migrate_rule_state(&mut self, moves: &[SlotMove]) -> Result<()> {
+        AyaFib::migrate_rule_state(self, moves)
+    }
+
     fn zero_rule_state(&mut self, slots: &[usize]) -> Result<()> {
         AyaFib::zero_rule_state(self, slots)
     }
@@ -153,6 +157,76 @@ impl FibBackend for AyaFib {
 }
 
 impl AyaFib {
+    fn migrate_rule_state(&mut self, moves: &[SlotMove]) -> Result<()> {
+        if moves.is_empty() {
+            return Ok(());
+        }
+        let kinds = stats_stride()?;
+
+        let map = self
+            .bpf
+            .map_mut(MAP_STATS)
+            .ok_or_else(|| anyhow!("the eBPF object has no {MAP_STATS} map"))?;
+        let mut stats: PerCpuArray<_, u64> = PerCpuArray::try_from(map)
+            .with_context(|| format!("{MAP_STATS} is not a u64 array"))?;
+        // Read every source row before writing any destination: inserting a
+        // rule shifts a run of later slots by one, so the destination of one
+        // move is the source of the next, and a rule can even trade slots
+        // with another.
+        let mut rows: Vec<(u32, Vec<PerCpuValues<u64>>)> = Vec::with_capacity(moves.len());
+        for mv in moves {
+            let from = u32::try_from(mv.from).context("stats slot index exceeds u32")?;
+            let mut values = Vec::with_capacity(StatsKind::COUNT);
+            for kind in 0..kinds {
+                let index = from
+                    .checked_mul(kinds)
+                    .and_then(|base| base.checked_add(kind))
+                    .context("stats map index overflow")?;
+                values.push(
+                    stats
+                        .get(&index, 0)
+                        .with_context(|| format!("reading {MAP_STATS}[{index}]"))?,
+                );
+            }
+            let to = u32::try_from(mv.to).context("stats slot index exceeds u32")?;
+            rows.push((to, values));
+        }
+        for (to, values) in rows {
+            for (kind, value) in values.into_iter().enumerate() {
+                let kind = u32::try_from(kind).context("stats kind index exceeds u32")?;
+                let index = to
+                    .checked_mul(kinds)
+                    .and_then(|base| base.checked_add(kind))
+                    .context("stats map index overflow")?;
+                stats
+                    .set(index, value, 0)
+                    .with_context(|| format!("writing {MAP_STATS}[{index}]"))?;
+            }
+        }
+
+        let map = self
+            .bpf
+            .map_mut(MAP_TOKENS)
+            .ok_or_else(|| anyhow!("the eBPF object has no {MAP_TOKENS} map"))?;
+        let mut tokens: PerCpuArray<_, MapTokenBucket> = PerCpuArray::try_from(map)
+            .with_context(|| format!("{MAP_TOKENS} is not a token-bucket array"))?;
+        let mut buckets: Vec<(u32, PerCpuValues<MapTokenBucket>)> = Vec::with_capacity(moves.len());
+        for mv in moves {
+            let from = u32::try_from(mv.from).context("token slot index exceeds u32")?;
+            let bucket = tokens
+                .get(&from, 0)
+                .with_context(|| format!("reading {MAP_TOKENS}[{from}]"))?;
+            let to = u32::try_from(mv.to).context("token slot index exceeds u32")?;
+            buckets.push((to, bucket));
+        }
+        for (to, bucket) in buckets {
+            tokens
+                .set(to, bucket, 0)
+                .with_context(|| format!("writing {MAP_TOKENS}[{to}]"))?;
+        }
+        Ok(())
+    }
+
     fn zero_rule_state(&mut self, slots: &[usize]) -> Result<()> {
         if slots.is_empty() {
             return Ok(());
@@ -160,11 +234,12 @@ impl AyaFib {
         let cpus = usize::try_from(nr_cpus().map_err(|(_, err)| anyhow!(err))?.get())
             .context("reading the CPU count")?;
 
-        // STATS/TOKENS are indexed by slot, not by rule id: only a slot whose
-        // entry changed may be reset, otherwise a commit would re-grant every
-        // rate-limit bucket and wipe the counters of unchanged rules (E6).
-        // The global row (slot MAX_RULES) is left alone: it stays cumulative
-        // since daemon start while per-rule rows are per publication.
+        // STATS/TOKENS are indexed by slot, not by rule id: only a slot that
+        // received a rule with no published state may be reset, otherwise a
+        // commit would re-grant rate-limit buckets and wipe the counters of
+        // rules that carried over (E6). The global row (slot MAX_RULES) is
+        // left alone: it stays cumulative since daemon start while per-rule
+        // rows are per publication.
         let map = self
             .bpf
             .map_mut(MAP_STATS)

@@ -4,10 +4,12 @@ use std::time::Duration;
 use flowspec_common::proto::{Op, RuleJson};
 
 use super::*;
+use crate::backend::MapTokenBucket;
 use crate::convert::prepare_rule;
 use crate::redirect_table::RedirectTable;
 use crate::test_support::{
     numeric, prefix_rule, redirect, redirect_unresolved, rule, FakeFib, Faults, ManualClock,
+    FAKE_CPUS,
 };
 
 fn store() -> RuleStore<FakeFib, ManualClock> {
@@ -162,7 +164,8 @@ async fn stats_sum_slots_and_the_data_plane_global_row() {
     let narrow = store.add_rule(&prefix_rule("10.0.2.0", 24, 25)).unwrap();
     let broad = store.add_rule(&prefix_rule("10.0.0.0", 8, 25)).unwrap();
     store.commit().await.unwrap();
-    store.backend.stats = vec![[2, 3, 4, 5, 6], [7, 8, 9, 10, 11]];
+    store.backend.set_slot_stats(0, [2, 3, 4, 5, 6]);
+    store.backend.set_slot_stats(1, [7, 8, 9, 10, 11]);
     store.backend.global_stats = [0, 100, 0, 0, 0];
 
     let (per_rule, global) = store.stats().unwrap();
@@ -271,17 +274,19 @@ async fn a_queued_redirect_removal_runs_before_the_new_entries_are_written() {
     store.commit().await.unwrap();
 
     let calls = &store.backend.calls;
-    let tail = &calls[calls.len() - 5..];
+    let tail = &calls[calls.len() - 6..];
     assert_eq!(
         tail,
         [
             "remove_redirects",
             "write_redirects",
             "write_rules",
+            "migrate_rule_state",
             "flip_active",
             "zero_rule_state"
         ],
-        "a full REDIR map must not strand the queued ids behind write_redirects"
+        "a full REDIR map must not strand the queued ids behind write_redirects, \
+         and the slot state migrates before the flip"
     );
 }
 
@@ -351,7 +356,8 @@ async fn recommitting_an_unchanged_set_keeps_the_slot_state() {
     );
 
     store.backend.zeroed_slots.clear();
-    store.backend.stats = vec![[2, 3, 4, 5, 6], [7, 8, 9, 10, 11]];
+    store.backend.set_slot_stats(0, [2, 3, 4, 5, 6]);
+    store.backend.set_slot_stats(1, [7, 8, 9, 10, 11]);
     store.commit().await.unwrap();
     assert!(
         store.backend.zeroed_slots.is_empty(),
@@ -369,7 +375,8 @@ async fn only_the_slot_whose_rule_changed_is_reset() {
     store.add_rule(&prefix_rule("10.0.0.0", 8, 443)).unwrap();
     store.commit().await.unwrap();
     store.backend.zeroed_slots.clear();
-    store.backend.stats = vec![[2, 3, 4, 5, 6], [7, 8, 9, 10, 11]];
+    store.backend.set_slot_stats(0, [2, 3, 4, 5, 6]);
+    store.backend.set_slot_stats(1, [7, 8, 9, 10, 11]);
 
     store.del_rule(narrow).unwrap();
     store.add_rule(&prefix_rule("10.0.2.0", 24, 80)).unwrap();
@@ -382,6 +389,124 @@ async fn only_the_slot_whose_rule_changed_is_reset() {
         per_rule[1].matched, 7,
         "the rule that kept its slot keeps its counters"
     );
+}
+
+/// One slot's recorded rows, with a value that differs on every CPU and kind
+/// so a migration that drops, duplicates or reorders one fails.
+fn recorded_rows(base: u64) -> (Vec<[u64; StatsKind::COUNT]>, Vec<MapTokenBucket>) {
+    let stats = (0..FAKE_CPUS)
+        .map(|cpu| {
+            let seed = base + cpu as u64;
+            [seed, seed + 1, seed + 2, seed + 3, seed + 4]
+        })
+        .collect();
+    let tokens = (0..FAKE_CPUS)
+        .map(|cpu| MapTokenBucket {
+            last_ns: base * 1_000 + cpu as u64,
+            tokens: base + cpu as u64,
+        })
+        .collect();
+    (stats, tokens)
+}
+
+#[tokio::test]
+async fn a_rule_that_shifts_slot_keeps_its_counters_and_bucket() {
+    let mut store = store();
+    // The /32 is the most specific prefix there is, so it keeps slot 0; the
+    // /20 inserted below outranks only the rules after slot 1, which pushes
+    // them down as one chain (2 -> 3 -> 4) and leaves slots 0 and 1 in place.
+    let pinned = store.add_rule(&prefix_rule("10.0.2.7", 32, 25)).unwrap();
+    let near = store.add_rule(&prefix_rule("10.0.2.0", 24, 25)).unwrap();
+    let middle = store.add_rule(&prefix_rule("10.0.0.0", 16, 25)).unwrap();
+    let far = store.add_rule(&prefix_rule("10.0.0.0", 8, 25)).unwrap();
+    let published = |store: &RuleStore<FakeFib, ManualClock>| -> Vec<u32> {
+        store.dump().0.iter().map(|rule| rule.rule_id).collect()
+    };
+    store.commit().await.unwrap();
+    assert_eq!(published(&store), vec![pinned, near, middle, far]);
+    store.backend.zeroed_slots.clear();
+
+    // Every rule gets its own rows, with a value that differs on every CPU:
+    // a token bucket whose last_ns is set is one the data plane has used, so
+    // zeroing it would re-grant the full burst and fail the assertion.
+    for (slot, base) in [(0, 100), (1, 200), (2, 300), (3, 400)] {
+        let (stats, tokens) = recorded_rows(base);
+        store.backend.stats[slot] = stats;
+        store.backend.tokens[slot] = tokens;
+    }
+    let recorded_stats = store.backend.stats.clone();
+    let recorded_tokens = store.backend.tokens.clone();
+
+    let inserted = store.add_rule(&prefix_rule("10.0.0.0", 20, 25)).unwrap();
+    store.commit().await.unwrap();
+
+    assert_eq!(published(&store), vec![pinned, near, inserted, middle, far]);
+    assert_eq!(
+        store.backend.moved,
+        vec![SlotMove { from: 2, to: 3 }, SlotMove { from: 3, to: 4 }],
+        "the mapping is by rule id, and a chained move keeps its direction"
+    );
+    assert_eq!(
+        store.backend.stats[0], recorded_stats[0],
+        "the untouched rule"
+    );
+    assert_eq!(store.backend.tokens[0], recorded_tokens[0]);
+    assert_eq!(store.backend.stats[1], recorded_stats[1]);
+    assert_eq!(store.backend.tokens[1], recorded_tokens[1]);
+    assert_eq!(
+        store.backend.stats[3], recorded_stats[2],
+        "the shifted rule's per-CPU counters"
+    );
+    assert_eq!(store.backend.tokens[3], recorded_tokens[2]);
+    assert_eq!(store.backend.stats[4], recorded_stats[3]);
+    assert_eq!(store.backend.tokens[4], recorded_tokens[3]);
+    assert_eq!(
+        store.backend.stats[2],
+        vec![[0; StatsKind::COUNT]; FAKE_CPUS],
+        "the slot the new rule took starts fresh"
+    );
+    assert_eq!(store.backend.zeroed_slots, vec![2]);
+
+    // The summed read the API serves is the same number the rules had before
+    // the shift, and only the new rule starts at zero.
+    let sum = |base: u64| (0..FAKE_CPUS as u64).map(|cpu| base + cpu).sum::<u64>();
+    let (per_rule, _) = store.stats().unwrap();
+    let matched = |id: u32| {
+        per_rule
+            .iter()
+            .find(|stats| stats.rule_id == id)
+            .expect("the rule is published")
+            .matched
+    };
+    assert_eq!(matched(pinned), sum(100));
+    assert_eq!(matched(near), sum(200));
+    assert_eq!(matched(middle), sum(300));
+    assert_eq!(matched(far), sum(400));
+    assert_eq!(matched(inserted), 0);
+}
+
+#[tokio::test]
+async fn a_failing_state_migration_publishes_nothing() {
+    let faults = Arc::new(Faults::default());
+    let mut store = RuleStore::new(
+        FakeFib::with_faults(Arc::clone(&faults)),
+        ManualClock::new(),
+    );
+    store.add_rule(&prefix_rule("10.0.0.0", 8, 25)).unwrap();
+    store.commit().await.unwrap();
+    // the /32 outranks the published /8, so this commit has a slot to move
+    store.add_rule(&prefix_rule("10.0.2.7", 32, 25)).unwrap();
+
+    faults.fail_migrate_rule_state();
+    assert_eq!(store.commit().await.unwrap_err().code(), "commit_failed");
+    assert_eq!(store.backend.flips, vec![1], "no second flip happened");
+    let (rules, active) = store.dump();
+    assert_eq!(
+        rules.len(),
+        1,
+        "the store keeps reporting the published set"
+    );
+    assert!(active);
 }
 
 #[tokio::test]

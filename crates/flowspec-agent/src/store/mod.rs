@@ -14,10 +14,15 @@
 //!
 //! Statistics: STATS/TOKENS are slot-indexed PerCpuArrays shared by both rule
 //! buffers, so the global row is cumulative since daemon start while a
-//! per-rule row belongs to whatever rule occupied its slot last. `commit`
-//! resets the state of a slot only when the slot's rule entry changed; an
-//! unchanged rule keeps its counters and token bucket.
+//! per-rule row belongs to a slot. `commit` moves a published rule's per-CPU
+//! rows to the slot it takes in the new layout, so a higher-precedence insert
+//! that shifts later rules down does not restart their counters or re-grant
+//! their rate-limit buckets. Only a slot whose new occupant has no published
+//! state is reset: a rule's entry is immutable under its id and ids are never
+//! reused, so a fresh id (or one that left and re-entered the set) starts
+//! from zero while every carried-over rule keeps its rows.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
@@ -44,6 +49,15 @@ pub(crate) const COMMIT_GRACE: Duration = Duration::from_millis(200);
 /// keeping the critical section bounded.
 const MAX_GRACE_RECHECKS: usize = 2;
 
+/// One published rule's STATS/TOKENS rows relocating across a commit: `from`
+/// is the slot it occupies in the outgoing set, `to` the slot it takes in the
+/// set being published.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SlotMove {
+    pub(crate) from: usize,
+    pub(crate) to: usize,
+}
+
 pub(crate) trait FibBackend: Send {
     fn active_index(&mut self) -> Result<u32>;
     fn write_rules(&mut self, buffer: u32, entries: &[FsRuleEntry]) -> Result<()>;
@@ -53,9 +67,14 @@ pub(crate) trait FibBackend: Send {
     fn write_redirects(&mut self, entries: &[(u32, u32)]) -> Result<()>;
     /// Drop REDIR entries that no published rule references anymore.
     fn remove_redirects(&mut self, ids: &[u32]) -> Result<()>;
-    /// Reset the STATS/TOKENS rows of `slots`, whose rule entry changed at
-    /// the publication that just happened. Slots of unchanged rules must not
-    /// be touched: their counters and token buckets stay meaningful.
+    /// Move each rule's per-CPU STATS/TOKENS rows to the slot it takes in
+    /// the set being published. The store calls this before the ACTIVE flip,
+    /// while the rows still hold the outgoing set's state.
+    fn migrate_rule_state(&mut self, moves: &[SlotMove]) -> Result<()>;
+    /// Reset the STATS/TOKENS rows of `slots`, whose new occupant has no
+    /// published state to carry over (a fresh rule id). Slots of a rule that
+    /// kept its slot or was migrated must not be touched: their counters and
+    /// token buckets stay meaningful.
     fn zero_rule_state(&mut self, slots: &[usize]) -> Result<()>;
     fn read_stats(&mut self, slot: usize) -> Result<[u64; StatsKind::COUNT]>;
     /// The data plane's counter row for packets that matched no rule.
@@ -426,6 +445,35 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
         let entries: Vec<FsRuleEntry> = published.iter().map(|rule| rule.entry).collect();
         let redirects = published_redirects(&published)?;
 
+        // Slot state follows the rule, not the slot: STATS/TOKENS are
+        // slot-indexed, so a commit that inserts a higher-precedence rule
+        // would otherwise restart the counters and re-grant the rate-limit
+        // bucket of every rule it pushes down. Identity is the rule id — ids
+        // are never reused and a rule's entry is immutable under its id (a
+        // re-add stages a fresh id) — so an id present in both the outgoing
+        // and the new set is the same rule and its rows move with it.
+        let old_slots: HashMap<u32, usize> = self
+            .active
+            .iter()
+            .enumerate()
+            .map(|(slot, rule)| (rule.id, slot))
+            .collect();
+        let mut moves: Vec<SlotMove> = Vec::new();
+        let mut fresh_slots: Vec<usize> = Vec::new();
+        for (slot, rule) in published.iter().enumerate() {
+            match old_slots.get(&rule.id) {
+                Some(&from) if from == slot => {}
+                Some(&from) => {
+                    debug_assert_eq!(
+                        self.active[from].entry, rule.entry,
+                        "a rule's entry is immutable under its id"
+                    );
+                    moves.push(SlotMove { from, to: slot });
+                }
+                None => fresh_slots.push(slot),
+            }
+        }
+
         // Redirect ids queued by an earlier commit left the published set at
         // least one grace window ago, so no packet can resolve them anymore.
         // They go before `write_redirects`: the old order ran this after the
@@ -447,22 +495,23 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
         // ifindex that is still valid (REDIR is not part of the double
         // buffer, but per-entry updates are atomic).
         self.backend.write_redirects(&redirects)?;
-        // The ACTIVE rule set keeps its STATS/TOKENS rows until the flip:
-        // zeroing them before publishing re-granted every token bucket and
-        // wiped the counters of rules that did not change (E6).
+        // Writing the retired buffer touches no STATS/TOKENS row, and the
+        // reset of a fresh slot stays after the flip: zeroing a slot before
+        // publishing re-granted its token bucket and wiped counters that the
+        // outgoing set was still updating (E6).
         self.backend.write_rules(buffer, &entries)?;
+        // The new slot's counters and bucket must be the rule's own the
+        // instant a packet can first match there, so the rows move before
+        // the flip. A packet counted during the swap still lands in the old
+        // slot: per-CPU rows are not read atomically, so at most the packets
+        // in flight are left behind.
+        self.backend.migrate_rule_state(&moves)?;
         self.backend.flip_active(buffer)?;
 
         // Publish point: the data plane now serves `published`, so the store's
         // view is finalized here, before any best-effort post-processing. A
         // failure below must never turn a published commit into an error: the
         // caller would "roll back" a rule that is live in the data plane.
-        let reset_slots: Vec<usize> = entries
-            .iter()
-            .enumerate()
-            .filter(|(slot, entry)| self.active.get(*slot).map(|rule| rule.entry) != Some(**entry))
-            .map(|(slot, _)| slot)
-            .collect();
         let retired_redirects = std::mem::replace(&mut self.active_redirects, redirects);
         self.active = published;
         self.committed = true;
@@ -481,16 +530,16 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
             .map(|(id, _)| *id)
             .collect();
 
-        // Only slots whose entry changed are reset. A rule that moved to
-        // another slot because a higher-precedence rule was inserted starts
-        // with fresh state: STATS/TOKENS are slot-indexed, so its counters
-        // and bucket cannot follow it. Its new slot's previous occupant is
-        // byte-wise different, which is exactly what this reset covers.
-        if let Err(err) = self.backend.zero_rule_state(&reset_slots) {
+        // Only a slot that received a rule with no published state is reset:
+        // a rule that merely moved had its rows migrated above, and a fresh
+        // rule id has no state worth keeping. The reset stays after the flip
+        // and best-effort — a published commit must not turn into an error —
+        // so until it runs the slot holds the previous occupant's rows.
+        if let Err(err) = self.backend.zero_rule_state(&fresh_slots) {
             tracing::warn!(
                 %err,
-                slots = reset_slots.len(),
-                "cannot reset the changed rule slots; their previous counters and token buckets stay in place"
+                slots = fresh_slots.len(),
+                "cannot reset the fresh rule slots; their previous counters and token buckets stay in place"
             );
         }
 
@@ -498,7 +547,8 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
             rules = entries.len(),
             buffer,
             redirects = self.active_redirects.len(),
-            resets = reset_slots.len(),
+            migrated = moves.len(),
+            resets = fresh_slots.len(),
             "commit: published the staged rule set"
         );
         Ok(entries.len())

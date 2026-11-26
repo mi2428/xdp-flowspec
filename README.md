@@ -169,8 +169,8 @@ Further boundaries, each rooted in the bounds above or in the BGP-speaker split 
 - **Staging is shared between control clients**: a `commit` publishes whatever is staged, whoever staged it.
   The adapter reconciles in batched cycles — it stages every change of a poll and lands them with one commit at the cycle's end, and a failed commit leaves the set staged for the next poll's retry.
   Point one adapter per family at one agent and let it own the staging; another client's commit can publish the adapter's staged work mid-cycle or after a failed cycle.
-- **Rule ids are u32 and never reused**; per-rule stats reset when a rule's entry changes, and the global row is cumulative since the maps were pinned, so it survives an agent restart.
-  A rule that shifts slots because a higher-precedence rule was installed loses its counters and token bucket (STATS/TOKENS are slot-indexed).
+- **Rule ids are u32 and never reused**; a slot's per-rule stats reset only when a rule is replaced there (a new rule id starts from zero), and the global row is cumulative since the maps were pinned, so it survives an agent restart.
+  A rule that shifts slots because a higher-precedence rule was installed keeps its counters and token bucket: the commit copies the per-CPU STATS/TOKENS rows into the rule's new slot before ACTIVE flips, so the summed counters the API serves do not change.
 - **A rule with an empty action list** (match-and-count) stops the evaluation scan for matching traffic, hiding lower-precedence rules; exact duplicates of a staged or published rule are rejected.
 - **Packets the parser does not model** pass unfiltered (see the caution above).
 - **Structured rules without an address or flow-label component default to the IPv4 family**; pass `--family` explicitly for family-independent rules such as icmp-type or port-only matches.
