@@ -396,37 +396,23 @@ impl L2Socket {
         address.sll_halen = u8::try_from(ETH_ALEN)?;
         address.sll_addr[..ETH_ALEN].copy_from_slice(&ETH_BROADCAST);
         let length = libc::socklen_t::try_from(mem::size_of_val(&address))?;
-        // A veth peer whose input backlog is momentarily full returns ENOBUFS
-        // (or EAGAIN) from sendto(2) even on a noqueue device; the forged
-        // scenario frames are assertions, not load, so a transient full
-        // backlog is retried with a short backoff instead of failing the
-        // scenario.
-        let deadline = std::time::Instant::now() + Duration::from_millis(1_000);
-        let mut backoff = Duration::from_millis(2);
-        let mut sent: libc::ssize_t;
-        loop {
-            // SAFETY: `address` and `frame` are live for the duration of the call.
-            sent = unsafe {
-                libc::sendto(
-                    self.fd,
-                    frame.as_ptr().cast(),
-                    frame.len(),
-                    0,
-                    (&address as *const libc::sockaddr_ll).cast(),
-                    length,
-                )
-            };
-            if sent >= 0 {
-                break;
-            }
-            let err = io::Error::last_os_error();
-            if !matches!(err.raw_os_error(), Some(libc::ENOBUFS | libc::EAGAIN))
-                || std::time::Instant::now() >= deadline
-            {
-                return Err(err).context("sendto(2) on the AF_PACKET socket");
-            }
-            std::thread::sleep(backoff);
-            backoff = (backoff * 2).min(Duration::from_millis(50));
+        // One send per frame: a tc egress filter that returns SHOT consumes the
+        // frame before the qdisc and surfaces as ENOBUFS here, and retrying a
+        // frame a rule drops only re-runs the dropping program and inflates its
+        // counters. The caller decides what an ENOBUFS means.
+        // SAFETY: `address` and `frame` are live for the duration of the call.
+        let sent = unsafe {
+            libc::sendto(
+                self.fd,
+                frame.as_ptr().cast(),
+                frame.len(),
+                0,
+                (&address as *const libc::sockaddr_ll).cast(),
+                length,
+            )
+        };
+        if sent < 0 {
+            return Err(io::Error::last_os_error()).context("sendto(2) on the AF_PACKET socket");
         }
         if usize::try_from(sent) != Ok(frame.len()) {
             return Err(io::Error::new(

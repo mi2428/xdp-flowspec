@@ -265,16 +265,39 @@ fn forge_send(args: &ForgeSendArgs) -> Result<()> {
     )
     .map_err(|err| anyhow!(err))?;
     let socket = L2Socket::bind(&args.iface)?;
+    let mut egress_dropped = 0u64;
     paced(args.count, interval, |index| {
-        socket
-            .send(&frame)
-            .with_context(|| format!("sending forged frame {index} on {}", args.iface))
+        match socket.send(&frame) {
+            Ok(()) => Ok(()),
+            // A tc egress filter that returns SHOT consumes the frame before the
+            // qdisc, and the kernel reports that consume to the AF_PACKET sender
+            // as ENOBUFS (dev_queue_xmit returns NET_XMIT_DROP). That is exactly
+            // the data-plane outcome a drop rule is meant to produce, not a send
+            // failure, so the frame counts as delivered to the hook and the
+            // caller's counter assertion decides whether it was classified.
+            Err(err) if is_egress_drop(&err) => {
+                egress_dropped += 1;
+                Ok(())
+            }
+            Err(err) => {
+                Err(err).with_context(|| format!("sending forged frame {index} on {}", args.iface))
+            }
+        }
     })?;
     println!(
-        "FORGESEND count={} iface={} encap={:?} dst={} sport={} dport={}",
+        "FORGESEND count={} egress_dropped={egress_dropped} iface={} encap={:?} dst={} sport={} dport={}",
         args.count, args.iface, args.encap, args.dst, RAW_SOURCE_PORT, args.port
     );
     Ok(())
+}
+
+/// True when the send was consumed by a tc egress drop, which the kernel
+/// surfaces as ENOBUFS on an AF_PACKET sender.
+fn is_egress_drop(err: &anyhow::Error) -> bool {
+    err.root_cause()
+        .downcast_ref::<std::io::Error>()
+        .and_then(std::io::Error::raw_os_error)
+        == Some(libc::ENOBUFS)
 }
 
 fn send(args: &SendArgs) -> Result<()> {

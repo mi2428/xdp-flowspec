@@ -1969,17 +1969,21 @@ scenario_s40() {
             continue
         fi
         if ! forge_send --port "$port" --count 20 --pps 100 --encap "$encap" >/tmp/s40-$encap-send.log 2>&1; then
-            reason="$reason $encap-forge-failed:$(tail -1 /tmp/s40-$encap-send.log)"
-            ctl del "$id" >/dev/null 2>&1
-            ctl commit >/dev/null 2>&1
-            continue
+            # A non-zero forge exit is not fatal on its own: the per-rule
+            # counters below are authoritative (a frame a drop rule consumes at
+            # tc egress surfaces as ENOBUFS on the sender yet still bumps the
+            # rule), so the count decides whether the encapsulation was
+            # classified.
+            forge_rc=$?
+        else
+            forge_rc=0
         fi
         dropped=$(rule_stat "$id" 5)
         matched=$(rule_stat "$id" 2)
         ctl del "$id" >/dev/null 2>&1
         ctl commit >/dev/null 2>&1
-        [ "$dropped" = 20 ] || reason="$reason $encap-dropped=$dropped-want=20"
-        [ "$matched" = 20 ] || reason="$reason $encap-matched=$matched-want=20"
+        [ "$dropped" = 20 ] || reason="$reason $encap-dropped=$dropped-want=20(forge_rc=$forge_rc log=$(tail -1 /tmp/s40-$encap-send.log))"
+        [ "$matched" = 20 ] || reason="$reason $encap-matched=$matched-want=20(forge_rc=$forge_rc)"
     done
     if [ -z "$reason" ]; then
         pass "$name"
@@ -2016,12 +2020,12 @@ scenario_s41() {
     recv_pid=$!
     sleep 1
     ctl dump >/tmp/s41-before.txt 2>/dev/null
-    slot_before=$(awk -v r="$id_r" '/"rule_id":/ { id = $2; sub(/,.*/, "", id); if (id == r) print n; n += 1 }' /tmp/s41-before.txt)
+    slot_before=$(awk -v r="$id_r" 'BEGIN { n = 0 } /"rule_id":/ { id = $2; sub(/,.*/, "", id); if (id == r) print n; n += 1 }' /tmp/s41-before.txt)
     # A transient ctl failure produces an empty dump; one retry keeps the
     # scenario from failing on the dump read instead of the migration.
     if [ -z "$slot_before" ] && [ ! -s /tmp/s41-before.txt ]; then
         ctl dump >/tmp/s41-before.txt 2>/dev/null
-        slot_before=$(awk -v r="$id_r" '/"rule_id":/ { id = $2; sub(/,.*/, "", id); if (id == r) print n; n += 1 }' /tmp/s41-before.txt)
+        slot_before=$(awk -v r="$id_r" 'BEGIN { n = 0 } /"rule_id":/ { id = $2; sub(/,.*/, "", id); if (id == r) print n; n += 1 }' /tmp/s41-before.txt)
     fi
     # Phase A drains the 200-packet burst: 1,200 packets at 1,200 pps to an
     # unlistened port, so the bucket ends in steady state (~0 tokens).
@@ -2032,7 +2036,7 @@ scenario_s41() {
     id_h=$(add_rule "$match_h" '[{"kind":"traffic-action","sample":true,"terminal":true}]') || id_h=""
     matched_shift=$(rule_stat "$id_r" 2)
     ctl dump >/tmp/s41-after.txt 2>/dev/null
-    slot_after=$(awk -v r="$id_r" '/"rule_id":/ { id = $2; sub(/,.*/, "", id); if (id == r) print n; n += 1 }' /tmp/s41-after.txt)
+    slot_after=$(awk -v r="$id_r" 'BEGIN { n = 0 } /"rule_id":/ { id = $2; sub(/,.*/, "", id); if (id == r) print n; n += 1 }' /tmp/s41-after.txt)
     # Phase B offers 200 packets right after the shift: a carried-over steady
     # bucket admits only the refill (~200 pps * the 0.2 s offer, plus whatever
     # refilled in the short gap), while a re-granted bucket admits a fresh
