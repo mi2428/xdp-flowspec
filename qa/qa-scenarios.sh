@@ -1325,6 +1325,65 @@ scenario_s32() {
     fi
 }
 
+scenario_s34() {
+    name="S34 measured-rate"
+    # The capacity boundary as a measurement, not prose (the design review's
+    # L5): with the table full (1,023 discard rules on dst-port 2000-3022
+    # plus one sample rule on dst-port 4000 that the sort places in the last
+    # slot), packets to a port no earlier rule matches drive the worst-case
+    # walk over all 1,024 slots. The receiver counts what the walk delivered
+    # over a fixed 5 s window, so the sustained packet rate the README cites
+    # is a measured number, not a derivation. The floor is deliberately
+    # loose (the walk is not line-rate and TCG fallback must still pass).
+    i=0
+    while [ "$i" -lt 1023 ]; do
+        port=$((2000 + i))
+        match='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":"'"$port"'"}]'
+        id=$(ctl add --match "$match" --action '[{"kind":"discard"}]' 2>/dev/null |
+            sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+        if [ -z "$id" ]; then
+            fail "$name" "the agent rejected fill rule $i (dst-port $port)"
+            ctl flush >/dev/null 2>&1
+            ctl commit >/dev/null 2>&1
+            return
+        fi
+        i=$((i + 1))
+    done
+    id=$(ctl add --match '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":4000}]' \
+        --action '[{"kind":"traffic-action","sample":true}]' 2>/dev/null |
+        sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+    if [ -z "$id" ]; then
+        fail "$name" "the agent rejected the probe-rate rule"
+        ctl flush >/dev/null 2>&1
+        ctl commit >/dev/null 2>&1
+        return
+    fi
+    ctl commit >/dev/null 2>&1
+    installed=$(dump_count)
+
+    recv_in_netns --port 4000 --timeout 5 --expect 1000000 >/tmp/s34-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 4000 --count 40000 --pps 1000000 >/tmp/s34-send.log 2>&1
+    # The expectation deliberately exceeds what the walk sustains, so the
+    # receiver runs its full window and reports the delivered count at exit.
+    wait "$recv_pid" 2>/dev/null || true
+    delivered=$(last_recv /tmp/s34-recv.log | sed -n 's/^RECV count=\([0-9][0-9]*\).*$/\1/p')
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    pps=$((delivered / 5))
+    hint "S34 sustained delivered rate at 1024 rules: $pps pps ($delivered packets in 5 s)"
+    reason=""
+    [ "$installed" = 1024 ] || reason="$reason installed=$installed"
+    [ "$delivered" -ge 1000 ] 2>/dev/null || reason="$reason delivered=$delivered below the 1000 pps floor"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
 scenario_s33() {
     name="S33 rule-table-full"
     # Capacity boundary: with MAX_RULES (1024 slots,
