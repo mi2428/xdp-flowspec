@@ -1338,11 +1338,11 @@ scenario_s34() {
     i=0
     while [ "$i" -lt 1023 ]; do
         port=$((2000 + i))
-        match='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":"'"$port"'"}]'
-        id=$(ctl add --match "$match" --action '[{"kind":"discard"}]' 2>/dev/null |
+        match='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":'"$port"'}]'
+        id=$(ctl add --match "$match" --action '[{"kind":"discard"}]' 2>/tmp/s34-add.err |
             sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
         if [ -z "$id" ]; then
-            fail "$name" "the agent rejected fill rule $i (dst-port $port)"
+            fail "$name" "the agent rejected fill rule $i (dst-port $port): $(cat /tmp/s34-add.err)"
             ctl flush >/dev/null 2>&1
             ctl commit >/dev/null 2>&1
             return
