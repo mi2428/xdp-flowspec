@@ -17,5 +17,9 @@ cargo clippy -p flowspec-common -p flowspec-agent -p flowspec-ctl -p flowspec-go
 cargo nextest run --no-tests=pass -p flowspec-common -p flowspec-agent -p flowspec-ctl -p flowspec-gobgp -p flowspec-qa -p flowspec-metrics
 # nextest does not run doc tests, so they are exercised here explicitly.
 cargo test --doc --workspace --exclude flowspec-ebpf
+# The eBPF ELF's verifier budget is measured, not built: qa/probe.sh fails when
+# an entry verifies above the 800,000-instruction guard, and the CI probe job
+# runs it for both shipped entries whenever crates/flowspec-ebpf changes. This
+# gate stays VM-free on purpose; the QA batch that boots the VM is separate.
 cargo +nightly build -p flowspec-ebpf --target bpfel-unknown-none -Z build-std=core --release
 echo GATE_OK
