@@ -198,13 +198,15 @@ pub fn tier_walk<P: PktIo>(io: &P, tier: u32) -> TierOutcome {
 /// live: a `bpf_loop` callback cannot store into the packet, so the walk
 /// records the last mark in evaluation order and this applies exactly one
 /// DSCP write per packet, bumping Marked only when the rewrite lands (E14).
-/// A dropped packet applies no mark: the verdict is already Drop and the
-/// packet never reaches the wire.
+/// A dropped packet applies no mark and charges no Marked: `Stop::Drop` is
+/// already decided, the packet never reaches the wire, so the write would be
+/// spent on a frame the hook discards and the counter would report marks no
+/// receiver can see (0.7.0 dp F3, pinned by S53/S54/S56).
 pub fn finish<P: PktIo>(io: &P) {
     let Some(state) = read_state() else {
         return;
     };
-    if !state.pending.active {
+    if state.stop == Stop::Drop || !state.pending.active {
         return;
     }
     if apply_dscp(io, &state.parsed, state.pending.dscp) {

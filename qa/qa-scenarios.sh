@@ -3722,3 +3722,183 @@ scenario_s52() {
     fi
 }
 
+scenario_s53() {
+    name="S53 co-match mark-then-rate"
+    # 0.7.0 dp F3 / test F4: two rules match one packet. The mark rule keeps the
+    # lower id, so it is evaluated first and records the pending mark; the rate
+    # rule then drops the policed packets. A dropped packet never reaches the
+    # wire, so it must not charge Marked: marked == offered - dropped, the whole
+    # of that number is accounted for by the two counters, and the packets that
+    # did reach the receiver carry DSCP 46.
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    match='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":7521},{"type":"ip-protocol","op":"eq","value":17}]'
+    id_mark=$(add_rule "$match" '[{"kind":"mark","dscp":46}]') || id_mark=""
+    id_rate=$(add_rule "$match" '[{"kind":"rate-limit","bytes_per_sec":2000.0}]') || id_rate=""
+    if [ -z "$id_mark" ] || [ -z "$id_rate" ]; then
+        fail "$name" "the agent rejected a co-match rule (mark=${id_mark:-none} rate=${id_rate:-none})"
+        return
+    fi
+    offered=300
+    recv_in_netns --port 7521 --timeout 6 >/tmp/s53-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 7521 --count "$offered" --pps 200 >/tmp/s53-send.log 2>&1
+    wait "$recv_pid"
+    received=$(sed -n 's/^RECV count=\([0-9][0-9]*\) .*/\1/p' /tmp/s53-recv.log)
+    tos=$(sed -n 's/^RECV count=[0-9][0-9]* tos_first=\(0x[0-9a-f][0-9a-f]\) .*/\1/p' /tmp/s53-recv.log)
+    marked=$(rule_stat "$id_mark" 6)
+    mark_matched=$(rule_stat "$id_mark" 2)
+    dropped=$(rule_stat "$id_rate" 5)
+    rate_matched=$(rule_stat "$id_rate" 2)
+    hint "S53 counters: mark(matched=${mark_matched:-0} marked=${marked:-0}) rate(matched=${rate_matched:-0} dropped=${dropped:-0}) received=${received:-none} tos=$tos"
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    marked=${marked:-0}
+    dropped=${dropped:-0}
+
+    reason=""
+    [ "$dropped" -gt 0 ] || reason="$reason dropped=$dropped (the policer collected nothing; the co-match was not policed)"
+    case "$received" in
+    '' | 0) reason="$reason delivered-nothing:$(last_recv /tmp/s53-recv.log)" ;;
+    esac
+    [ "$mark_matched" = "$offered" ] || reason="$reason mark-matched=$mark_matched-want=$offered"
+    [ "$rate_matched" = "$offered" ] || reason="$reason rate-matched=$rate_matched-want=$offered"
+    [ "$marked" = "$((offered - dropped))" ] || reason="$reason marked=$marked-want=$((offered - dropped)) (Marked charged dropped packets; dropped=$dropped received=$received)"
+    [ "$tos" = "0xb8" ] || reason="$reason tos_first=$tos-want=0xb8"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s54() {
+    name="S54 co-match rate-then-mark"
+    # The same policy as S53 with the two rules the other way round: the rate
+    # rule keeps the lower id, so a dropped packet stops the walk before the
+    # mark rule ever matches it. Both orders must report the same Marked - what
+    # reached the wire - and here that also means the mark rule's Matched is the
+    # delivered count rather than the offered one.
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    match='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":7522},{"type":"ip-protocol","op":"eq","value":17}]'
+    id_rate=$(add_rule "$match" '[{"kind":"rate-limit","bytes_per_sec":2000.0}]') || id_rate=""
+    id_mark=$(add_rule "$match" '[{"kind":"mark","dscp":46}]') || id_mark=""
+    if [ -z "$id_mark" ] || [ -z "$id_rate" ]; then
+        fail "$name" "the agent rejected a co-match rule (rate=${id_rate:-none} mark=${id_mark:-none})"
+        return
+    fi
+    offered=300
+    recv_in_netns --port 7522 --timeout 6 >/tmp/s54-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 7522 --count "$offered" --pps 200 >/tmp/s54-send.log 2>&1
+    wait "$recv_pid"
+    received=$(sed -n 's/^RECV count=\([0-9][0-9]*\) .*/\1/p' /tmp/s54-recv.log)
+    tos=$(sed -n 's/^RECV count=[0-9][0-9]* tos_first=\(0x[0-9a-f][0-9a-f]\) .*/\1/p' /tmp/s54-recv.log)
+    marked=$(rule_stat "$id_mark" 6)
+    mark_matched=$(rule_stat "$id_mark" 2)
+    dropped=$(rule_stat "$id_rate" 5)
+    rate_matched=$(rule_stat "$id_rate" 2)
+    hint "S54 counters: rate(matched=${rate_matched:-0} dropped=${dropped:-0}) mark(matched=${mark_matched:-0} marked=${marked:-0}) received=${received:-none} tos=$tos"
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    marked=${marked:-0}
+    dropped=${dropped:-0}
+    mark_matched=${mark_matched:-0}
+
+    reason=""
+    [ "$dropped" -gt 0 ] || reason="$reason dropped=$dropped (the policer collected nothing; the co-match was not policed)"
+    case "$received" in
+    '' | 0) reason="$reason delivered-nothing:$(last_recv /tmp/s54-recv.log)" ;;
+    esac
+    [ "$rate_matched" = "$offered" ] || reason="$reason rate-matched=$rate_matched-want=$offered"
+    [ "$mark_matched" = "$((offered - dropped))" ] || reason="$reason mark-matched=$mark_matched-want=$((offered - dropped)) (the drop must stop the walk before the mark rule)"
+    [ "$marked" = "$((offered - dropped))" ] || reason="$reason marked=$marked-want=$((offered - dropped)) (the two action orders must report the same Marked; received=$received)"
+    [ "$tos" = "0xb8" ] || reason="$reason tos_first=$tos-want=0xb8"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s55() {
+    name="S55 co-match sample-redirect"
+    # test F4: one rule carrying both a sample and a redirect must collect both
+    # on the same packet - Sampled counts it and it leaves through fs-d instead
+    # of its connected route.
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    match='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":7523},{"type":"ip-protocol","op":"eq","value":17}]'
+    id=$(add_rule "$match" '[{"kind":"traffic-action","sample":true},{"kind":"redirect","redirect_id":1,"ifindex":'"$FS_C_IFINDEX"'}]') || id=""
+    if [ -z "$id" ]; then
+        fail "$name" "the agent rejected the sample+redirect rule"
+        return
+    fi
+    recv_in_netns --bind "$B_IP" --port 7523 --timeout 4 --expect 20 >/tmp/s55-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 7523 --count 20 >/dev/null 2>&1
+    if wait "$recv_pid"; then delivered=ok; else delivered=bad; fi
+    sampled=$(rule_stat "$id" 4)
+    matched=$(rule_stat "$id" 2)
+    arrived_on=$(sed -n 's/^RECV count=[0-9][0-9]* tos_first=[^ ]* tos_set=[^ ]* in_ifindex=\([0-9]*\).*/\1/p' /tmp/s55-recv.log)
+    hint "S55 counters: matched=${matched:-0} sampled=${sampled:-0} arrived_on=$arrived_on want=$FS_D_IFINDEX"
+    ctl del "$id" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    reason=""
+    [ "$delivered" = ok ] || reason="$reason redirected-lost:$(last_recv /tmp/s55-recv.log)"
+    [ "$sampled" = 20 ] || reason="$reason sampled=$sampled-want=20 (the sample action did not collect on the redirected packet)"
+    [ "$matched" = 20 ] || reason="$reason matched=$matched-want=20"
+    [ "$arrived_on" = "$FS_D_IFINDEX" ] || reason="$reason arrived-on=$arrived_on want=$FS_D_IFINDEX"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s56() {
+    name="S56 co-match double-mark"
+    # test F4: two marking rules on one packet. RFC 8955 §7.3 leaves interfering
+    # marks to the implementation and the data plane defers the packet write to
+    # the end of the walk, so the last mark in evaluation order wins: the packet
+    # carries DSCP 10, the first rule's Marked stays flat, and only the second
+    # rule's Marked advances - once per packet, not once per mark action.
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    match='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":7524},{"type":"ip-protocol","op":"eq","value":17}]'
+    id_first=$(add_rule "$match" '[{"kind":"mark","dscp":46},{"kind":"traffic-action","terminal":true}]') || id_first=""
+    id_last=$(add_rule "$match" '[{"kind":"mark","dscp":10}]') || id_last=""
+    if [ -z "$id_first" ] || [ -z "$id_last" ]; then
+        fail "$name" "the agent rejected a double-mark pair (first=${id_first:-none} last=${id_last:-none})"
+        return
+    fi
+    recv_in_netns --port 7524 --timeout 4 --expect 20 >/tmp/s56-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 7524 --count 20 >/dev/null 2>&1
+    if wait "$recv_pid"; then delivered=ok; else delivered=bad; fi
+    tos=$(sed -n 's/^RECV count=[0-9][0-9]* tos_first=\(0x[0-9a-f][0-9a-f]\) .*/\1/p' /tmp/s56-recv.log)
+    first_marked=$(rule_stat "$id_first" 6)
+    last_marked=$(rule_stat "$id_last" 6)
+    hint "S56 counters: first(marked=${first_marked:-0}) last(marked=${last_marked:-0}) tos=$tos"
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    first_marked=${first_marked:-0}
+    last_marked=${last_marked:-0}
+
+    reason=""
+    [ "$delivered" = ok ] || reason="$reason delivered-nothing:$(last_recv /tmp/s56-recv.log)"
+    [ "$tos" = "0x28" ] || reason="$reason tos_first=$tos-want=0x28 (the last mark in evaluation order must win)"
+    [ "$last_marked" = 20 ] || reason="$reason last-marked=$last_marked-want=20"
+    [ "$first_marked" = 0 ] || reason="$reason first-marked=$first_marked-want=0 (a superseded mark charged Marked)"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
