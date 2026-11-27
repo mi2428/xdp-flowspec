@@ -105,6 +105,15 @@ struct Args {
     /// configured ifindex are skipped.
     #[arg(long)]
     redirect_ifindex: Option<u32>,
+    /// Where the unenforced-rule set is published for flowspec-metrics
+    /// (`flowspec_unsatisfied_rules`). The exporter reads the same default
+    /// path, so the two agree without a flag on either.
+    #[arg(
+        long,
+        value_name = "PATH",
+        default_value = "/run/flowspec/unsatisfied.json"
+    )]
+    unsatisfied_state: std::path::PathBuf,
 }
 
 #[tokio::main]
@@ -145,6 +154,13 @@ async fn run(args: Args) -> Result<()> {
             Ok(paths) => {
                 tracing::debug!(paths = paths.len(), "polled the FlowSpec table");
                 reconciler.apply_safi(&agent, &paths, family, safi).await;
+                if let Err(err) = publish_unsatisfied(&args.unsatisfied_state, &reconciler) {
+                    tracing::warn!(
+                        path = %args.unsatisfied_state.display(),
+                        %err,
+                        "cannot publish the unenforced-rule state; flowspec-metrics keeps the previous set"
+                    );
+                }
             }
             Err(err) => tracing::warn!(
                 %err,
@@ -152,6 +168,29 @@ async fn run(args: Args) -> Result<()> {
             ),
         }
     }
+}
+
+/// Publish the reconciler's unenforced set as the JSON array
+/// flowspec-metrics reads: `[{"nlri": ..., "reason": ...}]`.
+///
+/// Written through a temporary file and renamed, so a scrape can never read a
+/// half-written array; an empty set is written as `[]` so "nothing is
+/// unenforced" and "the adapter is not running" stay distinguishable.
+fn publish_unsatisfied(path: &std::path::Path, reconciler: &Reconciler) -> Result<()> {
+    let entries: Vec<_> = reconciler
+        .unsatisfied_summary()
+        .into_iter()
+        .map(|(nlri, reason)| serde_json::json!({"nlri": nlri, "reason": reason}))
+        .collect();
+    let body = serde_json::to_vec(&entries)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, body).with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("renaming {}", tmp.display()))?;
+    Ok(())
 }
 
 async fn list_flowspec_paths(

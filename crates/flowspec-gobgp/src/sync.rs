@@ -642,6 +642,20 @@ impl Reconciler {
             .insert(identity.to_owned(), reason.to_owned());
     }
 
+    /// The NLRI identities this adapter advertises but has not installed, with
+    /// the reason it recorded, in identity order. The daemon publishes this as
+    /// the state file flowspec-metrics serves: the log line on a transition is
+    /// the only other trace of an unenforced FlowSpec.
+    pub fn unsatisfied_summary(&self) -> Vec<(String, String)> {
+        let mut entries: Vec<(String, String)> = self
+            .unsatisfied
+            .iter()
+            .map(|(nlri, reason)| (nlri.clone(), reason.clone()))
+            .collect();
+        entries.sort();
+        entries
+    }
+
     fn mark_satisfied(&mut self, nlri_hex: &str) {
         if self.unsatisfied.remove(nlri_hex).is_some() {
             tracing::info!(nlri = %nlri_hex, "a previously unenforced FlowSpec rule is enforced again");
