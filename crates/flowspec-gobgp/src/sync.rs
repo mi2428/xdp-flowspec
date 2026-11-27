@@ -316,8 +316,8 @@ impl Reconciler {
                 continue;
             }
             let view = match self.view_of(agent, &mut views, rd.as_deref()).await {
-                Some(view) => view,
-                None => {
+                Mapped::View(view) => view,
+                Mapped::Unmapped => {
                     let withdrawn = self.withdraw_rd(agent, rd.as_deref(), &mut staged).await;
                     self.mark_unsatisfied(
                         &hex,
@@ -326,6 +326,17 @@ impl Reconciler {
                             rd.as_deref().unwrap_or("-"),
                             withdrawn
                         ),
+                    );
+                    reported.insert(hex.clone());
+                    continue;
+                }
+                Mapped::Unknown => {
+                    // The dump failed: the adapter cannot tell what that
+                    // instance holds, so it must not install over it or delete
+                    // anything on the strength of a failed read.
+                    self.mark_unsatisfied(
+                        &hex,
+                        "the agent's rule set for this rule's instance could not be read; leaving it alone this poll",
                     );
                     reported.insert(hex.clone());
                     continue;
@@ -396,13 +407,12 @@ impl Reconciler {
     }
 
     /// The view for one identity's instance, fetched at most once per poll.
-    /// `None` means the RD maps to no instance.
     async fn view_of(
         &mut self,
         agent: &AgentClient,
         views: &mut HashMap<String, Mapped>,
         rd: Option<&str>,
-    ) -> Option<Arc<View>> {
+    ) -> Mapped {
         let key = rd.unwrap_or(DEFAULT_VRF);
         if let Entry::Vacant(vacant) = views.entry(key.to_owned()) {
             let mapped = match rd {
@@ -411,10 +421,7 @@ impl Reconciler {
             };
             vacant.insert(mapped);
         }
-        match views.get(key).expect("the view was just inserted") {
-            Mapped::View(view) => Some(Arc::clone(view)),
-            Mapped::Unmapped | Mapped::Unknown => None,
-        }
+        views.get(key).cloned().expect("the view was just inserted")
     }
 
     /// The policy the instance currently enforces for this identity: the

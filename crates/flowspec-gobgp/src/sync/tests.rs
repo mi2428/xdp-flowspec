@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use flowspec_common::fib::MAX_RULES;
@@ -117,6 +117,8 @@ struct FakeAgent {
     rds: Arc<Mutex<HashMap<String, String>>>,
     /// Commits to refuse before accepting one (an unwritable data plane).
     fail_commits: Arc<AtomicUsize>,
+    /// While set, every dump is refused (an agent that cannot answer a read).
+    fail_dumps: Arc<AtomicBool>,
     /// The `default` instance's staged set after every non-dump request: a
     /// commit by another client publishes exactly that set, which is what the
     /// ordering assertions read.
@@ -156,11 +158,13 @@ impl FakeAgent {
         let instances: Instances = Arc::new(Mutex::new(instances));
         let rds: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(rds));
         let fail_commits = Arc::new(AtomicUsize::new(0));
+        let fail_dumps = Arc::new(AtomicBool::new(false));
         let staged_log: Arc<Mutex<Vec<Vec<RuleJson>>>> = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&requests);
         let shared_instances = Arc::clone(&instances);
         let shared_rds = Arc::clone(&rds);
         let shared_fail_commits = Arc::clone(&fail_commits);
+        let shared_fail_dumps = Arc::clone(&fail_dumps);
         let shared_staged_log = Arc::clone(&staged_log);
         let server = tokio::spawn(async move {
             let mut adds = 0usize;
@@ -216,14 +220,18 @@ impl FakeAgent {
                         .await
                     }
                     Request::Dump { vrf, rd, all } => {
-                        answer_dump(
-                            &shared_instances,
-                            &shared_rds,
-                            vrf.as_deref(),
-                            rd.as_deref(),
-                            *all,
-                        )
-                        .await
+                        if shared_fail_dumps.load(Ordering::SeqCst) {
+                            Response::err("commit_failed", "injected dump failure")
+                        } else {
+                            answer_dump(
+                                &shared_instances,
+                                &shared_rds,
+                                vrf.as_deref(),
+                                rd.as_deref(),
+                                *all,
+                            )
+                            .await
+                        }
                     }
                     _ => Response::err("bad_request", "unexpected request"),
                 };
@@ -252,6 +260,7 @@ impl FakeAgent {
             instances,
             rds,
             fail_commits,
+            fail_dumps,
             staged_log,
             server,
         }
@@ -328,6 +337,14 @@ impl FakeAgent {
 
     fn fail_next_commit(&self) {
         self.fail_commits.fetch_add(1, Ordering::SeqCst);
+    }
+
+    async fn break_dumps(&self) {
+        self.fail_dumps.store(true, Ordering::SeqCst);
+    }
+
+    async fn heal_dumps(&self) {
+        self.fail_dumps.store(false, Ordering::SeqCst);
     }
 }
 
@@ -1663,4 +1680,52 @@ async fn two_unconvertible_vpn_paths_keep_distinct_identities() {
         reconciler.unsatisfied
     );
     assert!(agent.requests().await.is_empty());
+}
+
+// A failed dump is not an unmapped RD: the adapter cannot tell what the
+// instance holds, so it must neither install over the rule nor withdraw it on
+// the strength of a failed read.
+#[tokio::test]
+async fn a_failed_dump_withdraws_nothing() {
+    let agent = vpn_agent(0);
+    let mut reconciler = Reconciler::new(None);
+    let route = vpn_route(1, "192.168.100.0");
+
+    poll_vpn(&mut reconciler, &agent, std::slice::from_ref(&route)).await;
+    let installed = vpn_rule_of(&route);
+    assert_eq!(agent.published_in("blue").await, vec![installed.clone()]);
+    agent.requests().await;
+
+    // the agent stops answering the rd-scoped dump while the rule stays live
+    agent.break_dumps().await;
+    poll_vpn(&mut reconciler, &agent, std::slice::from_ref(&route)).await;
+
+    assert_eq!(
+        agent.requests().await,
+        vec![],
+        "a read failure must not turn into a write"
+    );
+    assert_eq!(
+        agent.published_in("blue").await,
+        vec![installed],
+        "the rule keeps enforcing while its instance cannot be read"
+    );
+    assert!(
+        reconciler
+            .unsatisfied
+            .values()
+            .any(|reason| reason.contains("could not be read")),
+        "the poll reports the read failure: {:?}",
+        reconciler.unsatisfied
+    );
+
+    // and the next readable poll adopts the rule again instead of replacing it
+    agent.heal_dumps().await;
+    agent.requests().await;
+    poll_vpn(&mut reconciler, &agent, std::slice::from_ref(&route)).await;
+    assert!(
+        agent.requests().await.is_empty(),
+        "the healed poll finds the rule unchanged"
+    );
+    assert!(reconciler.unsatisfied.is_empty());
 }
