@@ -11,7 +11,13 @@ Type=simple
 #   [Service]
 #   ExecStart=
 #   ExecStart=/usr/bin/flowspec-metrics --listen 0.0.0.0:9105
-ExecStart=/usr/bin/flowspec-metrics
+# FLOWSPEC_VRF_TABLE is the same inventory the agent runs with: the exporter
+# polls every instance its `ifaces` section names. FLOWSPEC_OPTS is an argument
+# list and is expanded unquoted (the "${...}" form would pass it as one
+# argument).
+Environment=FLOWSPEC_VRF_TABLE=
+Environment=FLOWSPEC_OPTS=
+ExecStart=/usr/bin/flowspec-metrics $FLOWSPEC_OPTS
 # The exporter keeps serving the last snapshot with flowspec_agent_up 0
 # while the agent is unreachable, so it needs no dependency on the agent.
 Restart=always
