@@ -16,6 +16,12 @@ use crate::vrf::AttachPlan;
 
 pub(crate) static EBPF_ELF: &[u8] = aya::include_bytes_aligned!(env!("FLOWSPEC_EBPF_ELF"));
 
+/// The digest of the bytes [`EBPF_ELF`] carries, in hex: the identity this
+/// process reports at startup.
+pub(crate) fn elf_md5() -> String {
+    crate::md5::hex(EBPF_ELF)
+}
+
 pub(crate) const XDP_PROGRAM: &str = "flowspec_xdp";
 pub(crate) const TC_PROGRAM: &str = "flowspec_tc";
 

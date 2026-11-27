@@ -5,6 +5,7 @@ mod contain;
 mod convert;
 mod dump;
 mod loader;
+mod md5;
 mod pins;
 mod probe;
 mod redirect_table;
@@ -47,8 +48,22 @@ async fn main() -> Result<()> {
         print!("{USAGE}");
         return Ok(());
     }
-    let args = Args::parse(raw)?;
+    let mut args = Args::parse(raw)?;
+    // The packaged unit passes the inventory path through the environment: an
+    // extra "--vrf-table <path>" in FLOWSPEC_OPTS used to reach argv as one
+    // argument, so the flag and its value have a first-class env var each.
+    if args.vrf_table.is_none() {
+        args.vrf_table = args::env_path("FLOWSPEC_VRF_TABLE");
+    }
     init_tracing(&args.log_level)?;
+    // The identity of the object this process loads, on the startup log: the
+    // QA harness compares it against the host build's ELF instead of hashing a
+    // file that is never executed.
+    tracing::info!(
+        "FLOWSPEC_ELF_MD5: {} (the embedded eBPF object this process loads, {} bytes)",
+        loader::elf_md5(),
+        loader::EBPF_ELF.len()
+    );
     warn_if_unprivileged();
     for iface in &args.ifaces {
         args::check_interface(iface)?;
