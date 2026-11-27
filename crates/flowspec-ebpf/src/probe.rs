@@ -45,6 +45,11 @@
 //! - `flowspec_tc_contain_v2`: the same composed entry as a TC classifier,
 //!   the TC-side twin the review owes.
 //!
+//! The 0.6.0 same-walk DSCP candidate (a)
+//! (`.omo/study-050/dscp-remeasure.md`) adds
+//! [`flowspec_probe_dscp_marked`]: the containment entry's twin whose walk
+//! step consults the pending mark instead of the parse-time TOS.
+//!
 //! eBPF constraints every program in this crate honours: the carried state is
 //! plain scalars in map memory (no `Option` field, no enum packed into a
 //! pointer — the shipped E20 failure), no `saturating_mul`/`checked_mul` (a
@@ -184,6 +189,56 @@ pub extern "C" fn flowspec_probe_contain_paired(ctx: *mut xdp_md) -> i32 {
         }
         ContainOutcome::Overflow => {
             // SAFETY: as in the v2 entry above.
+            unsafe {
+                let _ = TIERS_XDP.tail_call(&xdp_ctx, 0);
+            }
+            xdp_action::XDP_PASS as i32
+        }
+        ContainOutcome::BeginFailed => xdp_action::XDP_PASS as i32,
+    }
+}
+
+/// The same-walk DSCP candidate (a) twin: the shipped containment walk
+/// measured with the matcher that consults the walk's pending mark.
+///
+/// The 0.5.0 attempt wrote the marked DSCP back into the parsed view
+/// (`.omo/study-050/dscp-remeasure.md`): `apply_actions` grew one store per
+/// action slot, the store went through the map-value pointer the whole walk
+/// reads, and the verifier's exploration crossed the 1M wall at
+/// `peak_states 149114` — a rejection from an 11-instruction body change.
+/// Candidate (a) keeps the view read-only: [`engine::scan_step`] hands the
+/// mark (`PendingMark.active`/`.dscp`) to the evaluator as an argument, the
+/// evaluator selects it over the parse-time TOS in the packet-value table it
+/// already builds once per rule, and nothing is written before
+/// [`engine::finish`] writes the packet.
+///
+/// This entry is [`flowspec_probe_contain_paired`]'s call graph position for
+/// position — the same shared [`contain::contain_walk`], the same fallback
+/// tail call, the same finish and verdict — so the only difference between the
+/// two is their ELF position, which is instruction-neutral in this object
+/// ([`flowspec_xdp_tier01_copy`] measured 667,609 at two offsets).
+/// Its `verified_insns` is therefore the number to set against that twin's
+/// recorded 772,747 from the Phase B object `3fd11607`.
+///
+/// `engine::begin` leaves the mark inactive at walk start, exactly as it does
+/// for the shipped entry, and the mark becomes active only when a marking
+/// action lands: the verifier prices the select's reads regardless of their
+/// runtime value, so the loaded number is the marked walk's cost.
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "xdp")]
+#[inline(never)]
+pub extern "C" fn flowspec_probe_dscp_marked(ctx: *mut xdp_md) -> i32 {
+    let xdp_ctx = XdpContext::new(ctx);
+    let packet = XdpPacket::new(&xdp_ctx);
+    match contain::contain_walk(&packet) {
+        ContainOutcome::Walked => {
+            engine::finish(&packet);
+            crate::map_xdp_i32(engine::hook_verdict())
+        }
+        ContainOutcome::Overflow => {
+            // SAFETY: as in the paired twin above: a tail call never returns
+            // on success, and nothing was evaluated here for the fallback
+            // walk to double-count.
             unsafe {
                 let _ = TIERS_XDP.tail_call(&xdp_ctx, 0);
             }

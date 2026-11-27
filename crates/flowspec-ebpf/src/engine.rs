@@ -1,4 +1,4 @@
-use flowspec_common::eval::rule_matches;
+use flowspec_common::eval::{rule_matches, MarkedDscp};
 use flowspec_common::fib::{
     FsRuleEntry, StatsKind, ACTION_MARKING, ACTION_RATE_BYTES, ACTION_RATE_PACKETS,
     ACTION_REDIRECT, ACTION_TRAFFIC_ACTION, MAX_ACTIONS,
@@ -224,7 +224,16 @@ pub fn finish<P: PktIo>(io: &P) {
 /// false for disabled/empty slots, so every slot is evaluated
 /// unconditionally — no data-dependent bound for the verifier to range.
 pub fn scan_step(rule_id: u32, entry: &FsRuleEntry, state: &mut ScanState) -> bool {
-    if !rule_matches(entry, &state.parsed.view) {
+    // The pending mark rides in as an argument rather than a view field: a
+    // mark collected earlier in this walk is what the deferred packet write
+    // will put on the wire, so a dscp-match here compares against it, and
+    // the parsed view stays read-only (the 0.5.0 scratch-view write crossed
+    // the 1M wall with peak_states 149114 from an 11-instruction body change).
+    let marked = MarkedDscp {
+        active: state.pending.active,
+        dscp: state.pending.dscp,
+    };
+    if !rule_matches(entry, &state.parsed.view, marked) {
         return false;
     }
     state.matched = true;
