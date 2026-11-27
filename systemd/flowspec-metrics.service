@@ -1,0 +1,21 @@
+[Unit]
+Description=xdp-flowspec Prometheus metrics exporter
+Documentation=https://github.com/mi2428/xdp-flowspec
+After=network-online.target
+
+[Service]
+Type=simple
+# Defaults: --listen 127.0.0.1:9105 --socket /run/flowspec/agent.sock
+# --poll-secs 10. Override with a drop-in, e.g.
+#   systemctl edit flowspec-metrics
+#   [Service]
+#   ExecStart=
+#   ExecStart=/usr/bin/flowspec-metrics --listen 0.0.0.0:9105
+ExecStart=/usr/bin/flowspec-metrics
+# The exporter keeps serving the last snapshot with flowspec_agent_up 0
+# while the agent is unreachable, so it needs no dependency on the agent.
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

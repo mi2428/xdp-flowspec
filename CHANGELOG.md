@@ -3,6 +3,23 @@
 All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-11-27
+
+### Added
+
+- The parser classifies QinQ (two VLAN tags), MPLS unicast single-label stacks and PPPoE session frames: a version dispatch resolves each encapsulation to the same IP offset and version scalars with one call site per family decoder, and a frame the parser still cannot model — three or more VLAN tags, MPLS multicast or multi-label stacks, PPPoE discovery, non-IP payloads — passes unfiltered with every case named in the README caution.
+- `flowspec-agent`: a rule's per-CPU `STATS` row and `TOKENS` bucket migrate to the rule's new slot when a commit shifts the slot layout, so monitoring continuity and the policed budget survive higher-precedence installs.
+- `flowspec-agent`: the FS-FIB maps pin under bpffs so an agent restart keeps the published rule set, and a stale `cls_bpf` egress filter left by a crashed prior agent is replaced at attach (the crash default stays fail-open).
+- `flowspec-agent`: the operator route-target table (`--redirect-table`), a JSON array mapping one redirect target (RFC 8955 §7.4) to one egress ifindex, so distinct VRFs per route target resolve agent-side without the single `--redirect-ifindex`.
+- `flowspec-metrics`: a Prometheus exporter that polls the agent's control socket and serves per-rule and global counters, plus systemd unit files for the agent, the gobgpd adapter and the exporter, and a `pkg/PKGBUILD`.
+- `flowspec-gobgp`: SAFI 134 (VPN FlowSpec, RFC 8955 §8) decode and encode — the RD-framed NLRI round-trips through gobgpd v4.11's list and inject — while the adapter still installs SAFI 133 only, because the flat rule table has no RD/VRF dimension and the refusal is explicit (`ConvertError::VpnScoped`).
+- `qa/`: S40 (parser coverage over real QinQ/MPLS/PPPoE traffic), S41 (counter migration across a slot shift), S43 (the burst floor under the new token model) and the control-plane batch S36-S39 (pinned restart, redirect table, metrics endpoint, SAFI 134 carriage).
+
+### Changed
+
+- Rate limiting refills fractionally: each packet credits `floor(elapsed_ns * rate / 1e9)` tokens (split into whole seconds plus a scaled remainder so no 128-bit product reaches the eBPF runtime), the minimum burst drops from 64 KiB to one 1500-octet frame or one second of the rate, and the supported ceiling is `u64::MAX / 1e9` (about 147.6 Gbit/s), at which a larger rate polices as the ceiling.
+- The verifier budgets of the shipped code (re-measured after all four data-plane changes): the composed containment probe loads at 772,168 processed instructions (the 800,000 probe threshold holds, 3.5% margin) and the shipped tier0 head at 771,642 (the 1,000,000 wall holds); the same-walk DSCP visibility change was measured and rejected at the wall, so 0.5.0 ships the 0.3.0 matching semantics unchanged (parse-time TOS snapshot, deferred packet write, last mark wins).
+
 ## [0.4.0] - 2026-11-26
 
 ### Added

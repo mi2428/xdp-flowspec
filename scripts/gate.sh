@@ -13,8 +13,8 @@ cargo build --workspace --exclude flowspec-ebpf
 # data plane; the default-feature build above does not prove it still
 # compiles without std.
 cargo build -p flowspec-common --no-default-features
-cargo clippy -p flowspec-common -p flowspec-agent -p flowspec-ctl -p flowspec-gobgp -p flowspec-qa --all-targets -- -D warnings
-cargo nextest run --no-tests=pass -p flowspec-common -p flowspec-agent -p flowspec-ctl -p flowspec-gobgp -p flowspec-qa
+cargo clippy -p flowspec-common -p flowspec-agent -p flowspec-ctl -p flowspec-gobgp -p flowspec-qa -p flowspec-metrics --all-targets -- -D warnings
+cargo nextest run --no-tests=pass -p flowspec-common -p flowspec-agent -p flowspec-ctl -p flowspec-gobgp -p flowspec-qa -p flowspec-metrics
 # nextest does not run doc tests, so they are exercised here explicitly.
 cargo test --doc --workspace --exclude flowspec-ebpf
 cargo +nightly build -p flowspec-ebpf --target bpfel-unknown-none -Z build-std=core --release

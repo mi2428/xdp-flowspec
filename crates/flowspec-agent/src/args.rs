@@ -6,12 +6,13 @@ use anyhow::{anyhow, bail, Context, Result};
 pub(crate) const DEFAULT_SOCKET: &str = "/run/flowspec/agent.sock";
 
 pub(crate) const USAGE: &str = "\
-usage: flowspec-agent --iface <IF> [--xdp-mode native|generic] [--socket PATH] [--log-level LEVEL]
+usage: flowspec-agent --iface <IF> [--xdp-mode native|generic] [--socket PATH] [--redirect-table PATH] [--log-level LEVEL]
 
-  --iface <IF>        interface carrying the XDP and TC programs (required)
-  --xdp-mode <MODE>   native (driver XDP) or generic (SKB XDP); default generic
-  --socket <PATH>     control socket; default /run/flowspec/agent.sock
-  --log-level <LEVEL> tracing filter or level; default info (RUST_LOG wins)
+  --iface <IF>           interface carrying the XDP and TC programs (required)
+  --xdp-mode <MODE>      native (driver XDP) or generic (SKB XDP); default generic
+  --socket <PATH>        control socket; default /run/flowspec/agent.sock
+  --redirect-table <PATH> JSON route-target table for redirect actions; see README
+  --log-level <LEVEL>    tracing filter or level; default info (RUST_LOG wins)
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,6 +26,7 @@ pub(crate) struct Args {
     pub(crate) iface: String,
     pub(crate) xdp_mode: XdpModeChoice,
     pub(crate) socket: PathBuf,
+    pub(crate) redirect_table: Option<PathBuf>,
     pub(crate) log_level: String,
 }
 
@@ -35,6 +37,7 @@ impl Args {
             iface: String::new(),
             xdp_mode: XdpModeChoice::Generic,
             socket: PathBuf::from(DEFAULT_SOCKET),
+            redirect_table: None,
             log_level: "info".to_owned(),
         };
         let mut raw = raw.into_iter();
@@ -43,6 +46,9 @@ impl Args {
                 Some("--iface") => iface = Some(value(&mut raw, "--iface")?),
                 Some("--xdp-mode") => args.xdp_mode = parse_mode(&value(&mut raw, "--xdp-mode")?)?,
                 Some("--socket") => args.socket = PathBuf::from(value(&mut raw, "--socket")?),
+                Some("--redirect-table") => {
+                    args.redirect_table = Some(PathBuf::from(value(&mut raw, "--redirect-table")?))
+                }
                 Some("--log-level") => args.log_level = value(&mut raw, "--log-level")?,
                 Some(other) => bail!("unknown argument {other}\n\n{USAGE}"),
                 None => bail!("argument {flag:?} is not valid UTF-8\n\n{USAGE}"),
@@ -99,7 +105,23 @@ mod tests {
         assert_eq!(args.iface, "eth0");
         assert_eq!(args.xdp_mode, XdpModeChoice::Generic);
         assert_eq!(args.socket, PathBuf::from(DEFAULT_SOCKET));
+        assert_eq!(args.redirect_table, None);
         assert_eq!(args.log_level, "info");
+    }
+
+    #[test]
+    fn redirect_table_takes_a_path() {
+        let args = parse(&[
+            "--iface",
+            "eth0",
+            "--redirect-table",
+            "/etc/flowspec/redirect-table.json",
+        ])
+        .unwrap();
+        assert_eq!(
+            args.redirect_table,
+            Some(PathBuf::from("/etc/flowspec/redirect-table.json"))
+        );
     }
 
     #[test]

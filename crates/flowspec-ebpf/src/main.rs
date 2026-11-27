@@ -1,3 +1,16 @@
+//! The eBPF data plane: the XDP and TC entries, the tier chain that walks the
+//! generation-pinned rule table, and the load-only capacity probes.
+//!
+//! The rate-limit token model lives in `flowspec_common::rate`, so the host
+//! tests exercise exactly the arithmetic the verifier loads.
+//! Credit is fractional — `floor(elapsed_ns * per_sec / NS_PER_SEC)` folded
+//! into whole seconds plus a sub-second remainder, with the horizon advancing
+//! only by the time the credit buys — the minimum byte burst is one 1500-octet
+//! frame, and the supported rate ceiling is `flowspec_common::rate::MAX_RATE`
+//! (about 147.6 Gbit/s).
+//! `engine::take_tokens` is the map half of the model: it reads the bucket,
+//! asks the model for the credit, advances the refill horizon, and charges or
+//! drops the packet.
 #![no_std]
 #![no_main]
 
@@ -905,7 +918,9 @@ pub extern "C" fn flowspec_tc_tier15(ctx: *mut aya_ebpf::bindings::__sk_buff) ->
     }
 }
 
-fn map_xdp_i32(verdict: Verdict) -> i32 {
+// The XDP verdict mapping, shared by the shipped entries and the
+// containment probes (a probe measures the same verdict path it measures).
+pub(crate) fn map_xdp_i32(verdict: Verdict) -> i32 {
     match verdict {
         Verdict::Pass => xdp_action::XDP_PASS as i32,
         Verdict::Drop => xdp_action::XDP_DROP as i32,

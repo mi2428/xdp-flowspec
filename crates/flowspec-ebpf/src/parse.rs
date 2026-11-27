@@ -10,6 +10,36 @@ const ETHERTYPE_IPV4: u16 = 0x0800;
 const ETHERTYPE_IPV6: u16 = 0x86dd;
 const ETHERTYPE_VLAN: u16 = 0x8100;
 const ETHERTYPE_QINQ: u16 = 0x88a8;
+// MPLS unicast label stacks (RFC 3032 §5) and the PPPoE session stage
+// (RFC 2516 §4). MPLS multicast (0x8848) and the PPPoE discovery stage
+// (0x8863) stay unmodeled and pass unfiltered.
+const ETHERTYPE_MPLS_UNICAST: u16 = 0x8847;
+const ETHERTYPE_PPPOE_SESSION: u16 = 0x8864;
+
+// 802.1Q/802.1ad stack depth: an outer S-tag plus one inner C-tag is QinQ
+// (two inner VLAN tags), and a third tag is unmodeled.
+const MAX_VLAN_TAGS: u8 = 2;
+const VLAN_TAG_LEN: usize = 4;
+
+// MPLS label stack entry (RFC 3032 §3.1): a 20-bit label, 3-bit TC, the
+// 1-bit bottom-of-stack flag and an 8-bit TTL. The flag is the low bit of the
+// entry's third octet. Exactly one label is walked, so an entry whose flag is
+// clear — a stack under it — is unmodeled.
+const MPLS_LABEL_LEN: usize = 4;
+const MPLS_BOTTOM_OF_STACK_OFFSET: usize = 2;
+const MPLS_BOTTOM_OF_STACK: u8 = 0x01;
+
+// PPPoE session header (RFC 2516 §4: version/type, code, session id, length)
+// followed by the 2-octet PPP protocol field (RFC 1661 §2).
+const PPPOE_HDR_LEN: usize = 6;
+const PPPOE_PROTO_FIELD_LEN: usize = 2;
+const PPPOE_CODE_OFFSET: usize = 1;
+const PPPOE_CODE_SESSION_DATA: u8 = 0x00;
+const PPP_PROTO_IPV4: u16 = 0x0021;
+const PPP_PROTO_IPV6: u16 = 0x0057;
+
+const IP_VERSION_4: u8 = 4;
+const IP_VERSION_6: u8 = 6;
 
 const IPV4_MIN_HDR_LEN: usize = 20;
 const IPV6_HDR_LEN: usize = 40;
@@ -44,19 +74,68 @@ pub struct Parsed {
     pub l3_offset: usize,
 }
 
+/// Locates the IP header behind the Ethernet type and dispatches on its
+/// version nibble, so the RFC 8955 §4.2 match components — l3 offset, source
+/// and destination address, protocol, transport fields — are filled for each
+/// modeled encapsulation.
+///
+/// Every encapsulation resolves to the same two scalars (the IP header offset
+/// and its version), so each family decoder keeps exactly one call site: an
+/// added call site is one more verifier state the 1M-instruction budget pays
+/// for, and the containment entry has only a few percent of margin left.
 #[inline(never)]
 pub fn parse(io: &impl PktIo) -> Option<Parsed> {
     let mut l3_offset = ETH_HDR_LEN;
     let mut ethertype = io.read_be16(12)?;
     let mut tags = 0;
-    while tags < 2 && (ethertype == ETHERTYPE_VLAN || ethertype == ETHERTYPE_QINQ) {
+    // 802.1Q/802.1ad: each tag is 4 octets whose last two carry the next
+    // Ethernet type; up to two tags is QinQ, and a deeper stack is unmodeled.
+    while tags < MAX_VLAN_TAGS && (ethertype == ETHERTYPE_VLAN || ethertype == ETHERTYPE_QINQ) {
         ethertype = io.read_be16(l3_offset.checked_add(2)?)?;
-        l3_offset = l3_offset.checked_add(4)?;
+        l3_offset = l3_offset.checked_add(VLAN_TAG_LEN)?;
         tags += 1;
     }
-    match ethertype {
-        ETHERTYPE_IPV4 => parse_ipv4(io, l3_offset),
-        ETHERTYPE_IPV6 => parse_ipv6(io, l3_offset),
+    let version = match ethertype {
+        ETHERTYPE_IPV4 => IP_VERSION_4,
+        ETHERTYPE_IPV6 => IP_VERSION_6,
+        ETHERTYPE_MPLS_UNICAST => {
+            // A bottom-of-stack flag that is clear means another label
+            // follows; that stack is not walked (RFC 3032 §3.1).
+            let label = io.read_u8(l3_offset.checked_add(MPLS_BOTTOM_OF_STACK_OFFSET)?)?;
+            if label & MPLS_BOTTOM_OF_STACK == 0 {
+                return None;
+            }
+            l3_offset = l3_offset.checked_add(MPLS_LABEL_LEN)?;
+            // An MPLS payload carries no Ethernet type of its own, so the
+            // first nibble names the IP version (RFC 4385 §3, from RFC 3032
+            // §3.1). A payload that is not IP — a pseudowire control word,
+            // for example — has no 4 or 6 there and stays unmodeled.
+            io.read_u8(l3_offset)? >> 4
+        }
+        ETHERTYPE_PPPOE_SESSION => {
+            // RFC 2516 §4/§5: only the session stage (code 0) carries a PPP
+            // payload; a nonzero code under a session Ethernet type is
+            // malformed and is not classified.
+            if io.read_u8(l3_offset.checked_add(PPPOE_CODE_OFFSET)?)? != PPPOE_CODE_SESSION_DATA {
+                return None;
+            }
+            let ppp_protocol = io.read_be16(l3_offset.checked_add(PPPOE_HDR_LEN)?)?;
+            l3_offset = l3_offset
+                .checked_add(PPPOE_HDR_LEN)
+                .and_then(|ip| ip.checked_add(PPPOE_PROTO_FIELD_LEN))?;
+            match ppp_protocol {
+                PPP_PROTO_IPV4 => IP_VERSION_4,
+                PPP_PROTO_IPV6 => IP_VERSION_6,
+                // RFC 1661 §2: any other PPP protocol (LCP, IPX, ...) is
+                // not IP and is not classified.
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    match version {
+        IP_VERSION_4 => parse_ipv4(io, l3_offset),
+        IP_VERSION_6 => parse_ipv6(io, l3_offset),
         _ => None,
     }
 }

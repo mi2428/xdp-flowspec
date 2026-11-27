@@ -5,11 +5,13 @@
 //!
 //! - [`wire`]: operator/component constants and types, per-pair evaluation
 //!   (RFC 8955 §4.2.1) and the RFC 8955 §5.1 precedence ordering;
-//! - [`nlri`]: the RFC 8955 §4 / RFC 8956 §3 NLRI codec and the RFC 8955 §7
-//!   extended-community action codec;
+//! - [`nlri`]: the RFC 8955 §4 / RFC 8956 §3 NLRI codec, the RD-framed VPN
+//!   form of RFC 8955 §8, and the RFC 8955 §7 extended-community action codec;
 //! - [`fib`]: the `#[repr(C)]` FS-FIB contract shared with the eBPF program
 //!   (map names, rule entries, capacity constants);
 //! - [`eval`]: the packet match evaluator used by both planes;
+//! - [`rate`]: the token-bucket rate policy — the fractional refill arithmetic,
+//!   the burst floors and the supported rate ceiling — used by both planes;
 //! - [`proto`] (behind the default `std` feature): the newline-delimited JSON
 //!   control protocol exchanged with the agent.
 //!
@@ -25,4 +27,5 @@ pub mod fib;
 pub mod nlri;
 #[cfg(feature = "std")]
 pub mod proto;
+pub mod rate;
 pub mod wire;

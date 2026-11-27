@@ -12,6 +12,59 @@ pub(crate) fn path(rules: Vec<api::FlowSpecRule>, pattrs: Vec<api::Attribute>) -
     }
 }
 
+pub(crate) fn vpn_path(
+    rd: api::RouteDistinguisher,
+    rules: Vec<api::FlowSpecRule>,
+    pattrs: Vec<api::Attribute>,
+) -> api::Path {
+    api::Path {
+        nlri: Some(api::Nlri {
+            nlri: Some(api::nlri::Nlri::VpnFlowSpec(api::VpnFlowSpecNlri {
+                rd: Some(rd),
+                rules,
+            })),
+        }),
+        pattrs,
+        ..api::Path::default()
+    }
+}
+
+/// RFC 4364 §4.2 type 0: 2-octet AS and a 4-octet assigned value.
+pub(crate) fn rd_as2(asn: u32, assigned: u32) -> api::RouteDistinguisher {
+    api::RouteDistinguisher {
+        rd: Some(api::route_distinguisher::Rd::TwoOctetAsn(
+            api::RouteDistinguisherTwoOctetAsn {
+                admin: asn,
+                assigned,
+            },
+        )),
+    }
+}
+
+/// RFC 4364 §4.2 type 1: IPv4 address and a 2-octet assigned value.
+pub(crate) fn rd_ip(admin: &str, assigned: u32) -> api::RouteDistinguisher {
+    api::RouteDistinguisher {
+        rd: Some(api::route_distinguisher::Rd::IpAddress(
+            api::RouteDistinguisherIpAddress {
+                admin: admin.to_owned(),
+                assigned,
+            },
+        )),
+    }
+}
+
+/// RFC 4364 §4.2 type 2: 4-octet AS and a 2-octet assigned value.
+pub(crate) fn rd_as4(asn: u32, assigned: u32) -> api::RouteDistinguisher {
+    api::RouteDistinguisher {
+        rd: Some(api::route_distinguisher::Rd::FourOctetAsn(
+            api::RouteDistinguisherFourOctetAsn {
+                admin: asn,
+                assigned,
+            },
+        )),
+    }
+}
+
 pub(crate) fn prefix_rule(
     typ: u32,
     prefix: &str,

@@ -11,28 +11,52 @@ pub(crate) fn actions_from_json(actions: &[ActionJson]) -> Result<Vec<FsAction>,
     actions.iter().map(action_from_json).collect()
 }
 
-/// The (REDIR id, ifindex) pairs a rule's redirect actions resolve to.
-/// Duplicate ids must agree on the ifindex: one map entry per id.
-pub(crate) fn redirects_from_json(actions: &[ActionJson]) -> Result<Vec<(u32, u32)>, InvalidRule> {
-    let mut redirects: Vec<(u32, u32)> = Vec::new();
+/// The redirect resolutions a rule's actions carry: `resolved` pairs go
+/// straight into the REDIR map at commit, `pending` ids resolve through the
+/// agent's route-target table at commit.
+pub(crate) struct RedirectResolutions {
+    pub(crate) resolved: Vec<(u32, u32)>,
+    pub(crate) pending: Vec<u32>,
+}
+
+pub(crate) fn redirects_from_json(
+    actions: &[ActionJson],
+) -> Result<RedirectResolutions, InvalidRule> {
+    let mut out = RedirectResolutions {
+        resolved: Vec::new(),
+        pending: Vec::new(),
+    };
     for action in actions.iter().filter(|action| action.kind == "redirect") {
         let requested = action
             .redirect_id
             .ok_or_else(|| invalid("redirect needs redirect_id"))?;
-        let ifindex = action
-            .ifindex
-            .ok_or_else(|| invalid("redirect needs ifindex"))?;
-        match redirects.iter().find(|(id, _)| *id == requested) {
-            Some((_, existing)) if *existing != ifindex => {
-                return Err(invalid(format!(
-                    "redirect id {requested} resolves to both {existing} and {ifindex}"
-                )));
+        match action.ifindex {
+            Some(ifindex) => {
+                match out.resolved.iter().find(|(id, _)| *id == requested) {
+                    Some((_, existing)) if *existing != ifindex => {
+                        return Err(invalid(format!(
+                            "redirect id {requested} resolves to both {existing} and {ifindex}"
+                        )));
+                    }
+                    Some(_) => {}
+                    None => {
+                        out.resolved.push((requested, ifindex));
+                        // an explicit pair is authoritative: a table-resolved
+                        // entry for the same id would never be consulted
+                        out.pending.retain(|id| *id != requested);
+                    }
+                }
             }
-            Some(_) => {}
-            None => redirects.push((requested, ifindex)),
+            None => {
+                if !out.resolved.iter().any(|(id, _)| *id == requested)
+                    && !out.pending.contains(&requested)
+                {
+                    out.pending.push(requested);
+                }
+            }
         }
     }
-    Ok(redirects)
+    Ok(out)
 }
 
 fn action_from_json(action: &ActionJson) -> Result<FsAction, InvalidRule> {
@@ -72,9 +96,9 @@ fn action_from_json(action: &ActionJson) -> Result<FsAction, InvalidRule> {
             let redirect_id = action
                 .redirect_id
                 .ok_or_else(|| invalid("redirect needs redirect_id"))?;
-            if action.ifindex.is_none() {
-                return Err(invalid("redirect needs ifindex"));
-            }
+            // An action without ifindex is not rejected here: it resolves
+            // through the agent's --redirect-table at commit, and a target
+            // the table does not list skips its rule at that point.
             Ok(FsAction::Redirect(RedirectTarget::As2 {
                 asn: 0,
                 local: redirect_id,

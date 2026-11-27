@@ -4,7 +4,9 @@ mod backend;
 mod convert;
 mod dump;
 mod loader;
+mod pins;
 mod probe;
+mod redirect_table;
 mod server;
 mod store;
 
@@ -21,6 +23,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::args::{Args, USAGE};
 use crate::backend::AyaFib;
+use crate::redirect_table::RedirectTable;
 use crate::store::{RuleStore, SystemClock};
 
 #[tokio::main]
@@ -46,7 +49,16 @@ async fn main() -> Result<()> {
 
     let interface = CString::new(args.iface.clone()).context("--iface contains a NUL byte")?;
     let bpf = loader::load_and_attach(&interface, args.xdp_mode)?;
-    let store = Arc::new(Mutex::new(RuleStore::new(AyaFib::new(bpf), SystemClock)));
+    let mut rule_store = RuleStore::new(AyaFib::new(bpf), SystemClock);
+    // Fail fast on a mistyped --redirect-table: an operator who starts the
+    // daemon with a broken table must learn it here, not at the first commit
+    // that needs a lookup.
+    if let Some(path) = args.redirect_table.clone() {
+        let table = RedirectTable::load(&path)
+            .with_context(|| format!("loading --redirect-table {}", path.display()))?;
+        rule_store.use_redirect_table(path, table);
+    }
+    let store = Arc::new(Mutex::new(rule_store));
 
     let socket = args.socket.clone();
     let mut control = tokio::spawn(server::serve(Arc::clone(&store), socket.clone()));

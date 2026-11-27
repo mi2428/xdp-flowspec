@@ -5,7 +5,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
 pub const DEFAULT_SIZE: usize = 64;
 pub const DEFAULT_PPS: f64 = 100.0;
@@ -70,6 +70,11 @@ pub enum Command {
     /// Send complete IPv6+UDP datagrams (optionally behind a hop-by-hop
     /// extension header) with a computed pseudo-header checksum.
     Raw6Send(Raw6SendArgs),
+    /// Send hand-built Ethernet frames carrying an inner IPv4/UDP datagram
+    /// behind a QinQ, MPLS or PPPoE encapsulation (AF_PACKET): the encapsulations
+    /// the data plane's parser models but the QA initramfs has no kernel module
+    /// to originate.
+    ForgeSend(ForgeSendArgs),
 }
 
 #[derive(Debug, Args)]
@@ -95,6 +100,10 @@ pub struct SendArgs {
     /// Source address; defaults to the wildcard address of the destination family.
     #[arg(long, value_name = "IP")]
     pub bind: Option<IpAddr>,
+    /// Pin the sending thread to this guest CPU, so a per-CPU policer sees one
+    /// bucket instead of an unmigrated fresh grant on every scheduler hop.
+    #[arg(long, value_name = "N")]
+    pub cpu: Option<usize>,
 }
 
 #[derive(Debug, Args)]
@@ -221,6 +230,51 @@ pub struct Raw6SendArgs {
     /// Prepend an 8-octet hop-by-hop (PadN) extension header.
     #[arg(long)]
     pub ext_hdr: bool,
+}
+
+/// The L2 encapsulation a forged frame carries in front of an inner IPv4/UDP
+/// datagram. These are exactly the encapsulations `flowspec-ebpf`'s `parse`
+/// models and that the QA initramfs has no kernel module to generate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Encap {
+    /// 802.1ad outer S-tag plus one 802.1Q inner C-tag (double-tagged / QinQ).
+    Qinq,
+    /// A single MPLS unicast label with the bottom-of-stack bit set.
+    Mpls,
+    /// A PPPoE session header (code 0) carrying a 0x0021 (IPv4) PPP payload.
+    Pppoe,
+}
+
+#[derive(Debug, Args)]
+pub struct ForgeSendArgs {
+    /// Interface to transmit the frames on (AF_PACKET, L2).
+    #[arg(long, value_name = "IFACE")]
+    pub iface: String,
+    /// Destination address carried in the inner IPv4 header.
+    #[arg(long, value_name = "IP")]
+    pub dst: Ipv4Addr,
+    /// Source address carried in the inner IPv4 header (the hooked interface).
+    #[arg(long, value_name = "IP")]
+    pub bind: Ipv4Addr,
+    /// Destination UDP port carried in the inner datagram.
+    #[arg(long, value_name = "PORT")]
+    pub port: u16,
+    /// Number of frames to send.
+    #[arg(long, value_name = "N")]
+    pub count: u64,
+    /// Inner payload size in bytes.
+    #[arg(long, default_value_t = DEFAULT_SIZE, value_name = "BYTES")]
+    pub size: usize,
+    /// Frames per second.
+    #[arg(long, default_value_t = DEFAULT_PPS, value_name = "PPS")]
+    pub pps: f64,
+    /// Encapsulation to wrap the inner datagram in.
+    #[arg(long, value_enum, value_name = "KIND")]
+    pub encap: Encap,
+    /// Pin the sending thread to this guest CPU, so a per-CPU policer sees one
+    /// bucket instead of an unmigrated fresh grant on every scheduler hop.
+    #[arg(long, value_name = "N")]
+    pub cpu: Option<usize>,
 }
 
 #[derive(Debug, Args)]
@@ -372,6 +426,98 @@ pub fn build_ipv4_udp_packet(
     packet[udp + 8..].copy_from_slice(payload);
     let checksum = ipv4_checksum(&packet[..header_len]);
     packet[10..12].copy_from_slice(&checksum.to_be_bytes());
+    Ok(packet)
+}
+
+const ETH_DST_BROADCAST: [u8; 6] = [0xff; 6];
+const ETH_SRC_LOCAL: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+
+/// Build one complete Ethernet frame carrying an inner IPv4/UDP datagram behind
+/// `encap`, as the QA VM must forge it: the initramfs ships no 8021q/MPLS/PPPoE
+/// modules, so a VLAN stack, an MPLS label and a PPPoE session are built here
+/// and sent raw with AF_PACKET. The destination MAC is broadcast (a passed copy
+/// is accepted by the peer) and the inner checksums are valid (a passed frame is
+/// real traffic).
+///
+/// The encapsulation offsets match `flowspec-ebpf`'s `parse`:
+/// - QinQ: 0x88a8 S-tag + 0x8100 C-tag, inner ethertype 0x0800 (IP at offset 22);
+/// - MPLS: 0x8847 + one label whose bottom-of-stack bit is set (IP at 18);
+/// - PPPoE: 0x8864 + session header (code 0) + PPP protocol 0x0021 (IP at 22).
+pub fn build_encap_ipv4_udp_frame(
+    encap: Encap,
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    sport: u16,
+    dport: u16,
+    payload: &[u8],
+) -> Result<Vec<u8>, String> {
+    let mut ip = build_inner_ipv4_udp(src, dst, sport, dport, payload)?;
+    let mut frame = Vec::with_capacity(22 + ip.len());
+    frame.extend_from_slice(&ETH_DST_BROADCAST);
+    frame.extend_from_slice(&ETH_SRC_LOCAL);
+    match encap {
+        Encap::Qinq => {
+            frame.extend_from_slice(&0x88a8u16.to_be_bytes()); // outer S-tag TPID
+            frame.extend_from_slice(&0x0064u16.to_be_bytes()); // outer VID 100
+            frame.extend_from_slice(&0x8100u16.to_be_bytes()); // inner C-tag TPID
+            frame.extend_from_slice(&0x00c8u16.to_be_bytes()); // inner VID 200
+            frame.extend_from_slice(&0x0800u16.to_be_bytes()); // inner ethertype IPv4
+        }
+        Encap::Mpls => {
+            frame.extend_from_slice(&0x8847u16.to_be_bytes());
+            // label 16, TC 0, bottom-of-stack 1 (RFC 3032 section 3.1), TTL 64.
+            frame.extend_from_slice(&[0x00, 0x01, 0x01, 0x40]);
+        }
+        Encap::Pppoe => {
+            frame.extend_from_slice(&0x8864u16.to_be_bytes());
+            frame.push(0x11); // version 1, type 1
+            frame.push(0x00); // code SESSION_DATA (RFC 2516 section 4)
+            frame.extend_from_slice(&0x0001u16.to_be_bytes()); // session id
+            let ppp_len = ip.len() + 2; // PPP protocol field + IP datagram
+            let ppp_len = u16::try_from(ppp_len)
+                .map_err(|_| "the PPPoE payload exceeds the 65535-octet limit".to_string())?;
+            frame.extend_from_slice(&ppp_len.to_be_bytes());
+            frame.extend_from_slice(&0x0021u16.to_be_bytes()); // PPP protocol IPv4
+        }
+    }
+    frame.append(&mut ip);
+    Ok(frame)
+}
+
+/// The inner IPv4/UDP datagram of a forged frame: a plain 20-octet IPv4 header
+/// (no options) over a UDP datagram, with both checksums computed so a frame the
+/// data plane passes is accepted by the receiving kernel.
+fn build_inner_ipv4_udp(
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    sport: u16,
+    dport: u16,
+    payload: &[u8],
+) -> Result<Vec<u8>, String> {
+    let total_len = 20 + 8 + payload.len();
+    let total = u16::try_from(total_len)
+        .map_err(|_| "the datagram exceeds the 65535-octet IPv4 limit".to_string())?;
+    let mut packet = vec![0u8; total_len];
+    packet[0] = 0x45;
+    packet[2..4].copy_from_slice(&total.to_be_bytes());
+    packet[4..6].copy_from_slice(&0x1234u16.to_be_bytes());
+    packet[8] = 64;
+    packet[9] = 17;
+    packet[12..16].copy_from_slice(&src.octets());
+    packet[16..20].copy_from_slice(&dst.octets());
+    let udp = 20;
+    packet[udp..udp + 2].copy_from_slice(&sport.to_be_bytes());
+    packet[udp + 2..udp + 4].copy_from_slice(&dport.to_be_bytes());
+    packet[udp + 4..udp + 6].copy_from_slice(&(8 + payload.len() as u16).to_be_bytes());
+    packet[udp + 6..udp + 8].copy_from_slice(&0u16.to_be_bytes());
+    packet[udp + 8..].copy_from_slice(payload);
+    let udp_checksum = checksum_parts(&[
+        &ipv4_pseudo_header(src, dst, 17, 8 + payload.len()),
+        &packet[udp..],
+    ]);
+    packet[udp + 6..udp + 8].copy_from_slice(&udp_checksum.to_be_bytes());
+    let header_checksum = ipv4_checksum(&packet[..20]);
+    packet[10..12].copy_from_slice(&header_checksum.to_be_bytes());
     Ok(packet)
 }
 
@@ -642,11 +788,12 @@ pub fn reached_expect(count: u64, expect: Option<u64>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        ancillary_tos, build_ipv4_icmp_packet, build_ipv4_tcp_packet, build_ipv4_udp_fragments,
-        build_ipv4_udp_packet, build_ipv6_udp_packet, build_ipv6_udp_packet_ext, checksum_parts,
-        icmp_type_after_ipv4, ipv4_checksum, packet_interval, parse_tos, reached_expect, tos_text,
-        verdict, Cli, Command, ICMP_IDENTIFIER, ICMP_SEQUENCE, RAW_NOP_OPTIONS, RAW_SOURCE_PORT,
-        TCP_ACKNOWLEDGE, TCP_SEQUENCE,
+        ancillary_tos, build_encap_ipv4_udp_frame, build_ipv4_icmp_packet, build_ipv4_tcp_packet,
+        build_ipv4_udp_fragments, build_ipv4_udp_packet, build_ipv6_udp_packet,
+        build_ipv6_udp_packet_ext, checksum_parts, icmp_type_after_ipv4, ipv4_checksum,
+        packet_interval, parse_tos, reached_expect, tos_text, verdict, Cli, Command, Encap,
+        ICMP_IDENTIFIER, ICMP_SEQUENCE, RAW_NOP_OPTIONS, RAW_SOURCE_PORT, TCP_ACKNOWLEDGE,
+        TCP_SEQUENCE,
     };
     use clap::Parser;
     use std::net::{Ipv4Addr, Ipv6Addr};
@@ -750,7 +897,8 @@ mod tests {
             | Command::IcmpRecv(_)
             | Command::TcpSend(_)
             | Command::FragSend(_)
-            | Command::Raw6Send(_) => panic!("expected the send subcommand"),
+            | Command::Raw6Send(_)
+            | Command::ForgeSend(_) => panic!("expected the send subcommand"),
         }
     }
 
@@ -777,7 +925,8 @@ mod tests {
             | Command::IcmpRecv(_)
             | Command::TcpSend(_)
             | Command::FragSend(_)
-            | Command::Raw6Send(_) => panic!("expected the send subcommand"),
+            | Command::Raw6Send(_)
+            | Command::ForgeSend(_) => panic!("expected the send subcommand"),
         }
     }
 
@@ -1282,5 +1431,97 @@ mod tests {
             sum = (sum & 0xffff) + (sum >> 16);
         }
         assert_eq!(!(sum as u16), stored);
+    }
+
+    /// The forged frame lays its encapsulation exactly where the data plane's
+    /// parse reads it: the inner ethertype at the tail of the stack, and the
+    /// inner IPv4 header at the offset each encapsulation resolves to.
+    #[test]
+    fn forge_frame_places_the_inner_ip_at_the_parsed_offset() {
+        let src: Ipv4Addr = "192.168.100.1".parse().unwrap();
+        let dst: Ipv4Addr = "192.168.100.2".parse().unwrap();
+        let payload = [0x5a; 16];
+
+        let qinq =
+            build_encap_ipv4_udp_frame(Encap::Qinq, src, dst, 65000, 7401, &payload).unwrap();
+        assert_eq!(&qinq[..6], &[0xff; 6], "broadcast destination MAC");
+        assert_eq!(
+            u16::from_be_bytes([qinq[12], qinq[13]]),
+            0x88a8,
+            "outer S-tag"
+        );
+        assert_eq!(
+            u16::from_be_bytes([qinq[16], qinq[17]]),
+            0x8100,
+            "inner C-tag"
+        );
+        assert_eq!(
+            u16::from_be_bytes([qinq[20], qinq[21]]),
+            0x0800,
+            "inner IPv4"
+        );
+        assert_eq!(qinq[22], 0x45, "IPv4 header at offset 22");
+        assert_eq!(&qinq[22 + 12..22 + 16], &src.octets());
+        assert_eq!(&qinq[22 + 16..22 + 20], &dst.octets());
+        assert_eq!(ipv4_checksum(&qinq[22..22 + 20]) as u32, 0);
+
+        let mpls =
+            build_encap_ipv4_udp_frame(Encap::Mpls, src, dst, 65000, 7402, &payload).unwrap();
+        assert_eq!(
+            u16::from_be_bytes([mpls[12], mpls[13]]),
+            0x8847,
+            "MPLS unicast"
+        );
+        assert_eq!(mpls[16] & 0x01, 0x01, "bottom-of-stack bit set");
+        assert_eq!(mpls[18], 0x45, "IPv4 header at offset 18");
+        assert_eq!(&mpls[18 + 16..18 + 20], &dst.octets());
+        assert_eq!(ipv4_checksum(&mpls[18..18 + 20]) as u32, 0);
+
+        let pppoe =
+            build_encap_ipv4_udp_frame(Encap::Pppoe, src, dst, 65000, 7403, &payload).unwrap();
+        assert_eq!(
+            u16::from_be_bytes([pppoe[12], pppoe[13]]),
+            0x8864,
+            "PPPoE session"
+        );
+        assert_eq!(pppoe[14], 0x11, "version 1, type 1");
+        assert_eq!(pppoe[15], 0x00, "session code 0");
+        assert_eq!(
+            u16::from_be_bytes([pppoe[20], pppoe[21]]),
+            0x0021,
+            "PPP IPv4"
+        );
+        assert_eq!(pppoe[22], 0x45, "IPv4 header at offset 22");
+        assert_eq!(&pppoe[22 + 16..22 + 20], &dst.octets());
+        assert_eq!(ipv4_checksum(&pppoe[22..22 + 20]) as u32, 0);
+    }
+
+    #[test]
+    fn forge_send_arguments_parse_their_encapsulation() {
+        let cli = Cli::try_parse_from([
+            "flowspec-qa",
+            "forge-send",
+            "--iface",
+            "fs-a",
+            "--dst",
+            "192.168.100.2",
+            "--bind",
+            "192.168.100.1",
+            "--port",
+            "7401",
+            "--count",
+            "50",
+            "--encap",
+            "qinq",
+        ])
+        .expect("the forge-send arguments parse");
+        match cli.command {
+            Command::ForgeSend(args) => {
+                assert_eq!(args.encap, Encap::Qinq);
+                assert_eq!(args.iface, "fs-a");
+                assert_eq!(args.count, 50);
+            }
+            _ => panic!("expected the forge-send subcommand"),
+        }
     }
 }

@@ -10,6 +10,30 @@
 //! Polling `ListPath` (instead of the `WatchEvent` stream) makes the loop
 //! restart-safe: every poll is a full snapshot, so a lost gobgpd connection or
 //! an adapter restart cannot leave stale rules behind.
+//!
+//! # The SAFI 134 (VPN Flow Spec) boundary
+//!
+//! The adapter polls SAFI 133 only. gobgpd v4.11.0 does serve the RD-scoped
+//! form: `proto/api/common.proto` names it (`Family.Safi.SAFI_FLOW_SPEC_VPN =
+//! 134`) and `proto/api/nlri.proto` defines the `VPNFlowSpecNLRI` message
+//! carried in `NLRI.vpn_flow_spec`, and the daemon accepts
+//! `l3vpn-ipv4-flowspec`/`l3vpn-ipv6-flowspec` as afi-safi names.
+//! Checked against that daemon: `api.GoBgpService/AddPath` accepted a path
+//! whose family was `{afi: AFI_IP, safi: SAFI_FLOW_SPEC_VPN}` (both as an
+//! `nlri_binary` RD-framed frame and as a structured `vpn_flow_spec`), and
+//! `api.GoBgpService/ListPath` returned it as `NLRI.vpn_flow_spec` with the RD
+//! intact, so listing and injection are fully available
+//! ([`convert::vpn_rule_from_path`], `flowspec-gobgp-inject --family
+//! vpn-v4|vpn-v6`).
+//! What is missing is not the BGP surface but the data plane: RFC 8955 §8
+//! scopes such a rule to the VRF(s) that import its route target, and this
+//! data plane keys one global rule table with no RD/VRF dimension, so an
+//! installed VPN rule would match every packet the components match, inside
+//! or outside the VPN.
+//! The adapter therefore refuses a SAFI-134 path (the agent's NLRI parser
+//! accepts only SAFI-133 frames) instead of widening it, and a VPN rule that
+//! reaches the SAFI-133 converter is reported as unenforced with
+//! [`convert::ConvertError::VpnScoped`].
 
 use std::path::PathBuf;
 use std::time::Duration;

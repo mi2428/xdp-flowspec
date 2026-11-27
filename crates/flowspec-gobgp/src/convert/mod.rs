@@ -14,12 +14,20 @@
 //! administrator becomes the id and the AS/address is kept for logging. Two
 //! targets that differ only in the AS/address would collide on that key, so a
 //! path carrying both is refused at conversion time.
+//!
+//! A VPN Flow Spec (AFI 1/2, SAFI 134, RFC 8955 §8) is decoded by
+//! [`vpn_rule_from_path`]: its RD stays part of the rule's identity and of the
+//! framed NLRI hex. The adapter does not install these rules, because the RD
+//! scopes a rule to the VPN(s) that import its route target and this data
+//! plane keys one global rule table with no VRF dimension; [`rule_from_path`]
+//! therefore refuses a SAFI-134 path with [`ConvertError::VpnScoped`] instead
+//! of silently widening the rule to every matching packet.
 
 use std::fmt;
 
-use flowspec_common::nlri::write_nlri_frame;
-use flowspec_common::proto::RuleJson;
-use flowspec_common::wire::{Family, FsAction, NlriError, MAX_COMPONENTS};
+use flowspec_common::nlri::{write_nlri_frame, write_vpn_nlri_frame};
+use flowspec_common::proto::{ActionJson, RuleJson};
+use flowspec_common::wire::{Family, FsAction, NlriError, Rd, VpnFlowspec, MAX_COMPONENTS, RD_LEN};
 
 use crate::api;
 
@@ -35,6 +43,8 @@ use action::{action_json, actions_from_pattrs};
 use nlri::flowspec_from_path;
 
 const MAX_NLRI_BYTES: usize = (1 + 1 + 1 + 16) * MAX_COMPONENTS + 2;
+/// The RD sits inside the §4.1 outer length (RFC 8955 §8 Figure 7).
+const MAX_VPN_NLRI_BYTES: usize = RD_LEN + MAX_NLRI_BYTES;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConvertError {
@@ -62,6 +72,12 @@ pub enum ConvertError {
     },
     /// IPv4 prefixes carry no offset byte (RFC 8955 §4.2.2.1).
     Ipv4PrefixOffset(u32),
+    /// A VPN (SAFI 134) Flow Spec scoped to a route distinguisher.
+    VpnScoped,
+    /// A VPN Flow Spec NLRI without the RD RFC 8955 §8 requires.
+    MissingRouteDistinguisher,
+    /// The RD's administrator value is not an IPv4 address (RFC 4364 §4.2).
+    InvalidRdAddress(String),
     Nlri(NlriError),
 }
 
@@ -115,6 +131,15 @@ impl fmt::Display for ConvertError {
                 formatter,
                 "an IPv4 prefix carries no offset byte (RFC 8955 4.2.2.1), got {offset}"
             ),
+            Self::VpnScoped => formatter.write_str(
+                "the path carries a VPN Flow Spec (SAFI 134) scoped to its route distinguisher, and the data plane has no VRF-scoped table to install it in",
+            ),
+            Self::MissingRouteDistinguisher => formatter.write_str(
+                "the VPN Flow Spec NLRI carries no route distinguisher (RFC 8955 §8)",
+            ),
+            Self::InvalidRdAddress(addr) => {
+                write!(formatter, "route distinguisher {addr:?} is not an IPv4 address")
+            }
             Self::Nlri(err) => write!(formatter, "the NLRI cannot be encoded: {err}"),
         }
     }
@@ -166,5 +191,109 @@ pub fn api_family(family: Family) -> api::Family {
     api::Family {
         afi: i32::from(afi),
         safi: i32::from(api::family::Safi::FlowSpecUnicast),
+    }
+}
+
+/// The gRPC family of the RD-scoped Flow Spec table (AFI 1/2, SAFI 134).
+///
+/// gobgpd v4.11.0 serves this family through the same `ListPath`/`AddPath`
+/// calls as SAFI 133 and returns the NLRI as `api.NLRI.VpnFlowSpec`, so a
+/// caller passes this to [`api::ListPathRequest::family`] or
+/// [`api::Path::family`] exactly like [`api_family`].
+pub fn api_vpn_family(family: Family) -> api::Family {
+    let afi = match family {
+        Family::Ipv4 => api::family::Afi::Ip,
+        Family::Ipv6 => api::family::Afi::Ip6,
+    };
+    api::Family {
+        afi: i32::from(afi),
+        safi: i32::from(api::family::Safi::FlowSpecVpn),
+    }
+}
+
+/// A VPN (SAFI 134) Flow Spec decoded from a gobgp path: the RD that scopes
+/// it, the canonical framed NLRI hex the codec produces, and its actions.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConvertedVpnRule {
+    /// The route distinguisher the rule is scoped to (RFC 8955 §8).
+    pub rd: Rd,
+    /// The RD-framed NLRI, hex-encoded (outer length included).
+    pub nlri_hex: String,
+    /// The filtering actions the path's extended communities carry.
+    pub actions: Vec<ActionJson>,
+}
+
+/// Decode a SAFI-134 path's VPN Flow Spec NLRI. `family` is the address
+/// family of its components (AFI 1 or 2, RFC 8956 §2).
+pub fn vpn_rule_from_path(
+    path: &api::Path,
+    family: Family,
+) -> Result<ConvertedVpnRule, ConvertError> {
+    let nlri = path
+        .nlri
+        .as_ref()
+        .and_then(|nlri| nlri.nlri.as_ref())
+        .ok_or(ConvertError::NotAFlowSpec)?;
+    let api::nlri::Nlri::VpnFlowSpec(vpn) = nlri else {
+        return Err(ConvertError::NotAFlowSpec);
+    };
+    let rd = rd_from_api(vpn.rd.as_ref())?;
+    let flowspec = nlri::flowspec_from_rules(&vpn.rules, family)?;
+    let mut buf = [0u8; MAX_VPN_NLRI_BYTES];
+    let len = write_vpn_nlri_frame(&VpnFlowspec { rd, flowspec }, &mut buf)
+        .map_err(ConvertError::Nlri)?;
+    let mut nlri_hex = String::with_capacity(len * 2);
+    for byte in &buf[..len] {
+        nlri_hex.push_str(&format!("{byte:02x}"));
+    }
+    let actions = actions_from_pattrs(&path.pattrs)?
+        .iter()
+        .map(action_json)
+        .collect();
+    Ok(ConvertedVpnRule {
+        rd,
+        nlri_hex,
+        actions,
+    })
+}
+
+/// Map the proto RD onto the wire type. The three oneof arms are exactly the
+/// RFC 4364 §4.2 types 0/1/2 that RFC 8955 §8 puts ahead of the components.
+fn rd_from_api(rd: Option<&api::RouteDistinguisher>) -> Result<Rd, ConvertError> {
+    use api::route_distinguisher::Rd as ApiRd;
+    let rd = rd
+        .and_then(|rd| rd.rd.as_ref())
+        .ok_or(ConvertError::MissingRouteDistinguisher)?;
+    match rd {
+        ApiRd::TwoOctetAsn(as2) => Ok(Rd::As2 {
+            asn: u16::try_from(as2.admin).map_err(|_| ConvertError::FieldOutOfRange {
+                field: "2-octet route distinguisher AS",
+                value: as2.admin,
+            })?,
+            assigned: as2.assigned,
+        }),
+        ApiRd::IpAddress(ip) => {
+            let addr: [u8; 4] = ip
+                .admin
+                .parse::<std::net::Ipv4Addr>()
+                .map_err(|_| ConvertError::InvalidRdAddress(ip.admin.clone()))?
+                .octets();
+            Ok(Rd::Ipv4 {
+                addr,
+                assigned: u16::try_from(ip.assigned).map_err(|_| {
+                    ConvertError::FieldOutOfRange {
+                        field: "route distinguisher assigned value",
+                        value: ip.assigned,
+                    }
+                })?,
+            })
+        }
+        ApiRd::FourOctetAsn(as4) => Ok(Rd::As4 {
+            asn: as4.admin,
+            assigned: u16::try_from(as4.assigned).map_err(|_| ConvertError::FieldOutOfRange {
+                field: "route distinguisher assigned value",
+                value: as4.assigned,
+            })?,
+        }),
     }
 }

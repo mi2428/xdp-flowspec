@@ -1,0 +1,37 @@
+# Maintainer: mi2428 <mi2428@users.noreply.github.com>
+pkgname=xdp-flowspec
+pkgver=0.5.0
+pkgrel=1
+pkgdesc='BGP FlowSpec data plane for Linux: agent, CLI, gobgpd adapter and metrics exporter'
+arch=('x86_64' 'aarch64')
+url='https://github.com/mi2428/xdp-flowspec'
+license=('MIT' 'GPL2')
+depends=('glibc')
+makedepends=('rust' 'clang')
+# The agent's build script (aya-build) compiles crates/flowspec-ebpf for
+# bpfel-unknown-none, which needs the pinned nightly toolchain from
+# rust-toolchain.toml (with the rust-src component) and bpf-linker:
+#   rustup component add rust-src
+#   cargo install bpf-linker --locked
+# flowspec-gobgp-inject is built but intentionally not packaged: it is a lab
+# tool for pushing test routes into gobgpd, not part of the running system.
+source=("git+$url.git#tag=v$pkgver")
+sha256sums=('SKIP')
+
+build() {
+  cd "$pkgname"
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cargo build --release --locked -p flowspec-agent -p flowspec-ctl -p flowspec-gobgp -p flowspec-metrics
+}
+
+package() {
+  cd "$pkgname"
+  for binary in flowspec-agent flowspecctl flowspec-gobgpd flowspec-metrics; do
+    install -Dm755 "$srcdir/target/release/$binary" "$pkgdir/usr/bin/$binary"
+  done
+  for unit in systemd/flowspec-agent.service systemd/flowspec-gobgpd-adapter.service systemd/flowspec-metrics.service; do
+    install -Dm644 "$unit" "$pkgdir/usr/lib/systemd/system/$(basename "$unit")"
+  done
+  install -Dm644 systemd/flowspec-agent.conf "$pkgdir/etc/conf.d/flowspec-agent"
+  install -Dm644 systemd/flowspec-gobgpd.conf "$pkgdir/etc/conf.d/flowspec-gobgpd"
+}

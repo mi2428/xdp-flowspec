@@ -52,7 +52,8 @@ The programs are never recompiled or reloaded while rules change; on commit, the
 | `flowspec-agent` | Tokio daemon: embeds the eBPF ELF, attaches XDP (ingress) and TC (egress), serves newline-delimited JSON over a unix socket, and publishes rule sets with atomic double-buffer swaps. |
 | `flowspecctl` | CLI client for the agent's control socket. |
 | `flowspec-gobgp` | GoBGP v4 gRPC integration: `flowspec-gobgpd` reconciles the agent's rule set from gobgpd's FlowSpec table; `flowspec-gobgp-inject` pushes a FlowSpec route into gobgpd. |
-| `flowspec-qa` | Traffic generator and receiver used by the QA VM: paced UDP plus raw senders for optioned IPv4, ICMP, TCP flags, fragment pairs, and full IPv6 datagrams. |
+| `flowspec-qa` | Traffic generator and receiver used by the QA VM: paced UDP plus raw senders for optioned IPv4, ICMP, TCP flags, fragment pairs, full IPv6 datagrams, and forged QinQ/MPLS/PPPoE Ethernet frames. |
+| `flowspec-metrics` | Prometheus exporter: polls the agent's control socket and serves the data plane counters as text. |
 
 ## Build
 
@@ -79,6 +80,7 @@ flowspec-agent --iface eth0 --xdp-mode native --socket /tmp/flowspec.sock
 `--iface` is required.
 `--xdp-mode` takes `native` (driver XDP) or `generic` (SKB XDP, the default).
 `--socket` defaults to `/run/flowspec/agent.sock`, and `--log-level` takes a tracing filter (default `info`; `RUST_LOG` wins).
+`--redirect-table <FILE>` loads the operator's route-target redirect table (a JSON array of `{target-as2 | target-ipv4 | target-as4, ifindex}` entries; see the redirect boundary under Capacity and Boundaries), and a redirect action that names only its `redirect_id` resolves through it at commit.
 
 Rules are per address family: an IPv4 FlowSpec rule (RFC 8955) only ever sees IPv4 packets and an IPv6 rule (RFC 8956) only IPv6 packets, so the two families can share one table without interfering.
 
@@ -124,10 +126,24 @@ The adapter polls gobgpd's FlowSpec global table every `--poll-secs` (default 5)
 A learned action the adapter cannot represent (for example `traffic-rate-packets`, 0x800c) refuses the rule with an error instead of installing it actionless.
 
 > [!IMPORTANT]
-> A rule whose actions include a redirect installs only when the adapter also gets `--redirect-ifindex <N>`: redirect route targets carry no local interface, so the egress interface is an operator decision.
-> Without it, BGP-learned redirect rules are skipped with a warning and never reach the data plane.
+> A rule whose actions include a redirect needs an operator-chosen egress interface: redirect route targets carry no local interface.
+> The simple default is the adapter's `--redirect-ifindex <N>`, which maps every BGP-learned redirect target to one interface; without it, BGP-learned redirect rules are skipped with a warning and never reach the data plane.
+> For distinct egress interfaces per route target, give the agent `--redirect-table <FILE>` and submit redirects that carry only their `redirect_id` (see the redirect boundary under Capacity and Boundaries).
 
 `flowspec-gobgp-inject add` pushes one route into gobgpd's global table over the gRPC AddPath API, installing it in the agent too when `--agent` is given, and `flowspec-gobgp-inject list` prints the global table as NLRI hex plus actions JSON.
+
+### Metrics
+
+`flowspec-metrics` polls the agent's control socket on an interval and serves the counters as Prometheus text.
+
+```sh
+flowspec-metrics --listen 127.0.0.1:9105 --socket /run/flowspec/agent.sock --poll-secs 10
+```
+
+The endpoint exposes `flowspec_rule_matched_packets`, `flowspec_rule_passed_packets`, `flowspec_rule_sampled_packets`, `flowspec_rule_dropped_packets` and `flowspec_rule_marked_packets` with a `rule_id` label per rule, plus the agent's aggregate row as `rule_id="global"`.
+`flowspec_agent_up` is 1 while the last poll succeeded and 0 otherwise, and `flowspec_agent_uptime_seconds` counts the time the agent has been continuously reachable: the control protocol carries no agent start time, so the clock runs from the first successful poll and resets after any failed poll.
+While the agent is down the exporter keeps serving the counters from the last successful poll next to `flowspec_agent_up 0`, so scrape series do not churn on an outage.
+For systemd deployments [`systemd/`](systemd) ships unit files for the agent, the gobgpd adapter and the exporter, and [`pkg/PKGBUILD`](pkg/PKGBUILD) packages the binaries and units for Arch Linux.
 
 ## Capacity and Boundaries
 
@@ -139,30 +155,46 @@ A rule may use up to 4 flattened match slots (component types plus their {op, va
 Further boundaries, each rooted in the bounds above or in the BGP-speaker split of responsibilities.
 
 > [!CAUTION]
-> Packets the parser does not model — three or more VLAN tags, MPLS, PPPoE — pass unfiltered: the data plane cannot classify them, so they bypass FlowSpec policy rather than being dropped.
+> Packets the parser does not model — three or more VLAN tags, MPLS multicast (0x8848) and multi-label stacks, PPPoE discovery (0x8863), non-IP MPLS payloads (for example a pseudowire control word), and non-IP PPP protocols — pass unfiltered: the data plane cannot classify them, so they bypass FlowSpec policy rather than being dropped.
 
 > [!WARNING]
-> Rate limiting is a per-CPU token bucket with a 64 KiB minimum burst and whole-second refill granularity; on an N-CPU box the aggregate rate can reach N times the configured value.
+> Rate limiting is a per-CPU token bucket; refill is fractional (each packet credits `floor(elapsed_ns * rate / 1e9)` tokens, so a rule polices at its configured rate instead of in whole-second steps), the minimum burst is one 1500-octet frame (or one second of the rate when that is larger), and on an N-CPU box the aggregate rate can reach N times the configured value.
+> The supported ceiling is 18,446,744,073 B/s (about 147.6 Gbit/s); a rate above it is policed as the ceiling.
 > Per-flow or globally serialized policing needs map state the verifier budget does not cover, and sub-1.0 B/s rates decode to "discard" on the data plane and are rejected at install.
 
 - **Sampling increments a counter** per matching packet (RFC 8955 §9 counting); packet mirroring or flow export is not implemented.
 - **`traffic-rate-packets` (0x800c)** works through the JSON API; gobgpd's gRPC API has no variant for it, so BGP-learned 0x800c actions are refused by the adapter with an error instead of installing a rule without its intended action.
-- **VPN FlowSpec (SAFI 134, RD-framed NLRI)** is not implemented; the adapter speaks SAFI 133 (unicast).
+- **VPN FlowSpec (SAFI 134) stops at the codec and the gobgpd tooling**: the RD-framed NLRI (RFC 8955 §8, RD types 0/1/2) decodes and encodes in `flowspec-common`, and `flowspec-gobgp-inject --family vpn-v4|vpn-v6 list|add` lists and injects SAFI 134 paths (gobgpd v4 `ListPath`/`AddPath` both carry `VPNFlowSpecNLRI`), but `flowspec-gobgpd` still installs SAFI 133 only because the data plane has one global rule table with no RD/VRF dimension, so an installed VPN rule would apply to every matching packet regardless of VPN.
 - **RFC 8955 §6 validation** (originator / more-specific checks) is the BGP speaker's job; the adapter consumes already-validated Adj-RIB-In.
   Enable flowspec validation in gobgpd.
 - **Staging is shared between control clients**: a `commit` publishes whatever is staged, whoever staged it.
   The adapter reconciles in batched cycles — it stages every change of a poll and lands them with one commit at the cycle's end, and a failed commit leaves the set staged for the next poll's retry.
   Point one adapter per family at one agent and let it own the staging; another client's commit can publish the adapter's staged work mid-cycle or after a failed cycle.
-- **Rule ids are u32 and never reused**; per-rule stats reset when a rule's entry changes, and the global row is cumulative since agent start.
-  A rule that shifts slots because a higher-precedence rule was installed loses its counters and token bucket (STATS/TOKENS are slot-indexed).
+- **Rule ids are u32 and never reused**; a slot's per-rule stats reset only when a rule is replaced there (a new rule id starts from zero), and the global row is cumulative since the maps were pinned, so it survives an agent restart.
+  A rule that shifts slots because a higher-precedence rule was installed keeps its counters and token bucket: the commit copies the per-CPU STATS/TOKENS rows into the rule's new slot before ACTIVE flips, so the summed counters the API serves do not change.
 - **A rule with an empty action list** (match-and-count) stops the evaluation scan for matching traffic, hiding lower-precedence rules; exact duplicates of a staged or published rule are rejected.
 - **Packets the parser does not model** pass unfiltered (see the caution above).
 - **Structured rules without an address or flow-label component default to the IPv4 family**; pass `--family` explicitly for family-independent rules such as icmp-type or port-only matches.
-- **Redirect to distinct VRFs per route target** needs an operator-side target→interface table; today one `--redirect-ifindex` maps every BGP-learned redirect target to one egress interface, and the JSON API's explicit (`redirect_id`, `ifindex`) pairs remain the general mechanism.
+- **Redirect to distinct VRFs per route target** is available through the agent's `--redirect-table <FILE>`: a JSON array of `{target-as2 | target-ipv4 | target-as4, ifindex}` entries mapping one route target (RFC 8955 §7.4) to one egress interface, keyed for the REDIR map by the target's local-administrator value.
+  A redirect action submitted without an `ifindex` resolves through this table at commit; a target with no entry leaves the rule unpublished (skipped with a warning) until the table covers it, while explicit (`redirect_id`, `ifindex`) pairs stay authoritative and never consult the table.
+  The agent re-reads the file at every commit, so an out-of-band edit takes effect without a restart, and a malformed file keeps the previous table.
+  The adapter's single `--redirect-ifindex` remains the simple default and still governs BGP-learned redirect rules: the adapter fills the ifindex before the rule reaches the agent (or skips the rule when it is unset), so per-target egress through the table applies to rules submitted over the JSON API.
 - **TC egress filters survive an agent crash on kernels without TCX** (< 6.6): TC attachments made via netlink are not file-backed.
   On TCX kernels (≥ 6.6) and for XDP the attachment dies with the process.
+  The next agent start replaces the stale filter; see the Availability subsection.
 - **DSCP marking defers to the end of the packet's walk** (a `bpf_loop` callback cannot reach the packet context): when several marking rules match one packet, the last mark in evaluation order wins and only that rule's Marked counter advances (RFC 8955 §7.3 leaves interfering marks to the implementation); a dropped packet applies no mark, and a later dscp-match rule in the same table sees the packet's original TOS.
 - **Redirect ids cap at 16,384** (the REDIR map matches the rule table): the 16,385th distinct redirect target fails its commit while rule slots remain.
+
+### Availability
+
+The crash default is fail-open: a crashed agent stops enforcement and never drops traffic.
+The XDP hook and the TCX attachment (kernels ≥ 6.6) die with the process, so their filtering stops the moment the agent exits.
+On kernels without TCX, the TC egress filter survives the crash as a netlink attachment (see the boundary above); the next agent start detects it by its `flowspec_tc` name and replaces it before attaching.
+The detection cannot tell that filter's owner from a filter a second, still-running agent attached, cannot see filters attached under any other name, and cannot tell whether the stale filter carries a different program build.
+The FS-FIB maps (`RULES0`, `RULES1`, `ACTIVE`, `STATS`, `TOKENS`, `REDIR`) are pinned under `/sys/fs/bpf/flowspec`, so a restart reuses them and the previously published rule set keeps running unchanged until the next commit replaces it.
+Counters and token buckets survive the restart with their maps; the store's staged and published views do not, so control clients re-stage at their next poll.
+`/sys/fs/bpf` must be mounted as bpffs and the pin directory is created on start.
+After an upgrade whose map layout changed, the agent refuses to start over the incompatible pins instead of silently reusing them; removing `/sys/fs/bpf/flowspec` returns the system to a fresh boot.
 
 
 ## QA
@@ -172,7 +204,7 @@ bash qa/vm.sh
 ```
 
 This builds release binaries, packs a custom initramfs, and boots a `qemu-system-aarch64` VM (KVM when available, TCG otherwise; `KERNEL=...` overrides the kernel, `QA_TIMEOUT=...` the timeout).
-The agent runs as root on a veth topology whose peer sits in a separate network namespace, so traffic actually crosses the hooked interface, and the scenario driver exercises every RFC 8955 and RFC 8956 match type and action over the wire — one scenario per behavior, S3 through S35 (S32 fills all 16,384 slots and checks per-rule stats isolation across the 16-tier walk, S33 checks that the 16,385th add is refused with `rule_table_full`, S34 derives the sustained walked rate from the sample counter over a fixed 5-second window, S35 pins the cross-tier stop carry).
+The agent runs as root on a veth topology whose peer sits in a separate network namespace, so traffic actually crosses the hooked interface, and the scenario driver exercises every RFC 8955 and RFC 8956 match type and action over the wire — one scenario per behavior, S3 through S41 plus S43 (S32 fills all 16,384 slots and checks per-rule stats isolation across the 16-tier walk, S33 checks that the 16,385th add is refused with `rule_table_full`, S34 derives the sustained walked rate from the sample counter over a fixed 5-second window, S35 pins the cross-tier stop carry, S40 drives the QinQ/MPLS/PPPoE parser coverage with forged L2 frames, S41 pins the counter and token-bucket migration across a slot shift, S43 the reduced one-frame burst floor).
 Each scenario's premise and its RFC reference are documented next to its implementation in [`qa/qa-scenarios.sh`](qa/qa-scenarios.sh).
 
 The harness prints one `SCENARIO <name> PASS/FAIL` line per scenario and a final `QA_RESULT pass=N fail=M`; the guest's ELF identity (`FLOWSPEC_ELF_MD5`) must match the host build or the round fails even when every scenario passes.

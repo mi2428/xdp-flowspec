@@ -7,7 +7,8 @@ use anyhow::{anyhow, Result};
 use flowspec_common::fib::{FsRuleEntry, StatsKind};
 use flowspec_common::proto::{ActionJson, ComponentJson, Op, PairJson, RuleJson};
 
-use crate::store::{Clock, FibBackend};
+use crate::backend::MapTokenBucket;
+use crate::store::{Clock, FibBackend, SlotMove};
 
 pub(crate) fn prefix(typ: &str, addr: &str, prefix_len: u8) -> ComponentJson {
     ComponentJson {
@@ -94,6 +95,15 @@ pub(crate) fn redirect(redirect_id: u32, ifindex: u32) -> ActionJson {
     }
 }
 
+pub(crate) fn redirect_unresolved(redirect_id: u32) -> ActionJson {
+    ActionJson {
+        kind: "redirect".to_owned(),
+        redirect_id: Some(redirect_id),
+        ifindex: None,
+        ..discard()
+    }
+}
+
 pub(crate) fn rule(components: Vec<ComponentJson>) -> RuleJson {
     RuleJson {
         components,
@@ -115,6 +125,7 @@ pub(crate) fn prefix_rule(addr: &str, prefix_len: u8, dst_port: u64) -> RuleJson
 #[derive(Default)]
 pub(crate) struct Faults {
     pub(crate) remove_redirects: std::sync::atomic::AtomicBool,
+    pub(crate) migrate_rule_state: std::sync::atomic::AtomicBool,
     pub(crate) zero_rule_state: std::sync::atomic::AtomicBool,
     pub(crate) flip_active: std::sync::atomic::AtomicBool,
 }
@@ -132,6 +143,10 @@ impl Faults {
         self.set(&self.zero_rule_state);
     }
 
+    pub(crate) fn fail_migrate_rule_state(&self) {
+        self.set(&self.migrate_rule_state);
+    }
+
     pub(crate) fn fail_flip_active(&self) {
         self.set(&self.flip_active);
     }
@@ -139,6 +154,7 @@ impl Faults {
     pub(crate) fn clear(&self) {
         for fault in [
             &self.remove_redirects,
+            &self.migrate_rule_state,
             &self.zero_rule_state,
             &self.flip_active,
         ] {
@@ -155,6 +171,11 @@ fn injected(flag: &std::sync::atomic::AtomicBool) -> Result<()> {
     }
 }
 
+/// CPUs the fake keeps per STATS/TOKENS slot. Three is enough that a
+/// migration dropping, duplicating or reordering one CPU's value fails an
+/// assertion; the real maps hold the host's CPU count.
+pub(crate) const FAKE_CPUS: usize = 3;
+
 #[derive(Default)]
 pub(crate) struct FakeFib {
     pub(crate) faults: std::sync::Arc<Faults>,
@@ -163,10 +184,15 @@ pub(crate) struct FakeFib {
     pub(crate) flips: Vec<u32>,
     pub(crate) redirects: Vec<(u32, u32)>,
     pub(crate) removed_redirects: Vec<u32>,
-    pub(crate) stats: Vec<[u64; StatsKind::COUNT]>,
+    /// STATS rows, `[slot][cpu][kind]`: the per-CPU shape of the real map.
+    pub(crate) stats: Vec<Vec<[u64; StatsKind::COUNT]>>,
+    /// TOKENS rows, `[slot][cpu]`: one bucket per CPU.
+    pub(crate) tokens: Vec<Vec<MapTokenBucket>>,
     pub(crate) global_stats: [u64; StatsKind::COUNT],
     /// Slots whose STATS/TOKENS the store asked to reset, in call order.
     pub(crate) zeroed_slots: Vec<usize>,
+    /// Slot moves the store computed, in publication order.
+    pub(crate) moved: Vec<SlotMove>,
     /// Backend calls in order, for tests that pin the commit sequence.
     pub(crate) calls: Vec<&'static str>,
 }
@@ -177,6 +203,37 @@ impl FakeFib {
             faults,
             ..Self::default()
         }
+    }
+
+    /// Record `counts` on CPU 0 of `slot`, every other CPU staying at zero:
+    /// the shape for tests that assert a summed value only.
+    pub(crate) fn set_slot_stats(&mut self, slot: usize, counts: [u64; StatsKind::COUNT]) {
+        *self.stats_row(slot) = vec![[0; StatsKind::COUNT]; FAKE_CPUS];
+        self.stats[slot][0] = counts;
+    }
+
+    fn stats_row(&mut self, slot: usize) -> &mut Vec<[u64; StatsKind::COUNT]> {
+        if self.stats.len() <= slot {
+            self.stats
+                .resize(slot + 1, vec![[0; StatsKind::COUNT]; FAKE_CPUS]);
+        }
+        &mut self.stats[slot]
+    }
+
+    fn token_row(&mut self, slot: usize) -> &mut Vec<MapTokenBucket> {
+        if self.tokens.len() <= slot {
+            self.tokens
+                .resize(slot + 1, vec![MapTokenBucket::default(); FAKE_CPUS]);
+        }
+        &mut self.tokens[slot]
+    }
+
+    /// The rows of `slot`, sized to the fake's CPU count even when nothing
+    /// wrote the slot yet.
+    fn rows_of<T: Clone>(rows: &[Vec<T>], slot: usize, blank: T) -> Vec<T> {
+        rows.get(slot)
+            .cloned()
+            .unwrap_or_else(|| vec![blank; FAKE_CPUS])
     }
 }
 
@@ -226,21 +283,48 @@ impl FibBackend for FakeFib {
         Ok(())
     }
 
+    fn migrate_rule_state(&mut self, moves: &[SlotMove]) -> Result<()> {
+        self.calls.push("migrate_rule_state");
+        injected(&self.faults.migrate_rule_state)?;
+        // Snapshot every source row before writing a destination: a chained
+        // move (an insertion shifts a run of slots) makes one move's
+        // destination another move's source.
+        let sources: Vec<(Vec<[u64; StatsKind::COUNT]>, Vec<MapTokenBucket>)> = moves
+            .iter()
+            .map(|mv| {
+                (
+                    Self::rows_of(&self.stats, mv.from, [0; StatsKind::COUNT]),
+                    Self::rows_of(&self.tokens, mv.from, MapTokenBucket::default()),
+                )
+            })
+            .collect();
+        for (mv, (stats, tokens)) in moves.iter().zip(sources) {
+            *self.stats_row(mv.to) = stats;
+            *self.token_row(mv.to) = tokens;
+            self.moved.push(*mv);
+        }
+        Ok(())
+    }
+
     fn zero_rule_state(&mut self, slots: &[usize]) -> Result<()> {
         self.calls.push("zero_rule_state");
         injected(&self.faults.zero_rule_state)?;
         for slot in slots {
-            if self.stats.len() <= *slot {
-                self.stats.resize(*slot + 1, [0; StatsKind::COUNT]);
-            }
-            self.stats[*slot] = [0; StatsKind::COUNT];
+            *self.stats_row(*slot) = vec![[0; StatsKind::COUNT]; FAKE_CPUS];
+            *self.token_row(*slot) = vec![MapTokenBucket::default(); FAKE_CPUS];
             self.zeroed_slots.push(*slot);
         }
         Ok(())
     }
 
     fn read_stats(&mut self, slot: usize) -> Result<[u64; StatsKind::COUNT]> {
-        Ok(self.stats.get(slot).copied().unwrap_or_default())
+        let mut counts = [0u64; StatsKind::COUNT];
+        for per_cpu in Self::rows_of(&self.stats, slot, [0; StatsKind::COUNT]).iter() {
+            for (count, value) in counts.iter_mut().zip(per_cpu) {
+                *count += value;
+            }
+        }
+        Ok(counts)
     }
 
     fn read_global_stats(&mut self) -> Result<[u64; StatsKind::COUNT]> {

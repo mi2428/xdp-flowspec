@@ -10,8 +10,8 @@ stage=$out/stage
 release=$root/target/release
 busybox=${BUSYBOX:-/usr/bin/busybox}
 gobgpd=${GOBGPD_BIN:-/home/teo/io/gocode/bin/gobgpd}
-applets="sh mount umount mkdir echo sleep cat ls mknod ln poweroff grep head tail wc cut tr ip uname id date"
-binaries="flowspec-agent flowspecctl flowspec-qa flowspec-gobgpd flowspec-gobgp-inject"
+applets="sh mount umount mkdir echo sleep cat ls mknod ln poweroff grep head tail wc cut tr ip uname id date wget"
+binaries="flowspec-agent flowspecctl flowspec-qa flowspec-gobgpd flowspec-gobgp-inject flowspec-metrics"
 
 rm -rf "$stage"
 mkdir -p "$stage"/{bin,sbin,app,lib,etc,tmp,kmod,proc,sys,dev,run}

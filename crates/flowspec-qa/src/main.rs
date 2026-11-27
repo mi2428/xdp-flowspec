@@ -8,14 +8,14 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use clap::Parser;
 use flowspec_qa::{
-    build_ipv4_icmp_packet, build_ipv4_tcp_packet, build_ipv4_udp_fragments, build_ipv4_udp_packet,
-    build_ipv6_udp_packet, build_ipv6_udp_packet_ext, icmp_type_after_ipv4, packet_interval,
-    reached_expect, tos_text, verdict, Cli, Command, FragSendArgs, IcmpRecvArgs, IcmpSendArgs,
-    Raw6SendArgs, RawSendArgs, RecvArgs, SendArgs, TcpSendArgs, FRAG_ID_BASE, RAW_NOP_OPTIONS,
-    RAW_SOURCE_PORT,
+    build_encap_ipv4_udp_frame, build_ipv4_icmp_packet, build_ipv4_tcp_packet,
+    build_ipv4_udp_fragments, build_ipv4_udp_packet, build_ipv6_udp_packet,
+    build_ipv6_udp_packet_ext, icmp_type_after_ipv4, packet_interval, reached_expect, tos_text,
+    verdict, Cli, Command, ForgeSendArgs, FragSendArgs, IcmpRecvArgs, IcmpSendArgs, Raw6SendArgs,
+    RawSendArgs, RecvArgs, SendArgs, TcpSendArgs, FRAG_ID_BASE, RAW_NOP_OPTIONS, RAW_SOURCE_PORT,
 };
 
-use crate::udp::{Datagram, IcmpReceiver, RawSocket, Receiver};
+use crate::udp::{Datagram, IcmpReceiver, L2Socket, RawSocket, Receiver};
 
 const MAX_DATAGRAM: usize = 65_536;
 const PAYLOAD_BYTE: u8 = 0x5a;
@@ -41,6 +41,7 @@ fn run(command: &Command) -> Result<()> {
         Command::TcpSend(args) => tcp_send(args),
         Command::FragSend(args) => frag_send(args),
         Command::Raw6Send(args) => raw6_send(args),
+        Command::ForgeSend(args) => forge_send(args),
     }
 }
 
@@ -248,9 +249,88 @@ fn raw6_send(args: &Raw6SendArgs) -> Result<()> {
     Ok(())
 }
 
+fn forge_send(args: &ForgeSendArgs) -> Result<()> {
+    if args.size == 0 {
+        bail!("--size must be at least 1");
+    }
+    if let Some(cpu) = args.cpu {
+        pin_to_cpu(cpu)?;
+    }
+    let interval = packet_interval(args.pps).map_err(|err| anyhow!(err))?;
+    let payload = vec![PAYLOAD_BYTE; args.size];
+    let frame = build_encap_ipv4_udp_frame(
+        args.encap,
+        args.bind,
+        args.dst,
+        RAW_SOURCE_PORT,
+        args.port,
+        &payload,
+    )
+    .map_err(|err| anyhow!(err))?;
+    let socket = L2Socket::bind(&args.iface)?;
+    let mut egress_dropped = 0u64;
+    paced(args.count, interval, |index| {
+        match socket.send(&frame) {
+            Ok(()) => Ok(()),
+            // A tc egress filter that returns SHOT consumes the frame before the
+            // qdisc, and the kernel reports that consume to the AF_PACKET sender
+            // as ENOBUFS (dev_queue_xmit returns NET_XMIT_DROP). That is exactly
+            // the data-plane outcome a drop rule is meant to produce, not a send
+            // failure, so the frame counts as delivered to the hook and the
+            // caller's counter assertion decides whether it was classified.
+            Err(err) if is_egress_drop(&err) => {
+                egress_dropped += 1;
+                Ok(())
+            }
+            Err(err) => {
+                Err(err).with_context(|| format!("sending forged frame {index} on {}", args.iface))
+            }
+        }
+    })?;
+    println!(
+        "FORGESEND count={} egress_dropped={egress_dropped} iface={} encap={:?} dst={} sport={} dport={}",
+        args.count, args.iface, args.encap, args.dst, RAW_SOURCE_PORT, args.port
+    );
+    Ok(())
+}
+
+/// True when the send was consumed by a tc egress drop, which the kernel
+/// surfaces as ENOBUFS on an AF_PACKET sender.
+fn is_egress_drop(err: &anyhow::Error) -> bool {
+    err.root_cause()
+        .downcast_ref::<std::io::Error>()
+        .and_then(std::io::Error::raw_os_error)
+        == Some(libc::ENOBUFS)
+}
+
+/// Pins the calling thread to one guest CPU. The policer's token buckets are
+/// per-CPU, and a sender the scheduler migrates between vCPUs grants a fresh
+/// burst on every hop, so the modelled-window scenarios pin their traffic.
+fn pin_to_cpu(cpu: usize) -> Result<()> {
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `set` is a fully initialised cpu_set_t and CPU_SET's index is
+    // bounds-checked by the caller against the runtime CPU count.
+    unsafe {
+        libc::CPU_ZERO(&mut set);
+        if cpu >= libc::CPU_SETSIZE as usize {
+            bail!("--cpu {cpu} exceeds the CPU_SETSIZE bound");
+        }
+        libc::CPU_SET(cpu, &mut set);
+        let rc = libc::sched_setaffinity(0, std::mem::size_of_val(&set), &set);
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("pinning the sender to cpu {cpu}"));
+        }
+    }
+    Ok(())
+}
+
 fn send(args: &SendArgs) -> Result<()> {
     if args.size == 0 {
         bail!("--size must be at least 1");
+    }
+    if let Some(cpu) = args.cpu {
+        pin_to_cpu(cpu)?;
     }
     let interval = packet_interval(args.pps).map_err(|err| anyhow!(err))?;
     let bind = args.bind.unwrap_or_else(|| udp::wildcard(args.dst));
@@ -320,4 +400,21 @@ fn recv(args: &RecvArgs) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod pin_tests {
+    use super::pin_to_cpu;
+
+    #[test]
+    fn pinning_to_cpu_zero_succeeds_on_a_running_host() {
+        pin_to_cpu(0).expect("cpu 0 exists on any host");
+    }
+
+    #[test]
+    fn pinning_beyond_cpusetsize_is_rejected() {
+        // CPU_SETSIZE is 1024 in glibc and the musl the guest uses; a CPU
+        // index at the bound must be refused, not silently mis-masked.
+        assert!(pin_to_cpu(usize::MAX).is_err());
+    }
 }

@@ -342,6 +342,108 @@ impl RawSocket {
     }
 }
 
+const ETH_P_ALL: u16 = 0x0003;
+const ETH_ALEN: usize = 6;
+const ETH_BROADCAST: [u8; ETH_ALEN] = [0xff; ETH_ALEN];
+
+/// A raw L2 (AF_PACKET) sender: the caller builds the whole Ethernet frame
+/// (encapsulation included) and the kernel puts it on the named interface.
+/// Used to originate the QinQ/MPLS/PPPoE frames the QA initramfs has no kernel
+/// module to build.
+pub(crate) struct L2Socket {
+    fd: libc::c_int,
+    ifindex: libc::c_int,
+}
+
+impl L2Socket {
+    pub(crate) fn bind(iface: &str) -> Result<Self> {
+        let name = std::ffi::CString::new(iface)
+            .with_context(|| format!("interface name {iface:?} carries a NUL byte"))?;
+        // SAFETY: if_nametoindex only reads the NUL-terminated name.
+        let ifindex = unsafe { libc::if_nametoindex(name.as_ptr()) };
+        if ifindex == 0 {
+            return Err(io::Error::last_os_error())
+                .with_context(|| format!("resolving interface {iface}"));
+        }
+        let protocol = ETH_P_ALL.to_be();
+        // SAFETY: socket(2) with valid constants; the fd is owned by L2Socket.
+        let fd =
+            unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_RAW, libc::c_int::from(protocol)) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error()).context("creating the AF_PACKET socket");
+        }
+        let socket = Self {
+            fd,
+            ifindex: libc::c_int::try_from(ifindex).context("interface index exceeds c_int")?,
+        };
+        let address = link_address(socket.ifindex, protocol);
+        // SAFETY: `address` is a live sockaddr_ll of known size.
+        let rc = unsafe {
+            libc::bind(
+                socket.fd,
+                (&address as *const libc::sockaddr_ll).cast(),
+                libc::socklen_t::try_from(mem::size_of_val(&address))?,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error()).context("binding the AF_PACKET socket");
+        }
+        Ok(socket)
+    }
+
+    pub(crate) fn send(&self, frame: &[u8]) -> Result<()> {
+        let mut address = link_address(self.ifindex, ETH_P_ALL.to_be());
+        address.sll_halen = u8::try_from(ETH_ALEN)?;
+        address.sll_addr[..ETH_ALEN].copy_from_slice(&ETH_BROADCAST);
+        let length = libc::socklen_t::try_from(mem::size_of_val(&address))?;
+        // One send per frame: a tc egress filter that returns SHOT consumes the
+        // frame before the qdisc and surfaces as ENOBUFS here, and retrying a
+        // frame a rule drops only re-runs the dropping program and inflates its
+        // counters. The caller decides what an ENOBUFS means.
+        // SAFETY: `address` and `frame` are live for the duration of the call.
+        let sent = unsafe {
+            libc::sendto(
+                self.fd,
+                frame.as_ptr().cast(),
+                frame.len(),
+                0,
+                (&address as *const libc::sockaddr_ll).cast(),
+                length,
+            )
+        };
+        if sent < 0 {
+            return Err(io::Error::last_os_error()).context("sendto(2) on the AF_PACKET socket");
+        }
+        if usize::try_from(sent) != Ok(frame.len()) {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "the frame send wrote fewer bytes than the frame",
+            )
+            .into());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for L2Socket {
+    fn drop(&mut self) {
+        // SAFETY: the fd is owned by this L2Socket and is not used afterwards.
+        unsafe { libc::close(self.fd) };
+    }
+}
+
+fn link_address(ifindex: libc::c_int, protocol: u16) -> libc::sockaddr_ll {
+    libc::sockaddr_ll {
+        sll_family: u16::try_from(libc::AF_PACKET).unwrap_or(0),
+        sll_protocol: protocol,
+        sll_ifindex: ifindex,
+        sll_hatype: 0,
+        sll_pkttype: 0,
+        sll_halen: 0,
+        sll_addr: [0; 8],
+    }
+}
+
 /// A raw ICMP socket (SOCK_RAW, IPPROTO_ICMP): the kernel delivers a copy of
 /// every ICMP datagram it passes up, IPv4 header included.
 pub(crate) struct IcmpReceiver {

@@ -1,15 +1,17 @@
 use std::ffi::CStr;
+use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use aya::maps::ProgramArray;
-use aya::programs::tc::{self, TcAttachType, TcError};
+use aya::programs::tc::{self, TcAttachType, TcError, TcHandle};
 use aya::programs::{SchedClassifier, Xdp, XdpMode};
 use aya::{Ebpf, EbpfLoader, VerifierLogLevel};
 use flowspec_common::fib::{MAP_TIERS_TC, MAP_TIERS_XDP, TIER_COUNT};
 
 use crate::args::XdpModeChoice;
+use crate::pins;
 
 pub(crate) static EBPF_ELF: &[u8] = aya::include_bytes_aligned!(env!("FLOWSPEC_EBPF_ELF"));
 
@@ -19,6 +21,21 @@ pub(crate) const TC_PROGRAM: &str = "flowspec_tc";
 const LOG_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
 
 pub(crate) fn load_and_attach(interface: &CStr, xdp_mode: XdpModeChoice) -> Result<Ebpf> {
+    let pin_dir = Path::new(pins::DEFAULT_PIN_DIR);
+    let reused = pins::detect_pinned_maps(pin_dir);
+    pins::ensure_pin_dir(pin_dir)?;
+    if reused.is_empty() {
+        tracing::info!(
+            dir = %pin_dir.display(),
+            "fresh boot: creating the FS-FIB map pins"
+        );
+    } else {
+        tracing::info!(
+            dir = %pin_dir.display(),
+            maps = ?reused,
+            "restart: reusing the pinned FS-FIB maps; the previously published rule set stays live until the next commit"
+        );
+    }
     // Log-free load: any in-verification logging (even LEVEL1) exhausts
     // aya's 16MB retry buffer long before the verifier finishes a
     // ~660k-insn scan and turns a would-be success into ENOSPC. A rejected
@@ -28,10 +45,22 @@ pub(crate) fn load_and_attach(interface: &CStr, xdp_mode: XdpModeChoice) -> Resu
         Ok("debug") => VerifierLogLevel::DEBUG,
         _ => VerifierLogLevel::empty(),
     };
-    let mut bpf = EbpfLoader::new()
-        .verifier_log_level(log_level)
+    let mut builder = EbpfLoader::new();
+    let loader = builder.verifier_log_level(log_level);
+    // Per-map pin paths: aya reopens an existing pin (validating it against
+    // the ELF's definition) or creates and pins a fresh map. A pin left by
+    // a build whose map layout differs fails the load with aya's
+    // IncompatiblePinnedMap; the operator removes the pins to start over. A
+    // non-map file at a pin path aborts with EEXIST just the same.
+    for (map, path) in pins::pin_paths(pin_dir) {
+        loader.map_pin_path(map, path);
+    }
+    let mut bpf = loader
         .load(EBPF_ELF)
-        .context("loading the embedded eBPF object")?;
+        .with_context(|| format!(
+            "loading the embedded eBPF object; a pin under {} left by an older build must be removed before the agent can start",
+            pin_dir.display()
+        ))?;
     start_log_flusher(&mut bpf);
     // Every tier program is loaded and wired before the entry programs
     // attach: an empty TIERS slot would silently pass traffic past the rest
@@ -111,6 +140,7 @@ fn attach_xdp(bpf: &mut Ebpf, interface: &CStr, choice: XdpModeChoice) -> Result
 
 fn attach_tc(bpf: &mut Ebpf, interface: &CStr) -> Result<()> {
     ensure_clsact(interface)?;
+    detach_stale_filter(interface)?;
     let program: &mut SchedClassifier = bpf
         .program_mut(TC_PROGRAM)
         .ok_or_else(|| anyhow!("the eBPF object has no {TC_PROGRAM} program"))?
@@ -140,6 +170,36 @@ fn ensure_clsact(interface: &CStr) -> Result<()> {
         Err(TcError::NetlinkError(err)) if err.raw_os_error() == Some(libc::EEXIST) => Ok(()),
         Err(err) => Err(err).context("adding the clsact qdisc"),
     }
+}
+
+// On kernels without TCX (< 6.6) the TC attachment is a netlink cls_bpf
+// filter that survives the process that attached it, so a crashed prior
+// agent leaves its filter on the egress hook and a plain re-attach would
+// run two flowspec_tc filters side by side (double counting, double
+// policing). Detaching by name before the attach replaces it.
+//
+// What the scan can and cannot detect: aya records the program name
+// (TCA_BPF_NAME = "flowspec_tc") on the filters it attaches, so the scan
+// finds exactly what an aya-attached prior agent left. It cannot tell that
+// filter's owner from a filter a second, still-running agent attached (the
+// replacement takes over the hook), it cannot see filters attached under
+// any other name, and it cannot tell whether the stale filter carries a
+// different program build. On TCX kernels (>= 6.6) the attachment is a BPF
+// link that dies with the process, so the scan finds nothing and this is a
+// harmless no-op.
+fn detach_stale_filter(interface: &CStr) -> Result<()> {
+    match tc::qdisc_detach_program(interface, TcHandle::from(TcAttachType::Egress), TC_PROGRAM) {
+        Ok(()) => tracing::warn!(
+            program = TC_PROGRAM,
+            iface = %interface.to_string_lossy(),
+            "detached a stale egress filter left by a prior agent; it is replaced below"
+        ),
+        Err(TcError::IoError(err)) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(anyhow!(err)).context("scanning the egress hook for a stale filter")
+        }
+    }
+    Ok(())
 }
 
 fn start_log_flusher(bpf: &mut Ebpf) {

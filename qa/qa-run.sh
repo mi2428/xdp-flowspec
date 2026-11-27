@@ -91,7 +91,7 @@ warm_arp() {
 }
 
 start_agent() {
-    RUST_LOG=debug FLOWSPEC_VERIFIER_LOG=debug "$AGENT" --iface fs-a --xdp-mode native --socket "$SOCK" >"$AGENT_LOG" 2>&1 &
+    RUST_LOG=debug FLOWSPEC_VERIFIER_LOG=debug "$AGENT" --iface fs-a --xdp-mode native --socket "$SOCK" "$@" >"$AGENT_LOG" 2>&1 &
     AGENT_PID=$!
     tries=0
     while [ ! -S "$SOCK" ]; do
@@ -199,5 +199,12 @@ scenario_s32
 scenario_s33
 scenario_s34
 scenario_s35
+scenario_s36
+scenario_s37
+scenario_s38
+scenario_s39
+scenario_s40
+scenario_s41
+scenario_s43
 
 finish

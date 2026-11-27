@@ -16,11 +16,14 @@ pub(super) fn flowspec_from_path(
         .ok_or(ConvertError::NotAFlowSpec)?;
     match nlri {
         api::nlri::Nlri::FlowSpec(flow_spec) => flowspec_from_rules(&flow_spec.rules, family),
+        // a SAFI-134 rule is scoped to its RD, which this data plane cannot
+        // install (see the module docs); naming it beats "not a FlowSpec"
+        api::nlri::Nlri::VpnFlowSpec(_) => Err(ConvertError::VpnScoped),
         _ => Err(ConvertError::NotAFlowSpec),
     }
 }
 
-fn flowspec_from_rules(
+pub(super) fn flowspec_from_rules(
     rules: &[api::FlowSpecRule],
     family: Family,
 ) -> Result<Flowspec, ConvertError> {
