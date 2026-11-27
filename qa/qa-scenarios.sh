@@ -1725,11 +1725,26 @@ scenario_s35() {
 
 scenario_s36() {
     name="S36 pinned-restart"
-    # Pinning regression (8308b7d): RULES0/RULES1/ACTIVE/STATS/TOKENS/REDIR are
-    # pinned under /sys/fs/bpf/flowspec, so a restarted agent reuses the maps a
-    # stopped predecessor left live. A fresh process writes nothing to the
-    # store at startup (RuleStore::new leaves the backend alone), so a drop
-    # after the restart can only come from the pinned table.
+    # Pinning and the startup reconcile (8308b7d, 0.7.0 Phase 1): the FS-FIB
+    # maps are pinned under /sys/fs/bpf/flowspec, so a restarted agent reuses
+    # the maps its predecessor left live. Reuse alone does not enforce anything:
+    # the containment walk reads its plan from CONTAIN_CFG and the tries, which
+    # a 0.5.0 deployment does not pin at all, so an upgrade used to attach a
+    # walk that planned no rule and passed every packet while the rule table
+    # still held the policy. The agent now rebuilds the plan from the rule
+    # buffers before it attaches (backend::reconcile_pinned) and rehydrates the
+    # store from the same read-back (RuleStore::adopt_pinned).
+    #
+    # A gobgp-managed deployment recovers on its own: the adapter re-stages its
+    # whole RIB at the next poll (5s) and commits it, and S39/S51 cover that
+    # install path. A hand-driven flowspecctl deployment has no such poll, which
+    # is what this scenario asserts: the reconciled set is visible, keeps
+    # enforcing, and survives the operator's next add.
+    #
+    # The scenario starts from an empty published set so the reconciled count is
+    # exact; a flush+commit publishes the empty generation itself.
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
     id=$(add_rule '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32}]' '[{"kind":"discard"}]') || {
         fail "$name" "the agent rejected the discard rule"
         return
@@ -1749,20 +1764,29 @@ scenario_s36() {
 
     # STATS is a PerCpuArray whose trailing row (slot MAX_RULES) counts the
     # no-match packets (flowspec-ebpf/src/engine.rs bump_global), and it is
-    # pinned with the rest of the FS-FIB. An IPv6 flow matches no rule here
-    # (the only rule is IPv4), so these 20 packets move exactly that row; the
-    # README (Capacity and Boundaries, Availability) says it stays cumulative
-    # across a restart. Per-rule rows are only listed for the active set, which
-    # a restarted store does not have, so the global row is the observable.
+    # pinned with the rest of the FS-FIB. No IPv6 rule exists yet (the only rule
+    # is IPv4), so these 20 packets move exactly that row, and the README
+    # (Availability) says it stays cumulative across a restart.
     "$QA" send --dst "$B_IP6" --bind "$A_IP6" --port 7360 --count 20 --pps 100 >/tmp/s36-global.log 2>&1
     ctl stats >/tmp/s36-before.txt 2>/dev/null
     global_before=$(awk '$1 == "GLOBAL" { print $3; exit }' /tmp/s36-before.txt)
 
-    if ! restart_agent; then
+    # Reproduce the 0.5.0 pin shape: keep the six rule-table pins and unlink the
+    # seven containment plan maps, so the restart reuses a published rule table
+    # and creates the walk's maps empty. CONTAIN_STATS stays pinned: it is a
+    # counter map rather than a plan input, and later scenarios read its deltas.
+    kill "$AGENT_PID" 2>/dev/null
+    wait "$AGENT_PID" 2>/dev/null
+    rm -f /sys/fs/bpf/flowspec/LPM4A /sys/fs/bpf/flowspec/LPM4B \
+        /sys/fs/bpf/flowspec/LPM6A /sys/fs/bpf/flowspec/LPM6B \
+        /sys/fs/bpf/flowspec/BUCKETSA /sys/fs/bpf/flowspec/BUCKETSB \
+        /sys/fs/bpf/flowspec/CONTAIN_CFG
+    if ! start_agent; then
         fail "$name" "the agent did not come back after the restart: $(tail -2 "$AGENT_LOG")"
         return
     fi
     pins=$(log_count 'restart: reusing the pinned FS-FIB maps' "$AGENT_LOG")
+    rebuilt=$(log_count 'rebuilt the containment walk from the pinned rule buffers' "$AGENT_LOG")
 
     recv_in_netns --port 7360 --timeout 3 --expect 0 >/tmp/s36-post.log 2>&1 &
     recv_pid=$!
@@ -1772,6 +1796,22 @@ scenario_s36() {
     ctl stats >/tmp/s36-after.txt 2>/dev/null
     global_after=$(awk '$1 == "GLOBAL" { print $3; exit }' /tmp/s36-after.txt)
     rules_after=$(dump_count)
+    dropped_after=$(rule_stat 1 5)
+    dumped=$(ctl dump 2>/dev/null)
+    dumped_addr=$(printf '%s\n' "$dumped" | grep -c "\"addr\": \"$B_IP\"")
+    dumped_discard=$(printf '%s\n' "$dumped" | grep -c '"kind": "discard"')
+
+    # The emergency add a restart tends to be followed by: before the reconcile
+    # the new process staged nothing, so this commit published the one new rule
+    # and silently dropped the pinned policy.
+    second=$(ctl add --match '[{"type":"dst-prefix","addr":"'"$B_IP6"'","prefix_len":128}]' \
+        --action '[{"kind":"discard"}]' --family ipv6 --commit 2>/dev/null |
+        sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+    rules_added=$(dump_count)
+    send_flow --port 7360 --count 20 >/tmp/s36-add-send.log 2>&1
+    dropped_added=$(rule_stat 1 5)
+    "$QA" send --dst "$B_IP6" --bind "$A_IP6" --port 7360 --count 20 --pps 100 >/tmp/s36-add6.log 2>&1
+    dropped_v6=$(rule_stat "$second" 5)
 
     ctl flush >/dev/null 2>&1
     ctl commit >/dev/null 2>&1
@@ -1782,14 +1822,26 @@ scenario_s36() {
     '' | 0) reason="$reason dropped-before=$dropped_before" ;;
     esac
     [ -n "$pins" ] && [ "$pins" -ge 1 ] 2>/dev/null || reason="$reason pin-reuse-not-logged=${pins:-unreadable}"
+    [ -n "$rebuilt" ] && [ "$rebuilt" -ge 1 ] 2>/dev/null || reason="$reason walk-not-rebuilt=${rebuilt:-unreadable}"
     [ "$post" = ok ] || reason="$reason post-restart-discard-leaked:$(last_recv /tmp/s36-post.log)"
-    [ "$rules_after" = 0 ] || reason="$reason dump-after-restart=$rules_after (a fresh store must list no rule)"
+    [ "$rules_after" = 1 ] || reason="$reason dump-after-restart=$rules_after (want 1: the reconciled pinned set)"
+    [ "$dumped_addr" = 1 ] || reason="$reason dump-rule=$dumped_addr (the pinned $B_IP/32 rule must be dumped)"
+    [ "$dumped_discard" = 1 ] || reason="$reason dump-action=$dumped_discard (the pinned discard must be dumped)"
+    [ "$dropped_after" = "$((dropped_before + 20))" ] ||
+        reason="$reason dropped=$dropped_before-->$dropped_after (want +20 through the reconciled slot)"
     case "$global_before" in
     '' | 0) reason="$reason global-passed-before=$global_before (the no-match row never moved)" ;;
     esac
     if [ -n "$global_before" ] && [ -n "$global_after" ] && [ "$global_after" -lt "$global_before" ]; then
         reason="$reason global-passed=$global_before-->$global_after (the pinned STATS row was reset)"
     fi
+    [ "$second" = 2 ] || reason="$reason post-restart-rule-id=${second:-missing} (ids continue after the reconciled set)"
+    [ "$rules_added" = 2 ] || reason="$reason dump-after-add=$rules_added (the reconciled set plus the new rule)"
+    [ "$dropped_added" = "$((dropped_before + 40))" ] ||
+        reason="$reason reconciled-rule-dropped=$dropped_added (want +40: the add must not replace the policy)"
+    case "$dropped_v6" in
+    '' | 0) reason="$reason new-rule-dropped=$dropped_v6 (the post-restart rule never matched)" ;;
+    esac
     if [ -z "$reason" ]; then
         pass "$name"
     else
