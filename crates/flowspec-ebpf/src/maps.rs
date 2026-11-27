@@ -2,7 +2,14 @@ use aya_ebpf::{
     macros::map,
     maps::{Array, HashMap, LpmTrie, PerCpuArray, ProgramArray},
 };
-use flowspec_common::fib::{FsRuleEntry, StatsKind, MAX_RULES, TIER_COUNT};
+use flowspec_common::fib::{
+    FsRuleEntry, StatsKind, CONTAIN_STATS_ROWS, MAX_CONTAIN_CANDIDATES, MAX_CONTAIN_DEPTH,
+    MAX_RULES, TIER_COUNT,
+};
+
+// The two containment value layouts are the shared contract's, so the control
+// plane that populates them reads and writes exactly these bytes.
+pub use flowspec_common::fib::{Bucket, ContainCfg};
 
 use crate::engine::ScanState;
 
@@ -58,52 +65,20 @@ pub static TIERS_XDP: ProgramArray = ProgramArray::with_max_entries(TIER_COUNT a
 pub static TIERS_TC: ProgramArray = ProgramArray::with_max_entries(TIER_COUNT as u32, 0);
 
 // The containment decomposition, candidate E' of
-// `.omo/study-050/candidate-e-design.md`: two generations, A and B.
-// `flowspec_probe_contain_v2` reads the A side alone (the generation a
-// deployment populates first), and `flowspec_probe_contain_paired` prices the
-// generation-paired shape production needs (§3.5): the generation pinned at
-// entry selects the trie, the bucket table and the config, so one commit
-// cannot tear a packet across two bucket layouts. Neither probe needs a
-// populated map — verifier cost does not depend on map contents (§3.4) — and
-// the control-plane population of both sides lands with Phase B.
+// `.omo/study-050/candidate-e-design.md`: two generations, A and B, with the
+// generation pinned at entry selecting the trie, the bucket table and the
+// config row together with the rule table, so one commit cannot tear a packet
+// across two bucket layouts. The shipped entry walks the packet's candidates
+// through these tables and tail-calls the stored tier chain only when the
+// candidates exceed the cap; the agent populates them per commit (§3.4).
 
 // One cap over the candidate list as a whole, and one over the parent
 // chain: a packet past either takes the whole-or-nothing fallback into the
-// shipped tier chain (§2.1).
-pub const MAX_CANDIDATES: u32 = 64;
+// shipped tier chain (§2.1). Both numbers live in the shared contract so the
+// control plane warns at commit against the same cap the data plane enforces.
+pub const MAX_CANDIDATES: u32 = MAX_CONTAIN_CANDIDATES;
 
-pub const MAX_DEPTH: u32 = 8;
-
-/// One bucket: the contiguous run of the family-major sorted table whose
-/// rules share one type-1 `(len, offset, pattern)` component (§1.5, C1).
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct Bucket {
-    /// First slot of the run; ascending slot ids from here are the run's
-    /// rules in rank order.
-    pub first: u32,
-    /// Number of slots in the run.
-    pub count: u32,
-    /// Bucket id of the longest proper containing prefix, plus one, so 0
-    /// ends the chain and bucket id 0 stays usable (C3).
-    pub parent_plus1: u32,
-    /// Longest containing chain length, for the operator-facing readout.
-    pub depth: u32,
-}
-
-/// One generation's family boundaries (§3.4 step 1): each family occupies
-/// `[family_start, family_end)`, and `always_start` is where its always
-/// suffix — the rules the trie never holds — begins (§1.6).
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct ContainCfg {
-    pub v4_family_start: u32,
-    pub v4_family_end: u32,
-    pub v4_always_start: u32,
-    pub v6_family_start: u32,
-    pub v6_family_end: u32,
-    pub v6_always_start: u32,
-}
+pub const MAX_DEPTH: u32 = MAX_CONTAIN_DEPTH;
 
 // Two tries, not one: a v4 `/0` node in a 16-octet-key trie matches every v6
 // lookup, so a shared tree would leak the wrong family's bucket into the
@@ -158,13 +133,15 @@ pub static RUNS: PerCpuArray<Run> = PerCpuArray::with_max_entries(MAX_RUNS, 0);
 #[map]
 pub static PLANNED: PerCpuArray<u32> = PerCpuArray::with_max_entries(1, 0);
 
-// CONTAIN_STATS rows, read by QA and by the operator.
-pub const CONTAIN_CAPPED: u32 = 0;
-pub const CONTAIN_FALLBACKS: u32 = 1;
-pub const CONTAIN_CANDIDATES: u32 = 2;
+// CONTAIN_STATS rows, read by QA and by the operator (the row indices are the
+// shared contract's).
+pub use flowspec_common::fib::{
+    CONTAIN_ROW_CANDIDATES as CONTAIN_CANDIDATES, CONTAIN_ROW_CAPPED as CONTAIN_CAPPED,
+    CONTAIN_ROW_FALLBACKS as CONTAIN_FALLBACKS,
+};
 
 #[map]
-pub static CONTAIN_STATS: PerCpuArray<u64> = PerCpuArray::with_max_entries(3, 0);
+pub static CONTAIN_STATS: PerCpuArray<u64> = PerCpuArray::with_max_entries(CONTAIN_STATS_ROWS, 0);
 
 pub fn active_generation() -> u32 {
     ACTIVE.get(0).copied().unwrap_or(0)
