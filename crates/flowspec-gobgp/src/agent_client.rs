@@ -82,6 +82,15 @@ impl AgentClient {
         self.add(rule, false).await
     }
 
+    /// A committed add: the agent stages and publishes in one request, into
+    /// the instance its routing resolves. A SAFI-134 rule resolves to the VRF
+    /// its route distinguisher maps to, and this client runs without the VRF
+    /// table, so the batched cycle commit — scoped to the adapter's own
+    /// `default` instance — can never publish a rule that landed elsewhere.
+    pub async fn committed_add_rule(&self, rule: RuleJson) -> Result<AddOutcome> {
+        self.add(rule, true).await
+    }
+
     /// Publish every staged change — this client's and any other control
     /// client's, because the agent holds one staging set per VRF.
     pub async fn commit(&self) -> Result<()> {

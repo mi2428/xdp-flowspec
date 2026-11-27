@@ -35,7 +35,7 @@
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
-use flowspec_common::proto::ActionJson;
+use flowspec_common::proto::{ActionJson, SAFI_FLOW_SPEC_VPN};
 use flowspec_common::wire::Family;
 
 use crate::agent_client::{AddOutcome, AgentClient};
@@ -441,6 +441,50 @@ impl Reconciler {
         actual: &HashMap<String, AgentState>,
         staged: &mut bool,
     ) {
+        // A SAFI-134 rule resolves to the VRF its route distinguisher maps to,
+        // an instance this client's default-scoped cycle commit cannot publish
+        // and whose snapshot the default-scoped dump cannot return. The
+        // design's install path therefore carries the commit on the add
+        // itself, and the duplicate a later poll answers (the same policy is
+        // already published in the mapped instance) binds to that rule.
+        if converted.rule.safi == Some(SAFI_FLOW_SPEC_VPN) {
+            match agent.committed_add_rule(converted.rule.clone()).await {
+                Ok(AddOutcome::Installed(rule_id)) => {
+                    tracing::info!(
+                        nlri_hex = %converted.nlri_hex,
+                        rule_id,
+                        actions = ?converted.actions,
+                        "vpn flowspec rule installed in its mapped VRF"
+                    );
+                    self.installed
+                        .insert(converted.nlri_hex.clone(), Installed { rule_id });
+                    self.mark_satisfied(&converted.nlri_hex);
+                }
+                Ok(AddOutcome::Duplicate(holding)) => {
+                    // a committed add never leaves staged state (a failed
+                    // commit rolls back on the agent), so a duplicate is a
+                    // policy the agent already publishes in the mapped instance
+                    self.installed
+                        .insert(converted.nlri_hex.clone(), Installed { rule_id: holding });
+                    self.mark_satisfied(&converted.nlri_hex);
+                }
+                Ok(AddOutcome::TableFull) => {
+                    self.mark_unsatisfied(
+                        &converted.nlri_hex,
+                        "the rule table of the mapped VRF is full",
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        nlri_hex = %converted.nlri_hex,
+                        %err,
+                        "installing a vpn flowspec rule failed"
+                    );
+                    self.mark_unsatisfied(&converted.nlri_hex, &format!("{err}"));
+                }
+            }
+            return;
+        }
         match agent.stage_add_rule(converted.rule.clone()).await {
             Ok(AddOutcome::Installed(rule_id)) => {
                 tracing::info!(

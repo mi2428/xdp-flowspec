@@ -326,6 +326,16 @@ fn add_rule(rule: RuleJson) -> Request {
     }
 }
 
+/// The committed add a SAFI-134 install sends: the mapped instance is one the
+/// cycle's `Commit` — scoped to the adapter's own `default` — cannot publish.
+fn committed_add_rule(rule: RuleJson) -> Request {
+    Request::AddRule {
+        rule,
+        vrf: None,
+        commit: true,
+    }
+}
+
 /// The staged removal a batched reconcile sends; the cycle's `Commit`
 /// publishes it together with every staged add.
 fn del_rule(rule_id: u32) -> Request {
@@ -997,7 +1007,8 @@ fn vpn_rule_of(path: &api::Path) -> RuleJson {
 }
 
 // A SAFI-134 snapshot reaches the agent as an RD-framed rule with the safi
-// selector, which is what makes the agent resolve the RD to its VRF instance.
+// selector, and the install carries its commit: the mapped instance is one the
+// adapter's own default-scoped cycle commit cannot publish.
 #[tokio::test]
 async fn a_safi_134_snapshot_is_forwarded_with_its_safi() {
     let agent = FakeAgent::start(0);
@@ -1018,16 +1029,16 @@ async fn a_safi_134_snapshot_is_forwarded_with_its_safi() {
     assert_eq!(expected.safi, Some(SAFI_FLOW_SPEC_VPN));
     assert_eq!(
         agent.requests().await,
-        vec![add_rule(expected.clone()), commit()],
-        "the RD-framed rule is forwarded with the safi selector"
+        vec![committed_add_rule(expected.clone())],
+        "the RD-framed rule is forwarded with the safi selector and its own commit"
     );
     assert_eq!(agent.published().await, vec![expected]);
 }
 
-// Two route distinguishers mapped to one VRF state one policy. The agent keeps
-// the first rule and answers the second with a duplicate naming it, so the
-// adapter binds the second identity to that rule instead of reporting a
-// failure or withdrawing a rule the first identity still needs.
+// Two route distinguishers mapped to one VRF state one policy. The first
+// committed add publishes it; the agent answers the second with a duplicate
+// naming it, so the adapter binds the second identity to that rule instead of
+// reporting a failure or withdrawing a rule the first identity still needs.
 #[tokio::test]
 async fn a_second_rd_mapped_to_one_vrf_binds_to_the_published_rule() {
     let agent = FakeAgent::start(0);
