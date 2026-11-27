@@ -118,7 +118,7 @@ async fn add(
             .context("the NLRI hex is not a framed VPN FlowSpec NLRI (RFC 8955 §8)")?;
         if agent.is_some() {
             bail!(
-                "a VPN FlowSpec is scoped to its route distinguisher and the data plane has no VRF-scoped table, so it cannot be installed in an agent; inject it without --agent"
+                "this lab tool does not install VPN Flow Specs; run flowspec-gobgpd with --family vpn-v4 or --family vpn-v6 so the agent resolves the route distinguisher to a VRF"
             );
         }
         consumed

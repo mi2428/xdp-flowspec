@@ -26,6 +26,20 @@ B_IP=192.168.100.2
 A_IP6=fd00:100::1
 B_IP6=fd00:100::2
 B_NET6=fd00:100::
+# The Phase C topology (design 7.1) adds a second namespace and two source
+# addresses. One sender address per path is what makes two flows with the same
+# destination leave through two different hooked interfaces.
+NETNS2=fsb2
+A2_IP=192.168.101.1
+A3_IP=192.168.102.1
+B3_IP=192.168.100.3
+
+# The agent's attach list and extra flags. The defaults keep the 0.5.0
+# single-interface, single-VRF shape; the batch overrides both after
+# setup_topology (design 7.3). Each value is a whitespace-separated flag list
+# and is expanded unquoted at the call site.
+AGENT_IFACES=${AGENT_IFACES:---iface fs-a}
+AGENT_OPTS=${AGENT_OPTS:-}
 
 PASSED=0
 FAILED=0
@@ -37,6 +51,18 @@ hint() { printf '# %s\n' "$*"; }
 ctl() { "$CTL" --socket "$SOCK" "$@"; }
 recv_in_netns() { "$IP" netns exec "$NETNS" "$QA" recv "$@"; }
 send_flow() { "$QA" send --dst "$B_IP" --bind "$A_IP" "$@"; }
+# The two blue paths of the Phase C topology (design 7.3): the same inner
+# destination ($B_IP) reached through fs-e, and $B3_IP reached through fs-g,
+# each from its own source address so the source-based rule picks the pair.
+send_flow_blue() { "$QA" send --dst "$B_IP" --bind "$A2_IP" "$@"; }
+send_flow_blue2() { "$QA" send --dst "$B3_IP" --bind "$A3_IP" "$@"; }
+recv_in_fsb2() { "$IP" netns exec "$NETNS2" "$QA" recv "$@"; }
+# Spend the ARP exchange of both blue paths before a scenario measures exact
+# delivery counts on them; the ports are none of the measured ones.
+warm_blue() {
+    send_flow_blue --port 9997 --count 5 --pps 50 >/dev/null 2>&1
+    send_flow_blue2 --port 9996 --count 5 --pps 50 >/dev/null 2>&1
+}
 
 add_rule() {
     out=$(ctl add --match "$1" --action "$2" --commit 2>&1) || {
@@ -74,6 +100,34 @@ setup_topology() {
     $IP link set fs-c up || return 1
     $IP link set fs-d netns "$NETNS" || return 1
     $IP netns exec "$NETNS" $IP link set fs-d up || return 1
+    # Phase C (design 7.1): the same inner destination must be policed per VRF,
+    # so two more paths reach 192.168.100.2 and 192.168.100.3 through their own
+    # hooked interface. The source-based rule is what lets one sender pick its
+    # egress: the connected 192.168.100.0/24 route on fs-a would otherwise win
+    # for every flow, whatever its source address.
+    $IP link add fs-e type veth peer name fs-f || return 1
+    $IP addr add "$A2_IP/24" dev fs-e || return 1
+    $IP link set fs-e up || return 1
+    $IP netns add "$NETNS2" || return 1
+    $IP link set fs-f netns "$NETNS2" || return 1
+    $IP netns exec "$NETNS2" $IP addr add "$B_IP/24" dev fs-f || return 1
+    $IP netns exec "$NETNS2" $IP link set fs-f up || return 1
+    $IP netns exec "$NETNS2" $IP link set lo up || return 1
+    $IP rule add from "$A2_IP" lookup 100 || return 1
+    $IP route add 192.168.100.0/24 dev fs-e table 100 || return 1
+    $IP netns exec "$NETNS2" $IP route add 192.168.101.0/24 dev fs-f || return 1
+    # fs-h carries a host address on purpose: a second /24 inside fsb would
+    # compete with fs-b's connected route and replies from $B3_IP could leave
+    # through the wrong interface.
+    $IP link add fs-g type veth peer name fs-h || return 1
+    $IP addr add "$A3_IP/24" dev fs-g || return 1
+    $IP link set fs-g up || return 1
+    $IP link set fs-h netns "$NETNS" || return 1
+    $IP netns exec "$NETNS" $IP addr add "$B3_IP/32" dev fs-h || return 1
+    $IP netns exec "$NETNS" $IP link set fs-h up || return 1
+    $IP rule add from "$A3_IP" lookup 101 || return 1
+    $IP route add 192.168.100.0/24 dev fs-g table 101 || return 1
+    $IP netns exec "$NETNS" $IP route add 192.168.102.0/24 dev fs-h || return 1
     # /sys/class/net is per-netns: fs-c is queried from the root namespace,
     # fs-d from inside fsb where it was moved
     FS_C_IFINDEX=$(cat /sys/class/net/fs-c/ifindex 2>/dev/null)
@@ -82,6 +136,22 @@ setup_topology() {
     [ -n "$FS_C_IFINDEX" ] || FS_C_IFINDEX=$($IP link show fs-c 2>/dev/null | head -n1 | cut -d: -f1)
     [ -n "$FS_D_IFINDEX" ] || FS_D_IFINDEX=$($IP netns exec "$NETNS" $IP link show fs-d 2>/dev/null | head -n1 | cut -d: -f1)
     hint "redirect pair ifindex: fs-c=$FS_C_IFINDEX fs-d=$FS_D_IFINDEX"
+    # One VRF table for the whole batch (design 7.2), so no Phase C scenario
+    # restarts the agent: fs-a in `default` keeps every 0.5.0 scenario's
+    # single-VRF view, fs-e and fs-g share `blue`, and RD 65000:1 is the route
+    # distinguisher S39 installs its VPN rule through.
+    cat >/tmp/qa-vrf.json <<'EOF'
+{
+  "ifaces": [
+    {"iface": "fs-a", "vrf": "default"},
+    {"iface": "fs-e", "vrf": "blue"},
+    {"iface": "fs-g", "vrf": "blue"}
+  ],
+  "rds": [
+    {"rd-as2": {"asn": 65000, "assigned": 1}, "vrf": "blue"}
+  ]
+}
+EOF
     return 0
 }
 
@@ -91,7 +161,11 @@ warm_arp() {
 }
 
 start_agent() {
-    RUST_LOG=debug FLOWSPEC_VERIFIER_LOG=debug "$AGENT" --iface fs-a --xdp-mode native --socket "$SOCK" "$@" >"$AGENT_LOG" 2>&1 &
+    # --iface is repeatable in 0.6.0 (design 1.1), so a hard-coded one here
+    # would be the only value for the whole batch and would collide with an
+    # extra --iface passed through "$@". The two lists word-split on purpose.
+    # shellcheck disable=SC2086
+    RUST_LOG=debug FLOWSPEC_VERIFIER_LOG=debug "$AGENT" $AGENT_IFACES $AGENT_OPTS --xdp-mode native --socket "$SOCK" "$@" >"$AGENT_LOG" 2>&1 &
     AGENT_PID=$!
     tries=0
     while [ ! -S "$SOCK" ]; do
@@ -139,10 +213,14 @@ here=${0%/*}
 . "$here/qa-scenarios.sh"
 
 if ! setup_topology; then
-    fail "setup" "the veth pair and $NETNS namespace did not come up"
+    fail "setup" "the veth pairs and the $NETNS/$NETNS2 namespaces did not come up"
     finish
 fi
 hint "interface: $($IP -br link show fs-a 2>/dev/null)"
+# The batch attaches three interfaces under one VRF table: fs-a is `default`,
+# fs-e and fs-g share `blue` (design 7.2/7.3).
+AGENT_IFACES="--iface fs-a --iface fs-e --iface fs-g"
+AGENT_OPTS="--vrf-table /tmp/qa-vrf.json"
 
 if warm_arp; then
     hint "arp: $($IP neigh show "$B_IP")"
@@ -151,6 +229,11 @@ else
 fi
 # Warm IPv6 neighbor discovery so the v6 scenario does not race the NS/NA
 "$QA" send --dst "$B_IP6" --bind "$A_IP6" --port 9998 --count 5 --pps 50 >/dev/null 2>&1
+# Warm both blue paths as well: their first datagram is spent on ARP, and S48
+# and S49 assert exact delivery counts on them. Each of those scenarios warms
+# its own paths again right before measuring, because the neighbour entry can
+# be garbage-collected during the long scenario batch.
+warm_blue
 
 if ! start_agent; then
     echo "=== agent.log (full) ==="
@@ -206,5 +289,14 @@ scenario_s39
 scenario_s40
 scenario_s41
 scenario_s43
+scenario_s44
+scenario_s45
+scenario_s46
+scenario_s47
+scenario_s48
+scenario_s49
+scenario_s50
+scenario_s51
+scenario_s52
 
 finish

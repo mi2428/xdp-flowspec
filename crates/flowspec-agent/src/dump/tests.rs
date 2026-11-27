@@ -1,18 +1,19 @@
-use flowspec_common::proto::{Op, RuleJson};
+use flowspec_common::proto::{Op, RuleJson, SAFI_FLOW_SPEC_VPN};
 
 use super::*;
 use crate::convert::prepare_rule;
-use crate::test_support::{numeric, prefix, prefix_rule, rule};
+use crate::test_support::{discard, numeric, prefix, prefix_rule, rule};
 
 #[test]
 fn dumped_rule_reparses_from_its_nlri_hex_to_the_same_entry() {
     let prepared = prepare_rule(&prefix_rule("192.0.2.0", 24, 25)).unwrap();
-    let dumped = rule_json(&prepared.entry, &prepared.redirects);
+    let dumped = rule_json(&prepared.entry, &prepared.redirects, prepared.rd);
     let reparsed = RuleJson {
         components: Vec::new(),
         actions: dumped.actions.clone(),
         nlri_hex: Some(dumped.nlri_hex.clone().expect("dumped nlri_hex")),
         family: dumped.family.clone(),
+        safi: dumped.safi,
     };
     assert_eq!(prepare_rule(&reparsed).unwrap(), prepared);
 }
@@ -24,13 +25,14 @@ fn dumped_rule_reparses_from_its_structured_components() {
         numeric("flow-label", Op::Eq, 0xb8),
     ]))
     .unwrap();
-    let dumped = rule_json(&prepared.entry, &prepared.redirects);
+    let dumped = rule_json(&prepared.entry, &prepared.redirects, prepared.rd);
     assert_eq!(dumped.family.as_deref(), Some("ipv6"));
     let reparsed = RuleJson {
         components: dumped.components.clone(),
         actions: dumped.actions.clone(),
         nlri_hex: None,
         family: None,
+        safi: dumped.safi,
     };
     assert_eq!(prepare_rule(&reparsed).unwrap(), prepared);
 }
@@ -46,13 +48,14 @@ fn dumped_pairs_reproduce_and_and_any() {
     )
     .unwrap();
     let prepared = prepare_rule(&rule(vec![ports, flags])).unwrap();
-    let dumped = rule_json(&prepared.entry, &prepared.redirects);
+    let dumped = rule_json(&prepared.entry, &prepared.redirects, prepared.rd);
 
     let reparsed = prepare_rule(&RuleJson {
         components: dumped.components.clone(),
         actions: dumped.actions.clone(),
         nlri_hex: None,
         family: None,
+        safi: dumped.safi,
     })
     .unwrap();
     assert_eq!(reparsed, prepared);
@@ -75,9 +78,38 @@ fn dumped_pairs_reproduce_and_and_any() {
 }
 
 #[test]
+fn a_rule_staged_with_an_rd_dumps_the_rd_framed_hex() {
+    let prepared = prepare_rule(&RuleJson {
+        components: Vec::new(),
+        actions: vec![discard()],
+        nlri_hex: Some("100000fde8000000010118c00002038106".to_owned()),
+        family: Some("ipv4".to_owned()),
+        safi: Some(SAFI_FLOW_SPEC_VPN),
+    })
+    .unwrap();
+    let dumped = rule_json(&prepared.entry, &prepared.redirects, prepared.rd);
+    assert_eq!(
+        dumped.nlri_hex.as_deref(),
+        Some("100000fde8000000010118c00002038106"),
+        "the hex the adapter sent is the hex the dump returns"
+    );
+    assert_eq!(dumped.safi, Some(SAFI_FLOW_SPEC_VPN));
+
+    let reparsed = prepare_rule(&RuleJson {
+        components: Vec::new(),
+        actions: dumped.actions.clone(),
+        nlri_hex: dumped.nlri_hex.clone(),
+        family: dumped.family.clone(),
+        safi: dumped.safi,
+    })
+    .unwrap();
+    assert_eq!(reparsed, prepared);
+}
+
+#[test]
 fn dumped_components_describe_the_match_in_control_plane_terms() {
     let prepared = prepare_rule(&prefix_rule("192.0.2.0", 24, 25)).unwrap();
-    let dumped = rule_json(&prepared.entry, &prepared.redirects);
+    let dumped = rule_json(&prepared.entry, &prepared.redirects, prepared.rd);
     assert_eq!(dumped.components[0].r#type, "dst-prefix");
     assert_eq!(dumped.components[0].addr.as_deref(), Some("192.0.2.0"));
     assert_eq!(dumped.components[0].prefix_len, Some(24));

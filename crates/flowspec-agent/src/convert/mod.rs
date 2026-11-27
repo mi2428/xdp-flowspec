@@ -16,8 +16,8 @@
 use std::fmt;
 
 use flowspec_common::fib::{rule_from_flowspec, FsRuleEntry};
-use flowspec_common::nlri::parse_nlri_frame;
-use flowspec_common::proto::{ComponentJson, RuleJson};
+use flowspec_common::nlri::{parse_nlri_frame, parse_vpn_nlri_frame};
+use flowspec_common::proto::{ComponentJson, RuleJson, SAFI_FLOW_SPEC, SAFI_FLOW_SPEC_VPN};
 use flowspec_common::wire::*;
 
 use crate::action::{actions_from_json, redirects_from_json};
@@ -54,10 +54,13 @@ pub(crate) fn invalid(message: impl Into<String>) -> InvalidRule {
 /// resolutions the entry's redirect actions refer to. `redirects` are the
 /// explicit (REDIR id, ifindex) pairs; `pending_redirects` are ids without
 /// an explicit ifindex, resolved through the agent's route-target table at
-/// commit.
+/// commit. `rd` is the route distinguisher a SAFI-134 rule was framed with,
+/// which selects the VRF instance that enforces it and never reaches the
+/// entry.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PreparedRule {
     pub(crate) entry: FsRuleEntry,
+    pub(crate) rd: Option<Rd>,
     pub(crate) redirects: Vec<(u32, u32)>,
     pub(crate) pending_redirects: Vec<u32>,
 }
@@ -74,23 +77,48 @@ pub(crate) fn prepare_rule(rule: &RuleJson) -> Result<PreparedRule, InvalidRule>
     let resolutions = redirects_from_json(&rule.actions)?;
     let redirects = resolutions.resolved;
     let pending_redirects = resolutions.pending;
-    let flowspec = match &rule.nlri_hex {
-        Some(hex) => {
-            let (flowspec, reinterpreted) = flowspec_from_hex(hex, rule.family.as_deref())?;
-            if let Some(note) = reinterpreted {
+    let (flowspec, rd) = match rule.safi() {
+        SAFI_FLOW_SPEC => (flowspec_from_rule(rule)?, None),
+        SAFI_FLOW_SPEC_VPN => {
+            // a VRF-scoped rule from components is expressed as an RD-framed
+            // nlri_hex: the structured form carries no route distinguisher,
+            // and inventing one would invent the VPN scope
+            let hex = rule.nlri_hex.as_deref().ok_or_else(|| {
+                invalid("a SAFI-134 rule carries its RD-scoped components as nlri_hex")
+            })?;
+            let (vpn, note) = vpn_from_hex(hex, rule.family.as_deref())?;
+            if let Some(note) = note {
                 tracing::warn!(%note, "nlri_hex family");
             }
-            flowspec
+            (vpn.flowspec, Some(vpn.rd))
         }
-        None => flowspec_from_components(&rule.components, rule.family.as_deref())?,
+        other => {
+            return Err(invalid(format!(
+                "unknown safi {other}: expected {SAFI_FLOW_SPEC} or {SAFI_FLOW_SPEC_VPN}"
+            )))
+        }
     };
     let entry = rule_from_flowspec(&flowspec, &actions)
         .map_err(|err| invalid(format!("the rule exceeds the FS-FIB limits: {err}")))?;
     Ok(PreparedRule {
         entry,
+        rd,
         redirects,
         pending_redirects,
     })
+}
+
+fn flowspec_from_rule(rule: &RuleJson) -> Result<Flowspec, InvalidRule> {
+    match &rule.nlri_hex {
+        Some(hex) => {
+            let (flowspec, reinterpreted) = flowspec_from_hex(hex, rule.family.as_deref())?;
+            if let Some(note) = reinterpreted {
+                tracing::warn!(%note, "nlri_hex family");
+            }
+            Ok(flowspec)
+        }
+        None => flowspec_from_components(&rule.components, rule.family.as_deref()),
+    }
 }
 
 /// Reported when an explicit `family` reinterprets `nlri_hex` bytes that also
@@ -118,19 +146,35 @@ fn flowspec_from_hex(
     hex: &str,
     family: Option<&str>,
 ) -> Result<(Flowspec, Option<FamilyReinterpretation>), InvalidRule> {
+    decode_nlri(hex, family, flat_frame)
+}
+
+fn vpn_from_hex(
+    hex: &str,
+    family: Option<&str>,
+) -> Result<(VpnFlowspec, Option<FamilyReinterpretation>), InvalidRule> {
+    decode_nlri(hex, family, vpn_frame)
+}
+
+/// Decode `hex` under one family, or under both when the rule does not name
+/// one. The shared body of the SAFI-133 and the RD-framed SAFI-134 decode: the
+/// two differ only in the frame they expect.
+fn decode_nlri<T>(
+    hex: &str,
+    family: Option<&str>,
+    decode: impl Fn(&[u8], Family) -> Result<T, InvalidRule>,
+) -> Result<(T, Option<FamilyReinterpretation>), InvalidRule> {
     let bytes = from_hex(hex)?;
     let Some(name) = family else {
         // a byte string that decodes under both families (numeric-only
         // NLRIs) has no well-defined family: installing it as IPv4 would
         // silently enforce it on the wrong traffic, so the caller must
         // state the family
-        let v4 = framed(&bytes, Family::Ipv4);
-        let v6 = framed(&bytes, Family::Ipv6);
-        return match (v4, v6) {
+        return match (decode(&bytes, Family::Ipv4), decode(&bytes, Family::Ipv6)) {
             (Ok(_), Ok(_)) => Err(invalid(
                 "nlri_hex decodes as both IPv4 and IPv6; pass the rule family explicitly",
             )),
-            (Ok(flowspec), Err(_)) | (Err(_), Ok(flowspec)) => Ok((flowspec, None)),
+            (Ok(value), Err(_)) | (Err(_), Ok(value)) => Ok((value, None)),
             (Err(v4_error), Err(v6_error)) => Err(invalid(format!(
                 "invalid nlri_hex ({v4_error}; {v6_error})"
             ))),
@@ -142,9 +186,9 @@ fn flowspec_from_hex(
         Family::Ipv4 => Family::Ipv6,
         Family::Ipv6 => Family::Ipv4,
     };
-    match (framed(&bytes, chosen), framed(&bytes, other)) {
-        (Ok(flowspec), Ok(_)) => Ok((flowspec, Some(FamilyReinterpretation { chosen, other }))),
-        (Ok(flowspec), Err(_)) => Ok((flowspec, None)),
+    match (decode(&bytes, chosen), decode(&bytes, other)) {
+        (Ok(value), Ok(_)) => Ok((value, Some(FamilyReinterpretation { chosen, other }))),
+        (Ok(value), Err(_)) => Ok((value, None)),
         (Err(err), Ok(_)) => {
             // the declared family cannot parse these bytes, so there is no
             // rule to publish; the other family's success is the actionable
@@ -163,7 +207,7 @@ fn flowspec_from_hex(
     }
 }
 
-fn framed(bytes: &[u8], family: Family) -> Result<Flowspec, InvalidRule> {
+fn flat_frame(bytes: &[u8], family: Family) -> Result<Flowspec, InvalidRule> {
     let (flowspec, consumed) = parse_nlri_frame(bytes, family)
         .map_err(|err| invalid(format!("invalid nlri_hex: {err}")))?;
     if consumed != bytes.len() {
@@ -173,6 +217,18 @@ fn framed(bytes: &[u8], family: Family) -> Result<Flowspec, InvalidRule> {
         )));
     }
     Ok(flowspec)
+}
+
+fn vpn_frame(bytes: &[u8], family: Family) -> Result<VpnFlowspec, InvalidRule> {
+    let (vpn, consumed) = parse_vpn_nlri_frame(bytes, family)
+        .map_err(|err| invalid(format!("invalid nlri_hex: {err}")))?;
+    if consumed != bytes.len() {
+        return Err(invalid(format!(
+            "invalid nlri_hex: {} octets after the NLRI",
+            bytes.len() - consumed
+        )));
+    }
+    Ok(vpn)
 }
 
 fn flowspec_from_components(

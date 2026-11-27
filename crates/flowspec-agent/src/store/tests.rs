@@ -168,7 +168,8 @@ async fn stats_sum_slots_and_the_data_plane_global_row() {
     store.backend.set_slot_stats(1, [7, 8, 9, 10, 11]);
     store.backend.global_stats = [0, 100, 0, 0, 0];
 
-    let (per_rule, global) = store.stats().unwrap();
+    let snapshot = store.stats().unwrap();
+    let (per_rule, global) = (snapshot.per_rule, snapshot.global);
     assert_eq!(per_rule[0].rule_id, narrow);
     assert_eq!(per_rule[0].matched, 2);
     assert_eq!(per_rule[1].rule_id, broad);
@@ -176,6 +177,56 @@ async fn stats_sum_slots_and_the_data_plane_global_row() {
     assert_eq!(global.matched, 9);
     assert_eq!(global.passed, 111);
     assert_eq!(global.marked, 17);
+}
+
+#[tokio::test]
+async fn commit_populates_the_retired_generation_with_its_containment_tables() {
+    let mut store = store();
+    store.add_rule(&prefix_rule("10.1.2.0", 24, 80)).unwrap();
+    store.add_rule(&prefix_rule("10.0.0.0", 8, 80)).unwrap();
+    store
+        .add_rule(&rule(vec![numeric("dst-port", Op::Eq, 8080)]))
+        .unwrap();
+    store.commit().await.unwrap();
+
+    assert_eq!(store.backend.active, 1);
+    let contain = store.backend.contain[1]
+        .as_ref()
+        .expect("the commit wrote the retired generation's containment tables");
+    assert!(
+        store.backend.contain[0].is_none(),
+        "the generation still serving packets is untouched"
+    );
+    let keys: Vec<(u8, u32)> = contain
+        .v4_keys
+        .iter()
+        .map(|(key, bucket)| (key.len, *bucket))
+        .collect();
+    assert_eq!(keys, vec![(24, 0), (8, 1)]);
+    assert_eq!(&contain.v4_keys[0].0.pattern[..3], &[10, 1, 2]);
+    assert_eq!(contain.rows.len(), 2);
+    assert_eq!(contain.rows[0].parent_plus1, 2);
+    assert_eq!(contain.cfg.v4_family_start, 0);
+    assert_eq!(contain.cfg.v4_family_end, 3);
+    assert_eq!(contain.cfg.v4_always_start, 2);
+    assert!(contain.v6_keys.is_empty());
+
+    let wrote = store
+        .backend
+        .calls
+        .iter()
+        .position(|call| *call == "write_containment")
+        .expect("the commit wrote the containment tables");
+    let flipped = store
+        .backend
+        .calls
+        .iter()
+        .position(|call| *call == "flip_active")
+        .expect("the commit flipped ACTIVE");
+    assert!(
+        wrote < flipped,
+        "the tables belong to the generation, so they land before the flip"
+    );
 }
 
 fn redirect_rule(addr: &str, prefix_len: u8, port: u64, id: u32, ifindex: u32) -> RuleJson {
@@ -274,13 +325,14 @@ async fn a_queued_redirect_removal_runs_before_the_new_entries_are_written() {
     store.commit().await.unwrap();
 
     let calls = &store.backend.calls;
-    let tail = &calls[calls.len() - 6..];
+    let tail = &calls[calls.len() - 7..];
     assert_eq!(
         tail,
         [
             "remove_redirects",
             "write_redirects",
             "write_rules",
+            "write_containment",
             "migrate_rule_state",
             "flip_active",
             "zero_rule_state"
@@ -363,7 +415,7 @@ async fn recommitting_an_unchanged_set_keeps_the_slot_state() {
         store.backend.zeroed_slots.is_empty(),
         "unchanged rules keep their counters and token buckets"
     );
-    let (per_rule, _) = store.stats().unwrap();
+    let per_rule = store.stats().unwrap().per_rule;
     assert_eq!(per_rule[0].matched, 2);
     assert_eq!(per_rule[1].matched, 7);
 }
@@ -383,7 +435,7 @@ async fn only_the_slot_whose_rule_changed_is_reset() {
     store.commit().await.unwrap();
 
     assert_eq!(store.backend.zeroed_slots, vec![0]);
-    let (per_rule, _) = store.stats().unwrap();
+    let per_rule = store.stats().unwrap().per_rule;
     assert_eq!(per_rule[0].matched, 0, "the replaced rule starts fresh");
     assert_eq!(
         per_rule[1].matched, 7,
@@ -470,7 +522,7 @@ async fn a_rule_that_shifts_slot_keeps_its_counters_and_bucket() {
     // The summed read the API serves is the same number the rules had before
     // the shift, and only the new rule starts at zero.
     let sum = |base: u64| (0..FAKE_CPUS as u64).map(|cpu| base + cpu).sum::<u64>();
-    let (per_rule, _) = store.stats().unwrap();
+    let per_rule = store.stats().unwrap().per_rule;
     let matched = |id: u32| {
         per_rule
             .iter()

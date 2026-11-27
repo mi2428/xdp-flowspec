@@ -60,6 +60,92 @@ pub const MAP_TIERS_XDP: &str = "TIERS_XDP";
 /// Name of the TC tier program array.
 pub const MAP_TIERS_TC: &str = "TIERS_TC";
 
+/// The containment decomposition's maps (candidate E',
+/// `.omo/study-050/candidate-e-design.md` §3.5): one matched pair per rule
+/// buffer, so a packet's generation selects the trie, the bucket table and the
+/// config row together with the rule table.
+///
+/// Name of the IPv4 prefix-to-bucket trie of rule buffer 0.
+pub const MAP_LPM4A: &str = "LPM4A";
+/// Name of the IPv4 prefix-to-bucket trie of rule buffer 1.
+pub const MAP_LPM4B: &str = "LPM4B";
+/// Name of the IPv6 prefix-to-bucket trie of rule buffer 0.
+pub const MAP_LPM6A: &str = "LPM6A";
+/// Name of the IPv6 prefix-to-bucket trie of rule buffer 1.
+pub const MAP_LPM6B: &str = "LPM6B";
+/// Name of the bucket table of rule buffer 0.
+pub const MAP_BUCKETSA: &str = "BUCKETSA";
+/// Name of the bucket table of rule buffer 1.
+pub const MAP_BUCKETSB: &str = "BUCKETSB";
+/// Name of the two-row containment boundaries table (one row per buffer).
+pub const MAP_CONTAIN_CFG: &str = "CONTAIN_CFG";
+/// Name of the per-CPU containment counter array ([`CONTAIN_ROW_CAPPED`] and
+/// neighbours).
+pub const MAP_CONTAIN_STATS: &str = "CONTAIN_STATS";
+
+/// Maximum candidates one packet's containment walk evaluates: the containing
+/// buckets' rules plus the family's always suffix, as a whole (§2.1).
+/// A packet past this cap, or past [`MAX_CONTAIN_DEPTH`], evaluates nothing and
+/// tail-calls the shipped tier chain, which is the full walk.
+///
+/// Both sides of the contract read this number: the data plane enforces it and
+/// the control plane warns at commit when the always suffix alone exceeds it.
+pub const MAX_CONTAIN_CANDIDATES: u32 = 64;
+/// Maximum containment chain depth (containing buckets per packet).
+pub const MAX_CONTAIN_DEPTH: u32 = 8;
+
+/// One bucket: the contiguous run of the family-major sorted table whose rules
+/// share one destination prefix (type-1 component, offset 0).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct Bucket {
+    /// First slot of the run; ascending slot ids from here are the run's rules
+    /// in precedence order.
+    pub first: u32,
+    /// Number of slots in the run.
+    pub count: u32,
+    /// Id of the longest proper containing prefix's bucket, plus one, so 0 ends
+    /// the chain and bucket id 0 stays a valid id.
+    pub parent_plus1: u32,
+    /// Longest containing chain length, for the operator-facing readout.
+    pub depth: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<Bucket>() == 16);
+
+/// One generation's family boundaries: each family occupies
+/// `[family_start, family_end)` of the slot space, and `always_start` is where
+/// its always suffix begins — the first slot the trie does not hold.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct ContainCfg {
+    /// First slot of the IPv4 region.
+    pub v4_family_start: u32,
+    /// One past the last IPv4 slot.
+    pub v4_family_end: u32,
+    /// First slot of the IPv4 always suffix.
+    pub v4_always_start: u32,
+    /// First slot of the IPv6 region.
+    pub v6_family_start: u32,
+    /// One past the last IPv6 slot.
+    pub v6_family_end: u32,
+    /// First slot of the IPv6 always suffix.
+    pub v6_always_start: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<ContainCfg>() == 24);
+
+/// `CONTAIN_STATS` row of the capped walks (packets the containment walk
+/// covered).
+pub const CONTAIN_ROW_CAPPED: u32 = 0;
+/// `CONTAIN_STATS` row of the fallbacks (packets that overflowed the cap and
+/// went to the shipped tier chain).
+pub const CONTAIN_ROW_FALLBACKS: u32 = 1;
+/// `CONTAIN_STATS` row summing the candidate count of the capped walks.
+pub const CONTAIN_ROW_CANDIDATES: u32 = 2;
+/// Number of `CONTAIN_STATS` rows.
+pub const CONTAIN_STATS_ROWS: u32 = 3;
+
 /// [`FsActionSpec::kind`] for "no action".
 pub const ACTION_NONE: u8 = 0;
 /// [`FsActionSpec::kind`] for an RFC 8955 §7.1 bytes-per-second rate.
@@ -421,6 +507,29 @@ fn group_end(comp: &FsComponent) -> bool {
     comp.op & OP_END != 0
 }
 
+/// The index just past the component group that starts at `start`: the run of
+/// slots sharing that component's type.
+///
+/// A pair group ends at the slot carrying `OP_END`; a prefix component is its
+/// own one-slot group, because its `op` octet is the IPv6 offset and never an
+/// operator, so its group also ends where the next slot's type changes.
+/// Advancing past the type change is what keeps the comparison going: the
+/// advance that ignored it stopped the ordering at a leading prefix and made
+/// every pair of rules sharing a prefix compare equal, so their evaluation
+/// order fell back to insertion order instead of RFC 8955 §5.1.
+fn group_after(entry: &FsRuleEntry, start: usize) -> usize {
+    let count = entry.component_count as usize;
+    let typ = entry.components[start].typ;
+    let mut next = start + 1;
+    while next < count
+        && !group_end(&entry.components[next - 1])
+        && entry.components[next].typ == typ
+    {
+        next += 1;
+    }
+    next
+}
+
 fn compare_entry_components(a: &FsRuleEntry, b: &FsRuleEntry) -> Ordering {
     let mut i = 0usize;
     let mut j = 0usize;
@@ -446,18 +555,8 @@ fn compare_entry_components(a: &FsRuleEntry, b: &FsRuleEntry) -> Ordering {
                 if ord != Ordering::Equal {
                     return ord;
                 }
-                while i < a.component_count as usize {
-                    i += 1;
-                    if group_end(&a.components[i - 1]) {
-                        break;
-                    }
-                }
-                while j < b.component_count as usize {
-                    j += 1;
-                    if group_end(&b.components[j - 1]) {
-                        break;
-                    }
-                }
+                i = group_after(a, i);
+                j = group_after(b, j);
             }
             (true, false) => return Ordering::Less,
             (false, true) => return Ordering::Greater,
@@ -547,6 +646,23 @@ mod tests {
         assert_eq!(MAP_STATE, "STATE");
         assert_eq!(MAP_TIERS_XDP, "TIERS_XDP");
         assert_eq!(MAP_TIERS_TC, "TIERS_TC");
+        assert_eq!(MAP_LPM4A, "LPM4A");
+        assert_eq!(MAP_LPM4B, "LPM4B");
+        assert_eq!(MAP_LPM6A, "LPM6A");
+        assert_eq!(MAP_LPM6B, "LPM6B");
+        assert_eq!(MAP_BUCKETSA, "BUCKETSA");
+        assert_eq!(MAP_BUCKETSB, "BUCKETSB");
+        assert_eq!(MAP_CONTAIN_CFG, "CONTAIN_CFG");
+        assert_eq!(MAP_CONTAIN_STATS, "CONTAIN_STATS");
+    }
+
+    #[test]
+    fn containment_contract_layouts_are_stable() {
+        assert_eq!(core::mem::size_of::<Bucket>(), 16);
+        assert_eq!(core::mem::size_of::<ContainCfg>(), 24);
+        assert_eq!(MAX_CONTAIN_CANDIDATES, 64);
+        assert_eq!(MAX_CONTAIN_DEPTH, 8);
+        assert_eq!(CONTAIN_STATS_ROWS, 3);
     }
 
     // Conversion: pairs flatten into same-typ runs terminated by OP_END.
@@ -653,6 +769,45 @@ mod tests {
             local: 42,
         });
         assert_eq!(FsActionSpec::from_action(&r).redirect_id, 42);
+    }
+
+    #[test]
+    fn a_leading_prefix_does_not_hide_the_rest_of_the_rule() {
+        let mut prefix_only = Flowspec::empty(Family::Ipv4);
+        prefix_only
+            .push(ComponentSpec::prefix(
+                T_DST_PREFIX,
+                PrefixSpec {
+                    len: 24,
+                    offset: 0,
+                    pattern: [10, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                    pattern_len: 3,
+                },
+            ))
+            .unwrap();
+        let with_port = |port: u64| {
+            let mut fs = prefix_only;
+            fs.push(ComponentSpec::pairs(T_DST_PORT, &[Pair::numeric(OP_EQ, port).end()]).unwrap())
+                .unwrap();
+            fs
+        };
+        let low = with_port(80);
+        let high = with_port(443);
+        let entry_low = rule_from_flowspec(&low, &[]).unwrap();
+        let entry_high = rule_from_flowspec(&high, &[]).unwrap();
+        assert_eq!(
+            rule_precedence(&entry_low, &entry_high),
+            Ordering::Less,
+            "the lower port has higher precedence"
+        );
+        assert_eq!(
+            rule_precedence(&entry_low, &entry_high),
+            cmp_precedence(&low, &high)
+        );
+        assert_eq!(
+            rule_precedence(&entry_high, &entry_low),
+            cmp_precedence(&high, &low)
+        );
     }
 
     // Entry-level precedence agrees with the semantic-level comparison.

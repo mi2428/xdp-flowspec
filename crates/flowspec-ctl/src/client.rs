@@ -4,6 +4,7 @@ use std::path::Path;
 
 use anyhow::{bail, Context, Result};
 use flowspec_common::proto::{Request, Response, RuleStatsJson};
+use flowspec_common::vrf::DEFAULT_VRF;
 
 #[derive(Debug)]
 pub struct Output {
@@ -49,15 +50,22 @@ pub fn render(request: &Request, response: &Response) -> Result<Output> {
                 .context("the add_rule response carries no rule_id")?;
             format!("rule {rule_id} added\n")
         }
-        Request::DelRule { .. } | Request::Flush { .. } | Request::Commit => "ok\n".to_owned(),
-        Request::Dump => render_dump(response)?,
-        Request::Stats => render_stats(response)?,
+        Request::DelRule { .. } | Request::Flush { .. } | Request::Commit { .. } => {
+            "ok\n".to_owned()
+        }
+        Request::Dump { .. } => render_dump(response, vrf_label(request))?,
+        Request::Stats { .. } => render_stats(response, vrf_label(request))?,
     };
     Ok(Output {
         ok: true,
         stdout,
         stderr: String::new(),
     })
+}
+
+/// The instance a reply is scoped to, as the request named it.
+fn vrf_label(request: &Request) -> &str {
+    request.vrf().unwrap_or(DEFAULT_VRF)
 }
 
 fn error_line(response: &Response) -> String {
@@ -69,7 +77,7 @@ fn error_line(response: &Response) -> String {
     }
 }
 
-fn render_dump(response: &Response) -> Result<String> {
+fn render_dump(response: &Response, vrf: &str) -> Result<String> {
     let rules = response
         .rules
         .as_ref()
@@ -78,10 +86,10 @@ fn render_dump(response: &Response) -> Result<String> {
         .active
         .context("the dump response carries no active flag")?;
     let rules = serde_json::to_string_pretty(rules).context("rendering the dumped rules")?;
-    Ok(format!("active: {active}\n{rules}\n"))
+    Ok(format!("vrf: {vrf}\nactive: {active}\n{rules}\n"))
 }
 
-fn render_stats(response: &Response) -> Result<String> {
+fn render_stats(response: &Response, vrf: &str) -> Result<String> {
     let stats = response
         .stats
         .as_ref()
@@ -95,7 +103,15 @@ fn render_stats(response: &Response) -> Result<String> {
         rows.push(stats_row(entry.rule_id.to_string(), entry));
     }
     rows.push(stats_row("GLOBAL".to_owned(), global));
-    Ok(table(&rows))
+    let mut out = format!("vrf: {vrf}\n{}", table(&rows));
+    // The containment counters are per instance; a 0.5.0 agent sends none.
+    if let Some(contain) = &response.contain {
+        out.push_str(&format!(
+            "contain: capped={} fallbacks={} candidates={}\n",
+            contain.capped, contain.fallbacks, contain.candidates
+        ));
+    }
+    Ok(out)
 }
 
 const STAT_COLUMNS: [&str; 6] = [
@@ -153,8 +169,26 @@ mod tests {
                 actions: Vec::new(),
                 nlri_hex: Some("0118c00002".to_owned()),
                 family: None,
+                safi: None,
             },
+            vrf: None,
             commit: false,
+        }
+    }
+
+    fn dump() -> Request {
+        Request::Dump { vrf: None }
+    }
+
+    fn dump_in(vrf: &str) -> Request {
+        Request::Dump {
+            vrf: Some(vrf.to_owned()),
+        }
+    }
+
+    fn stats_in(vrf: &str) -> Request {
+        Request::Stats {
+            vrf: Some(vrf.to_owned()),
         }
     }
 
@@ -171,10 +205,14 @@ mod tests {
         for request in [
             Request::DelRule {
                 rule_id: 5,
+                vrf: None,
                 commit: true,
             },
-            Request::Flush { commit: true },
-            Request::Commit,
+            Request::Flush {
+                vrf: None,
+                commit: true,
+            },
+            Request::Commit { vrf: None },
         ] {
             let output = render(&request, &response(r#"{"ok":true}"#)).unwrap();
             assert!(output.ok, "{request:?}");
@@ -186,7 +224,7 @@ mod tests {
     #[test]
     fn an_error_response_goes_to_stderr_with_exit_failure() {
         let output = render(
-            &Request::Dump,
+            &dump(),
             &response(
                 r#"{"ok":false,"error":"invalid_rule","message":"unknown component type 99"}"#,
             ),
@@ -202,7 +240,7 @@ mod tests {
 
     #[test]
     fn an_error_response_without_an_error_code_still_renders() {
-        let output = render(&Request::Dump, &response(r#"{"ok":false}"#)).unwrap();
+        let output = render(&dump(), &response(r#"{"ok":false}"#)).unwrap();
         assert!(!output.ok);
         assert_eq!(
             output.stderr,
@@ -213,13 +251,14 @@ mod tests {
     #[test]
     fn dump_pretty_prints_the_rules_and_active_flag() {
         let response = response(
-            r#"{"ok":true,"rules":[{"rule_id":1,"components":[{"type":"dst-prefix","addr":"192.0.2.0","prefix_len":24}]}],"active":true}"#,
+            r#"{"ok":true,"rules":[{"rule_id":1,"components":[{"type":"dst-prefix","addr":"192.0.2.0","prefix_len":24}],"vrf":"default"}],"active":true}"#,
         );
-        let output = render(&Request::Dump, &response).unwrap();
+        let output = render(&dump(), &response).unwrap();
         assert!(output.ok);
         assert_eq!(
             output.stdout,
-            r#"active: true
+            r#"vrf: default
+active: true
 [
   {
     "rule_id": 1,
@@ -229,7 +268,8 @@ mod tests {
         "addr": "192.0.2.0",
         "prefix_len": 24
       }
-    ]
+    ],
+    "vrf": "default"
   }
 ]
 "#
@@ -239,25 +279,43 @@ mod tests {
     #[test]
     fn an_empty_dump_prints_an_empty_array() {
         let response = response(r#"{"ok":true,"rules":[],"active":false}"#);
-        let output = render(&Request::Dump, &response).unwrap();
-        assert_eq!(output.stdout, "active: false\n[]\n");
+        let output = render(&dump(), &response).unwrap();
+        assert_eq!(output.stdout, "vrf: default\nactive: false\n[]\n");
     }
 
     #[test]
-    fn stats_render_a_table_with_a_global_row() {
+    fn a_scoped_dump_names_the_instance_it_read() {
+        let response = response(r#"{"ok":true,"rules":[],"active":true}"#);
+        let output = render(&dump_in("blue"), &response).unwrap();
+        assert_eq!(output.stdout, "vrf: blue\nactive: true\n[]\n");
+    }
+
+    #[test]
+    fn stats_render_a_table_with_a_global_row_and_the_containment_trailer() {
         let response = response(
-            r#"{"ok":true,"stats":[{"rule_id":1,"matched":10,"passed":8,"sampled":2,"dropped":1,"marked":0},{"rule_id":12,"matched":0,"passed":0,"sampled":0,"dropped":0,"marked":0}],"global":{"rule_id":0,"matched":10,"passed":8,"sampled":2,"dropped":1,"marked":0}}"#,
+            r#"{"ok":true,"stats":[{"rule_id":1,"matched":10,"passed":8,"sampled":2,"dropped":1,"marked":0},{"rule_id":12,"matched":0,"passed":0,"sampled":0,"dropped":0,"marked":0}],"global":{"rule_id":0,"matched":10,"passed":8,"sampled":2,"dropped":1,"marked":0},"contain":{"capped":9,"fallbacks":1,"candidates":120}}"#,
         );
-        let output = render(&Request::Stats, &response).unwrap();
+        let output = render(&stats_in("blue"), &response).unwrap();
         assert!(output.ok);
         assert_eq!(
             output.stdout,
-            "rule_id  matched  passed  sampled  dropped  marked
+            "vrf: blue
+rule_id  matched  passed  sampled  dropped  marked
       1       10       8        2        1       0
      12        0       0        0        0       0
  GLOBAL       10       8        2        1       0
+contain: capped=9 fallbacks=1 candidates=120
 "
         );
+    }
+
+    #[test]
+    fn stats_without_containment_counters_stop_at_the_table() {
+        let response = response(
+            r#"{"ok":true,"stats":[],"global":{"rule_id":0,"matched":0,"passed":0,"sampled":0,"dropped":0,"marked":0}}"#,
+        );
+        let output = render(&stats_in("default"), &response).unwrap();
+        assert!(!output.stdout.contains("contain:"), "{}", output.stdout);
     }
 
     #[test]
@@ -268,13 +326,13 @@ mod tests {
 
     #[test]
     fn a_dump_reply_without_rules_is_an_error() {
-        let err = render(&Request::Dump, &response(r#"{"ok":true,"active":true}"#)).unwrap_err();
+        let err = render(&dump(), &response(r#"{"ok":true,"active":true}"#)).unwrap_err();
         assert!(err.to_string().contains("rules"), "{err:#}");
     }
 
     #[test]
     fn a_stats_reply_without_global_counters_is_an_error() {
-        let err = render(&Request::Stats, &response(r#"{"ok":true,"stats":[]}"#)).unwrap_err();
+        let err = render(&stats_in("default"), &response(r#"{"ok":true,"stats":[]}"#)).unwrap_err();
         assert!(err.to_string().contains("global"), "{err:#}");
     }
 }

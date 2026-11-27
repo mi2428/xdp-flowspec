@@ -17,17 +17,17 @@
 //!
 //! A VPN Flow Spec (AFI 1/2, SAFI 134, RFC 8955 §8) is decoded by
 //! [`vpn_rule_from_path`]: its RD stays part of the rule's identity and of the
-//! framed NLRI hex. The adapter does not install these rules, because the RD
-//! scopes a rule to the VPN(s) that import its route target and this data
-//! plane keys one global rule table with no VRF dimension; [`rule_from_path`]
-//! therefore refuses a SAFI-134 path with [`ConvertError::VpnScoped`] instead
-//! of silently widening the rule to every matching packet.
+//! framed NLRI hex, and the agent resolves it to the VRF instance that
+//! enforces the rule, so a converted VPN rule names `safi: 134` and the
+//! adapter forwards it unchanged. [`rule_from_path`] still refuses a SAFI-134
+//! path with [`ConvertError::VpnScoped`]: a VPN path must reach the VPN family
+//! of the adapter, never the global table.
 
 use std::fmt;
 
 use flowspec_common::nlri::{write_nlri_frame, write_vpn_nlri_frame};
-use flowspec_common::proto::{ActionJson, RuleJson};
-use flowspec_common::wire::{Family, FsAction, NlriError, Rd, VpnFlowspec, MAX_COMPONENTS, RD_LEN};
+use flowspec_common::proto::{ActionJson, RuleJson, SAFI_FLOW_SPEC_VPN};
+use flowspec_common::wire::{Family, NlriError, Rd, VpnFlowspec, MAX_COMPONENTS, RD_LEN};
 
 use crate::api;
 
@@ -132,7 +132,7 @@ impl fmt::Display for ConvertError {
                 "an IPv4 prefix carries no offset byte (RFC 8955 4.2.2.1), got {offset}"
             ),
             Self::VpnScoped => formatter.write_str(
-                "the path carries a VPN Flow Spec (SAFI 134) scoped to its route distinguisher, and the data plane has no VRF-scoped table to install it in",
+                "a VPN Flow Spec path reached the SAFI-133 converter; run the adapter with `--family vpn-v4` or `--family vpn-v6`",
             ),
             Self::MissingRouteDistinguisher => formatter.write_str(
                 "the VPN Flow Spec NLRI carries no route distinguisher (RFC 8955 §8)",
@@ -147,10 +147,20 @@ impl fmt::Display for ConvertError {
 
 impl std::error::Error for ConvertError {}
 
+/// Which SAFI a snapshot's paths belong to: the global FlowSpec table (133)
+/// or the RD-scoped one (134, RFC 8955 §8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Safi {
+    /// SAFI 133, the global FlowSpec table.
+    FlowSpec,
+    /// SAFI 134, the RD-scoped FlowSpec table.
+    FlowSpecVpn,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConvertedRule {
     pub nlri_hex: String,
-    pub actions: Vec<FsAction>,
+    pub actions: Vec<ActionJson>,
     pub rule: RuleJson,
 }
 
@@ -162,12 +172,16 @@ pub fn rule_from_path(path: &api::Path, family: Family) -> Result<ConvertedRule,
     for byte in &buf[..len] {
         nlri_hex.push_str(&format!("{byte:02x}"));
     }
-    let actions = actions_from_pattrs(&path.pattrs)?;
+    let actions: Vec<ActionJson> = actions_from_pattrs(&path.pattrs)?
+        .iter()
+        .map(action_json)
+        .collect();
     let rule = RuleJson {
         components: Vec::new(),
-        actions: actions.iter().map(action_json).collect(),
+        actions: actions.clone(),
         nlri_hex: Some(nlri_hex.clone()),
         family: Some(family_name(family).to_owned()),
+        safi: None,
     };
     Ok(ConvertedRule {
         nlri_hex,
@@ -223,6 +237,26 @@ pub struct ConvertedVpnRule {
     pub actions: Vec<ActionJson>,
 }
 
+impl ConvertedVpnRule {
+    /// The same rule in the reconciler's shape. The RD-framed hex is the
+    /// rule's identity (the agent dumps the same hex back) and the `safi`
+    /// selector keeps the agent from reading it as a global rule.
+    pub fn into_rule(self, family: Family) -> ConvertedRule {
+        let rule = RuleJson {
+            components: Vec::new(),
+            actions: self.actions.clone(),
+            nlri_hex: Some(self.nlri_hex.clone()),
+            family: Some(family_name(family).to_owned()),
+            safi: Some(SAFI_FLOW_SPEC_VPN),
+        };
+        ConvertedRule {
+            nlri_hex: self.nlri_hex,
+            actions: self.actions,
+            rule,
+        }
+    }
+}
+
 /// Decode a SAFI-134 path's VPN Flow Spec NLRI. `family` is the address
 /// family of its components (AFI 1 or 2, RFC 8956 §2).
 pub fn vpn_rule_from_path(
@@ -259,7 +293,7 @@ pub fn vpn_rule_from_path(
 
 /// Map the proto RD onto the wire type. The three oneof arms are exactly the
 /// RFC 4364 §4.2 types 0/1/2 that RFC 8955 §8 puts ahead of the components.
-fn rd_from_api(rd: Option<&api::RouteDistinguisher>) -> Result<Rd, ConvertError> {
+pub(crate) fn rd_from_api(rd: Option<&api::RouteDistinguisher>) -> Result<Rd, ConvertError> {
     use api::route_distinguisher::Rd as ApiRd;
     let rd = rd
         .and_then(|rd| rd.rd.as_ref())

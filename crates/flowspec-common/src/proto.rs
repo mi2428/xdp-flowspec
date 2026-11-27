@@ -8,12 +8,20 @@
 //!   {"op":"flush","commit":true}                          → {"ok":true}
 //!   {"op":"commit"}                                        → {"ok":true}
 //!   {"op":"dump"}                                          → {"ok":true,"rules":[{...}],"active":true}
-//!   {"op":"stats"}                                         → {"ok":true,"stats":[...],"global":{...}}
+//!   {"op":"stats"}                                         → {"ok":true,"stats":[...],"global":{...},"contain":{...}}
 //!   error                                                  → {"ok":false,"error":"...","message":"..."}
 //!
 //! del_rule/flush default to staging-only (commit:false) for backward
 //! compatibility; send "commit":true (flowspecctl does by default) to publish
 //! the change to the data plane immediately.
+//!
+//! Every request may name the VRF instance it addresses ("vrf": "blue");
+//! absent means the instance named `default`. The selector is a request field
+//! and never a rule field: on add_rule it names the target instance, on
+//! del_rule/flush/commit/dump/stats it scopes the administrative operation.
+//! A rule names its SAFI instead ("safi": 134, absent means 133): a SAFI-134
+//! rule is scoped by its route distinguisher and must not carry `vrf` as
+//! well.
 //!
 //! A rule is either structured (components + actions) or raw NLRI hex with
 //! optional actions. Structured component:
@@ -67,6 +75,12 @@
 //! Numeric ops: "eq","gt","lt","gte","lte","neq","any".
 
 use serde::{Deserialize, Serialize};
+
+/// SAFI of a global FlowSpec rule (RFC 8955 §4), the 0.5.0 rule shape.
+pub const SAFI_FLOW_SPEC: u16 = 133;
+
+/// SAFI of an RD-scoped FlowSpec rule (RFC 8955 §8).
+pub const SAFI_FLOW_SPEC_VPN: u16 = 134;
 
 /// Comparison operator as spelled in the JSON API (`snake_case`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,6 +245,18 @@ pub struct RuleJson {
     /// `"ipv4"` or `"ipv6"`; optional when the rule's family is unambiguous.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub family: Option<String>,
+    /// SAFI of the rule: 134 means the NLRI is RD-framed (RFC 8955 §8) and the
+    /// route distinguisher decides which VRF instance enforces it. Absent
+    /// means 133, the global table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safi: Option<u16>,
+}
+
+impl RuleJson {
+    /// The rule's SAFI, with an absent selector read as [`SAFI_FLOW_SPEC`].
+    pub fn safi(&self) -> u16 {
+        self.safi.unwrap_or(SAFI_FLOW_SPEC)
+    }
 }
 
 /// One newline-delimited control request.
@@ -241,6 +267,11 @@ pub enum Request {
     AddRule {
         /// The rule to install.
         rule: RuleJson,
+        /// Target instance; absent means `default`. A SAFI-134 rule resolves
+        /// its instance from its route distinguisher instead and must not
+        /// carry this.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vrf: Option<String>,
         /// Publish the change to the data plane immediately.
         #[serde(default)]
         commit: bool,
@@ -249,22 +280,54 @@ pub enum Request {
     DelRule {
         /// Id returned when the rule was added.
         rule_id: u32,
+        /// Instance to remove it from; absent means `default`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vrf: Option<String>,
         /// publish the removal to the data plane right away
         #[serde(default)]
         commit: bool,
     },
     /// Remove every rule (staged unless `commit`).
     Flush {
+        /// Instance to empty; absent means `default`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vrf: Option<String>,
         /// publish the emptied rule set to the data plane right away
         #[serde(default)]
         commit: bool,
     },
     /// Publish the staged rule set.
-    Commit,
+    Commit {
+        /// Instance to publish; absent means `default`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vrf: Option<String>,
+    },
     /// Return the active rule set.
-    Dump,
+    Dump {
+        /// Instance to read; absent means `default`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vrf: Option<String>,
+    },
     /// Return per-rule and global counters.
-    Stats,
+    Stats {
+        /// Instance to read; absent means `default`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vrf: Option<String>,
+    },
+}
+
+impl Request {
+    /// The VRF instance this request scopes to (absent: `default`).
+    pub fn vrf(&self) -> Option<&str> {
+        match self {
+            Self::AddRule { vrf, .. }
+            | Self::DelRule { vrf, .. }
+            | Self::Flush { vrf, .. }
+            | Self::Commit { vrf }
+            | Self::Dump { vrf }
+            | Self::Stats { vrf } => vrf.as_deref(),
+        }
+    }
 }
 
 /// One rule in a dump response: its id plus the flattened [`RuleJson`].
@@ -275,6 +338,14 @@ pub struct DumpedRule {
     /// The rule itself, flattened into the same JSON object.
     #[serde(flatten)]
     pub rule: RuleJson,
+    /// The instance that holds the rule; rule ids are instance-local, so this
+    /// is half of the rule's identity.
+    #[serde(default = "default_vrf")]
+    pub vrf: String,
+}
+
+fn default_vrf() -> String {
+    crate::vrf::DEFAULT_VRF.to_owned()
 }
 
 /// Per-rule (or global) counters reported by the data plane (RFC 8955 §9).
@@ -292,6 +363,22 @@ pub struct RuleStatsJson {
     pub dropped: u64,
     /// Packets whose DSCP was rewritten by the rule.
     pub marked: u64,
+}
+
+/// The containment walk's counters (`.omo/study-050/candidate-e-design.md`
+/// §3.5): how the data plane routed each packet between the capped candidate
+/// walk and the shipped tier chain it falls back to when the candidates exceed
+/// the cap.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainStatsJson {
+    /// Packets the capped containment walk covered.
+    pub capped: u64,
+    /// Packets whose candidate set overflowed the cap: they were walked by the
+    /// shipped tier chain instead.
+    pub fallbacks: u64,
+    /// Sum of the candidate counts of the capped walks (an always-suffix that
+    /// grows toward the cap shows up here first).
+    pub candidates: u64,
 }
 
 /// One response line; exactly one of the optional payloads is present for a
@@ -315,6 +402,9 @@ pub struct Response {
     /// `stats`: the aggregate row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub global: Option<RuleStatsJson>,
+    /// `stats`: the containment walk's routing counters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contain: Option<ContainStatsJson>,
     /// Error code for a failed request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -375,7 +465,9 @@ mod tests {
                 }],
                 nlri_hex: None,
                 family: None,
+                safi: None,
             },
+            vrf: None,
             commit: true,
         };
         let line = serde_json::to_string(&req).unwrap();
@@ -383,6 +475,10 @@ mod tests {
         assert_eq!(back, req);
         assert!(line.contains("\"op\":\"add_rule\""));
         assert!(line.contains("\"commit\":true"));
+        assert!(
+            !line.contains("\"vrf\""),
+            "an unscoped request keeps the 0.5.0 shape: {line}"
+        );
     }
 
     #[test]
@@ -409,14 +505,21 @@ mod tests {
     #[test]
     fn minimal_requests_roundtrip() {
         for (line, want) in [
-            (r#"{"op":"flush"}"#, Request::Flush { commit: false }),
-            (r#"{"op":"commit"}"#, Request::Commit),
-            (r#"{"op":"dump"}"#, Request::Dump),
-            (r#"{"op":"stats"}"#, Request::Stats),
+            (
+                r#"{"op":"flush"}"#,
+                Request::Flush {
+                    vrf: None,
+                    commit: false,
+                },
+            ),
+            (r#"{"op":"commit"}"#, Request::Commit { vrf: None }),
+            (r#"{"op":"dump"}"#, Request::Dump { vrf: None }),
+            (r#"{"op":"stats"}"#, Request::Stats { vrf: None }),
             (
                 r#"{"op":"del_rule","rule_id":5}"#,
                 Request::DelRule {
                     rule_id: 5,
+                    vrf: None,
                     commit: false,
                 },
             ),
@@ -424,6 +527,7 @@ mod tests {
                 r#"{"op":"del_rule","rule_id":5,"commit":true}"#,
                 Request::DelRule {
                     rule_id: 5,
+                    vrf: None,
                     commit: true,
                 },
             ),
@@ -431,6 +535,75 @@ mod tests {
             let back: Request = serde_json::from_str(line).unwrap();
             assert_eq!(back, want, "{}", line);
         }
+    }
+
+    // The VRF selector is a request field: it survives the JSON round trip,
+    // rides on every variant, and an absent one reads as `None` so the agent
+    // can tell "no instance named" from `"vrf":"default"`.
+    #[test]
+    fn the_vrf_selector_rides_on_every_request() {
+        for (line, want) in [
+            (
+                r#"{"op":"flush","vrf":"blue","commit":true}"#,
+                Request::Flush {
+                    vrf: Some("blue".to_owned()),
+                    commit: true,
+                },
+            ),
+            (
+                r#"{"op":"commit","vrf":"blue"}"#,
+                Request::Commit {
+                    vrf: Some("blue".to_owned()),
+                },
+            ),
+            (
+                r#"{"op":"dump","vrf":"blue"}"#,
+                Request::Dump {
+                    vrf: Some("blue".to_owned()),
+                },
+            ),
+            (
+                r#"{"op":"stats","vrf":"blue"}"#,
+                Request::Stats {
+                    vrf: Some("blue".to_owned()),
+                },
+            ),
+            (
+                r#"{"op":"del_rule","rule_id":5,"vrf":"blue","commit":false}"#,
+                Request::DelRule {
+                    rule_id: 5,
+                    vrf: Some("blue".to_owned()),
+                    commit: false,
+                },
+            ),
+        ] {
+            let back: Request = serde_json::from_str(line).unwrap();
+            assert_eq!(back, want, "{}", line);
+            assert_eq!(back.vrf(), Some("blue"));
+            assert_eq!(serde_json::to_string(&back).unwrap(), line);
+        }
+    }
+
+    // A SAFI-134 rule names it explicitly; an absent selector means 133, and a
+    // dumped rule always carries the instance that holds it.
+    #[test]
+    fn the_safi_selector_and_the_dumped_vrf_default() {
+        assert_eq!(
+            serde_json::from_str::<RuleJson>(r#"{"nlri_hex":"100000fde800000001"}"#)
+                .unwrap()
+                .safi(),
+            SAFI_FLOW_SPEC
+        );
+        let vpn: RuleJson =
+            serde_json::from_str(r#"{"nlri_hex":"100000fde800000001","safi":134}"#).unwrap();
+        assert_eq!(vpn.safi(), SAFI_FLOW_SPEC_VPN);
+
+        let dumped: DumpedRule =
+            serde_json::from_str(r#"{"rule_id":3,"nlri_hex":"0118c00002"}"#).unwrap();
+        assert_eq!(
+            dumped.vrf, "default",
+            "a 0.5.0 dump row belongs to the default instance"
+        );
     }
 
     // The `and`/`any` flags and the optional value keep their JSON spelling

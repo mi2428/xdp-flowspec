@@ -23,7 +23,9 @@ const DUPLICATE_MESSAGE: &str = "duplicates rule";
 pub enum AddOutcome {
     Installed(u32),
     TableFull,
-    Duplicate,
+    /// The agent already holds the policy this rule states. The carried id is
+    /// the rule that holds it, or 0 when the agent named none (a 0.5.0 agent).
+    Duplicate(u32),
 }
 
 pub struct AgentClient {
@@ -66,7 +68,7 @@ impl AgentClient {
             AddOutcome::TableFull => {
                 bail!("the agent rejected the rule: {RULE_TABLE_FULL} (the rule table is full)")
             }
-            AddOutcome::Duplicate => {
+            AddOutcome::Duplicate(_) => {
                 bail!("the agent already holds the rule as staged or published")
             }
         }
@@ -80,10 +82,19 @@ impl AgentClient {
         self.add(rule, false).await
     }
 
+    /// A committed add: the agent stages and publishes in one request, into
+    /// the instance its routing resolves. A SAFI-134 rule resolves to the VRF
+    /// its route distinguisher maps to, and this client runs without the VRF
+    /// table, so the batched cycle commit — scoped to the adapter's own
+    /// `default` instance — can never publish a rule that landed elsewhere.
+    pub async fn committed_add_rule(&self, rule: RuleJson) -> Result<AddOutcome> {
+        self.add(rule, true).await
+    }
+
     /// Publish every staged change — this client's and any other control
-    /// client's, because the agent holds one staging set.
+    /// client's, because the agent holds one staging set per VRF.
     pub async fn commit(&self) -> Result<()> {
-        let response = self.request(&Request::Commit).await?;
+        let response = self.request(&Request::Commit { vrf: None }).await?;
         if response.ok {
             return Ok(());
         }
@@ -91,7 +102,13 @@ impl AgentClient {
     }
 
     async fn add(&self, rule: RuleJson, commit: bool) -> Result<AddOutcome> {
-        let response = self.request(&Request::AddRule { rule, commit }).await?;
+        let response = self
+            .request(&Request::AddRule {
+                rule,
+                vrf: None,
+                commit,
+            })
+            .await?;
         if response.ok {
             let rule_id = response
                 .rule_id
@@ -107,7 +124,7 @@ impl AgentClient {
                 .as_deref()
                 .is_some_and(|message| message.contains(DUPLICATE_MESSAGE))
         {
-            return Ok(AddOutcome::Duplicate);
+            return Ok(AddOutcome::Duplicate(response.rule_id.unwrap_or(0)));
         }
         bail!("the agent rejected the rule: {}", describe(&response))
     }
@@ -116,7 +133,13 @@ impl AgentClient {
     /// so an `unknown_rule` rejection is reported as success. With `commit`
     /// the removal is published to the data plane right away.
     pub async fn del_rule(&self, rule_id: u32, commit: bool) -> Result<()> {
-        let response = self.request(&Request::DelRule { rule_id, commit }).await?;
+        let response = self
+            .request(&Request::DelRule {
+                rule_id,
+                vrf: None,
+                commit,
+            })
+            .await?;
         if response.ok || response.error.as_deref() == Some(UNKNOWN_RULE) {
             return Ok(());
         }
@@ -129,7 +152,7 @@ impl AgentClient {
     /// The rules the agent currently serves, for reconciliation against the
     /// agent's real state instead of the adapter's send history.
     pub async fn dump(&self) -> Result<Vec<DumpedRule>> {
-        let response = self.request(&Request::Dump).await?;
+        let response = self.request(&Request::Dump { vrf: None }).await?;
         if !response.ok {
             bail!("the agent refused to dump: {}", describe(&response));
         }
@@ -196,6 +219,7 @@ mod tests {
             actions: Vec::new(),
             nlri_hex: Some("0b0118c00002038106048119".to_owned()),
             family: Some("ipv4".to_owned()),
+            safi: None,
         }
     }
 
@@ -217,6 +241,7 @@ mod tests {
             request,
             Request::AddRule {
                 rule: rule(),
+                vrf: None,
                 commit: false,
             }
         );
@@ -235,7 +260,7 @@ mod tests {
         let request = server.await.expect("the server task completes");
         std::fs::remove_file(&path).ok();
         let request: Request = serde_json::from_str(request.trim_end()).expect("a JSON request");
-        assert_eq!(request, Request::Commit);
+        assert_eq!(request, Request::Commit { vrf: None });
     }
 
     #[tokio::test]
@@ -278,6 +303,7 @@ mod tests {
             request,
             Request::AddRule {
                 rule: rule(),
+                vrf: None,
                 commit: true,
             }
         );
@@ -303,17 +329,18 @@ mod tests {
             request,
             Request::DelRule {
                 rule_id: 9,
-                commit: true
+                vrf: None,
+                commit: true,
             }
         );
     }
 
     #[tokio::test]
-    async fn an_already_staged_rule_is_reported_as_a_duplicate() {
+    async fn an_already_staged_rule_is_reported_as_a_duplicate_of_its_holder() {
         let path = socket_path();
         let server = serve_once(
             &path,
-            "{\"ok\":false,\"error\":\"invalid_rule\",\"message\":\"the rule duplicates rule 1 (same family, components and actions)\"}\n",
+            "{\"ok\":false,\"rule_id\":1,\"error\":\"invalid_rule\",\"message\":\"the rule duplicates rule 1 (same family, components and actions)\"}\n",
         );
 
         let outcome = AgentClient::new(&path)
@@ -323,7 +350,25 @@ mod tests {
 
         server.await.expect("the server task completes");
         std::fs::remove_file(&path).ok();
-        assert_eq!(outcome, AddOutcome::Duplicate);
+        assert_eq!(outcome, AddOutcome::Duplicate(1));
+    }
+
+    #[tokio::test]
+    async fn a_duplicate_without_a_named_holder_reports_zero() {
+        let path = socket_path();
+        let server = serve_once(
+            &path,
+            "{\"ok\":false,\"error\":\"invalid_rule\",\"message\":\"the rule duplicates rule 3\"}\n",
+        );
+
+        let outcome = AgentClient::new(&path)
+            .stage_add_rule(rule())
+            .await
+            .expect("a 0.5.0 agent names no holding rule");
+
+        server.await.expect("the server task completes");
+        std::fs::remove_file(&path).ok();
+        assert_eq!(outcome, AddOutcome::Duplicate(0));
     }
 
     #[tokio::test]

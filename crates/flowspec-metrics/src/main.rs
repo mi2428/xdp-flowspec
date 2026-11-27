@@ -3,28 +3,36 @@
 //!
 //! The poll reuses the NDJSON client of flowspecctl (a blocking unix-socket
 //! exchange, run on a blocking thread so the tokio runtime keeps serving
-//! scrapes while a poll hangs). Scrapes serve the latest snapshot, so a slow
-//! or dead agent never blocks a scrape — the body just goes stale next to
+//! scrapes while a poll hangs), once per VRF instance the `--vrf-table`
+//! inventory names. Scrapes serve the latest snapshot, so a slow or dead agent
+//! never blocks a scrape — the body just goes stale next to
 //! `flowspec_agent_up 0`.
 
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::Parser;
 use flowspec_common::proto::{Request, Response};
+use flowspec_common::vrf::{VrfTable, DEFAULT_VRF};
 use flowspec_ctl::client;
-use flowspec_metrics::{http_response, render, request_line};
+use flowspec_metrics::{http_response, render, request_line, VrfStats};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+
+/// One VRF instance the exporter polls.
+struct VrfView {
+    vrf: String,
+    stats: Option<Response>,
+    up: bool,
+}
 
 /// What the poll loop knows about the agent across polls.
 #[derive(Default)]
 struct AgentView {
-    stats: Option<Response>,
-    up: bool,
-    /// When the current continuously-reachable period began.
+    vrfs: Vec<VrfView>,
+    /// When the current period of every instance being reachable began.
     up_since: Option<Instant>,
 }
 
@@ -41,6 +49,10 @@ struct Args {
     /// Path of the agent's control socket.
     #[arg(long, default_value = "/run/flowspec/agent.sock")]
     socket: PathBuf,
+    /// JSON VRF inventory (`--vrf-table` of the agent); its `ifaces` section
+    /// names the instances to poll. Absent means the single `default` VRF.
+    #[arg(long, value_name = "PATH")]
+    vrf_table: Option<PathBuf>,
     /// Seconds between polls of the agent's stats.
     #[arg(long, default_value_t = 10)]
     poll_secs: u64,
@@ -56,16 +68,33 @@ async fn main() -> Result<()> {
         .with_target(false)
         .init();
     let args = Args::parse();
+    let vrfs = vrf_inventory(args.vrf_table.as_deref())?;
 
     let listener = TcpListener::bind(&args.listen)
         .await
         .with_context(|| format!("binding {}", args.listen))?;
-    tracing::info!(listen = %args.listen, socket = %args.socket.display(), "flowspec-metrics running");
+    tracing::info!(
+        listen = %args.listen,
+        socket = %args.socket.display(),
+        vrfs = %vrfs.join(","),
+        "flowspec-metrics running"
+    );
 
-    let state = Arc::new(RwLock::new(AgentView::default()));
+    let state = Arc::new(RwLock::new(AgentView {
+        vrfs: vrfs
+            .iter()
+            .map(|vrf| VrfView {
+                vrf: vrf.clone(),
+                stats: None,
+                up: false,
+            })
+            .collect(),
+        up_since: None,
+    }));
     let poll = poll_loop(
         Arc::clone(&state),
         args.socket,
+        vrfs,
         Duration::from_secs(args.poll_secs),
     );
     let serve = serve_loop(listener, state);
@@ -76,48 +105,82 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// Poll the agent every `interval` and publish a fresh rendered snapshot.
+/// The instances to poll: the table's `ifaces` section, or the single
+/// `default` VRF when no table is configured.
+fn vrf_inventory(table: Option<&std::path::Path>) -> Result<Vec<String>> {
+    let Some(path) = table else {
+        return Ok(vec![DEFAULT_VRF.to_owned()]);
+    };
+    let table =
+        VrfTable::load(path).with_context(|| format!("loading --vrf-table {}", path.display()))?;
+    let vrfs: Vec<String> = table.vrfs().into_iter().map(str::to_owned).collect();
+    if vrfs.is_empty() {
+        bail!(
+            "the VRF table {} names no interface, so there is no VRF instance to poll",
+            path.display()
+        );
+    }
+    Ok(vrfs)
+}
+
+/// Poll every instance every `interval` and publish a fresh rendered snapshot.
 async fn poll_loop(
     state: Arc<RwLock<AgentView>>,
     socket: PathBuf,
+    vrfs: Vec<String>,
     interval: Duration,
 ) -> Result<()> {
     let mut tick = tokio::time::interval(interval);
     loop {
         tick.tick().await;
         let socket = socket.clone();
+        let names = vrfs.clone();
         // The NDJSON client is a blocking unix-socket exchange.
-        let outcome = tokio::task::spawn_blocking(move || client::send(&socket, &Request::Stats))
-            .await
-            .context("the poll task failed")?;
+        let outcomes = tokio::task::spawn_blocking(move || {
+            names
+                .into_iter()
+                .map(|vrf| {
+                    let request = Request::Stats {
+                        vrf: Some(vrf.clone()),
+                    };
+                    (vrf, client::send(&socket, &request))
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .context("the poll task failed")?;
         let mut view = state.write().expect("the agent view lock");
-        match outcome {
-            Ok(response) if response.ok => {
-                if view.up_since.is_none() {
-                    view.up_since = Some(Instant::now());
+        for (vrf, outcome) in outcomes {
+            let Some(instance) = view.vrfs.iter_mut().find(|view| view.vrf == vrf) else {
+                continue;
+            };
+            match outcome {
+                Ok(response) if response.ok => {
+                    instance.up = true;
+                    instance.stats = Some(response);
                 }
-                view.up = true;
-                view.stats = Some(response);
-            }
-            Ok(response) => {
-                tracing::warn!(
-                    error = ?response.error.as_deref().unwrap_or("unknown"),
-                    message = ?response.message.as_deref().unwrap_or(""),
-                    "the agent refused the stats request"
-                );
-                mark_down(&mut view);
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "polling the agent failed");
-                mark_down(&mut view);
+                Ok(response) => {
+                    tracing::warn!(
+                        %vrf,
+                        error = ?response.error.as_deref().unwrap_or("unknown"),
+                        message = ?response.message.as_deref().unwrap_or(""),
+                        "the agent refused the stats request"
+                    );
+                    instance.up = false;
+                }
+                Err(err) => {
+                    tracing::warn!(%vrf, error = %err, "polling the agent failed");
+                    instance.up = false;
+                }
             }
         }
+        let all_up = !view.vrfs.is_empty() && view.vrfs.iter().all(|vrf| vrf.up);
+        if all_up {
+            view.up_since.get_or_insert_with(Instant::now);
+        } else {
+            view.up_since = None;
+        }
     }
-}
-
-fn mark_down(view: &mut AgentView) {
-    view.up = false;
-    view.up_since = None;
 }
 
 /// Serve HTTP scrapes with the latest rendered snapshot.
@@ -153,7 +216,16 @@ fn view_body(view: &AgentView) -> String {
     let uptime = view
         .up_since
         .map_or(Duration::ZERO, |since| since.elapsed());
-    render(view.stats.as_ref(), view.up, uptime)
+    let vrfs: Vec<VrfStats<'_>> = view
+        .vrfs
+        .iter()
+        .map(|instance| VrfStats {
+            vrf: &instance.vrf,
+            stats: instance.stats.as_ref(),
+            up: instance.up,
+        })
+        .collect();
+    render(&vrfs, uptime)
 }
 
 /// Read one request head (through its blank line) with a bounded budget.

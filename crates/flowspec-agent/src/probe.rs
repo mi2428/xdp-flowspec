@@ -3,8 +3,11 @@
 //! The mode exists for the 0.3.0 rule-scaling study: it loads exactly one
 //! program from the embedded eBPF object into the kernel verifier and never
 //! attaches it, so a probe program's verifier acceptance and cost can be
-//! measured without touching the data plane. The output is one line on
-//! stdout so a guest driver can forward it to the serial console:
+//! measured without touching the data plane. The program may come from either
+//! section this crate declares — an XDP entry or probe, or a TC classifier
+//! (the containment probe's TC twin) — and both load without an attach. The
+//! output is one line on stdout so a guest driver can forward it to the
+//! serial console:
 //!
 //! ```text
 //! PROBE_RESULT=<name> outcome=loaded [insns=unavailable states=unavailable verified_insns=<n>]
@@ -26,7 +29,7 @@
 
 use std::env;
 
-use aya::programs::{ProgramError, Xdp};
+use aya::programs::{Program, ProgramError};
 use aya::{EbpfLoader, VerifierLogLevel};
 
 use crate::loader::EBPF_ELF;
@@ -111,34 +114,52 @@ fn load(name: &str, debug: bool) -> Result<Option<u32>, Failure> {
     let program = bpf
         .program_mut(name)
         .ok_or_else(|| Failure::Error(format!("the eBPF object has no {name} program")))?;
-    let program: &mut Xdp = program.try_into().map_err(|err: ProgramError| {
-        Failure::Error(format!("{name} is not an XDP program: {err}"))
-    })?;
-    match program.load() {
-        Ok(()) => Ok(program
-            .info()
-            .ok()
-            .and_then(|info| info.verified_instruction_count())),
-        Err(ProgramError::LoadError {
+    let verified = match program {
+        Program::Xdp(program) => match program.load() {
+            Ok(()) => program
+                .info()
+                .ok()
+                .and_then(|info| info.verified_instruction_count()),
+            Err(err) => return Err(rejected(name, err)),
+        },
+        Program::SchedClassifier(program) => match program.load() {
+            Ok(()) => program
+                .info()
+                .ok()
+                .and_then(|info| info.verified_instruction_count()),
+            Err(err) => return Err(rejected(name, err)),
+        },
+        _ => {
+            return Err(Failure::Error(format!(
+                "{name} is not an XDP or TC program"
+            )))
+        }
+    };
+    Ok(verified)
+}
+
+/// Classifies a failed load: a `BPF_PROG_LOAD` that returned a verifier log
+/// was rejected by the verifier, and everything else (EPERM without CAP_BPF,
+/// ENOMEM before check) never reached it.
+fn rejected(name: &str, err: ProgramError) -> Failure {
+    match err {
+        ProgramError::LoadError {
             io_error,
             verifier_log,
-        }) => {
+        } => {
             let log = verifier_log.to_string();
-            // A BPF_PROG_LOAD that never reached the verifier (EPERM without
-            // CAP_BPF, ENOMEM before check) leaves the log empty; only a log
-            // with verifier output is a rejection of the program itself.
             if log.trim().is_empty() {
-                return Err(Failure::Error(format!("loading {name}: {io_error}")));
+                return Failure::Error(format!("loading {name}: {io_error}"));
             }
             let reason = rejection_reason(&log).unwrap_or_else(|| io_error.to_string());
-            Err(Failure::Rejected {
+            Failure::Rejected {
                 reason,
                 insns: verifier_stat(&log, "processed"),
                 states: verifier_stat(&log, "peak_states"),
                 log,
-            })
+            }
         }
-        Err(err) => Err(Failure::Error(format!("loading {name}: {err}"))),
+        err => Failure::Error(format!("loading {name}: {err}")),
     }
 }
 

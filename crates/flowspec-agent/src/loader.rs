@@ -1,4 +1,4 @@
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 use std::path::Path;
 use std::thread;
 use std::time::Duration;
@@ -12,6 +12,7 @@ use flowspec_common::fib::{MAP_TIERS_TC, MAP_TIERS_XDP, TIER_COUNT};
 
 use crate::args::XdpModeChoice;
 use crate::pins;
+use crate::vrf::AttachPlan;
 
 pub(crate) static EBPF_ELF: &[u8] = aya::include_bytes_aligned!(env!("FLOWSPEC_EBPF_ELF"));
 
@@ -20,17 +21,20 @@ pub(crate) const TC_PROGRAM: &str = "flowspec_tc";
 
 const LOG_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
 
-pub(crate) fn load_and_attach(interface: &CStr, xdp_mode: XdpModeChoice) -> Result<Ebpf> {
-    let pin_dir = Path::new(pins::DEFAULT_PIN_DIR);
+/// Load one VRF instance: its pinned maps, its tier wiring and its entry
+/// programs, all verified before anything is attached.
+pub(crate) fn load(pin_dir: &Path, vrf: &str) -> Result<Ebpf> {
     let reused = pins::detect_pinned_maps(pin_dir);
     pins::ensure_pin_dir(pin_dir)?;
     if reused.is_empty() {
         tracing::info!(
+            vrf,
             dir = %pin_dir.display(),
             "fresh boot: creating the FS-FIB map pins"
         );
     } else {
         tracing::info!(
+            vrf,
             dir = %pin_dir.display(),
             maps = ?reused,
             "restart: reusing the pinned FS-FIB maps; the previously published rule set stays live until the next commit"
@@ -67,9 +71,82 @@ pub(crate) fn load_and_attach(interface: &CStr, xdp_mode: XdpModeChoice) -> Resu
     // of the walk, and a tier that fails to verify must abort the startup
     // instead of degrading the policy.
     wire_tiers(&mut bpf).context("wiring the tier program arrays")?;
-    attach_xdp(&mut bpf, interface, xdp_mode)?;
-    attach_tc(&mut bpf, interface)?;
+    load_entries(&mut bpf)?;
     Ok(bpf)
+}
+
+/// Attach every instance's programs to the interfaces of its VRF.
+///
+/// All-or-nothing: a failure detaches the egress filters this process already
+/// attached and leaves the `Ebpf` objects to their owner, whose drop removes
+/// the XDP and TCX links; a partial attach must never outlive the process that
+/// made it.
+pub(crate) fn attach_all(
+    instances: &mut [(String, Ebpf)],
+    plan: &AttachPlan,
+    choice: XdpModeChoice,
+) -> Result<()> {
+    let mut attached: Vec<&CString> = Vec::new();
+    for (vrf, bpf) in instances.iter_mut() {
+        for iface in plan.ifaces_of(vrf) {
+            if let Err(err) = attach_interface(bpf, iface, choice) {
+                detach_attached(&attached);
+                return Err(err).with_context(|| {
+                    format!(
+                        "attaching the {vrf} instance to {}",
+                        iface.to_string_lossy()
+                    )
+                });
+            }
+            attached.push(iface);
+        }
+    }
+    Ok(())
+}
+
+fn attach_interface(bpf: &mut Ebpf, iface: &CStr, choice: XdpModeChoice) -> Result<()> {
+    attach_xdp(bpf, iface, choice)?;
+    attach_tc(bpf, iface)
+}
+
+/// Remove the cls_bpf egress filters this process attached. On kernels
+/// without TCX such a filter survives its process, so a failed startup would
+/// otherwise leave an interface enforced by a program with no agent behind it;
+/// a filter that cannot be removed is named so an operator can clear it.
+fn detach_attached(ifaces: &[&CString]) {
+    for iface in ifaces {
+        match tc::qdisc_detach_program(iface, TcHandle::from(TcAttachType::Egress), TC_PROGRAM) {
+            Ok(()) => tracing::warn!(
+                iface = %iface.to_string_lossy(),
+                "a failed attach left this egress filter behind; it is detached"
+            ),
+            Err(TcError::IoError(err)) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => tracing::error!(
+                iface = %iface.to_string_lossy(),
+                %err,
+                "cannot detach the egress filter of the failed attach; clear it before starting the agent again"
+            ),
+        }
+    }
+}
+
+/// Verify and load the two entry programs. They are loaded for every instance
+/// before any interface is attached, so the verifier work of a later instance
+/// cannot run while an earlier one already polices traffic.
+fn load_entries(bpf: &mut Ebpf) -> Result<()> {
+    let program: &mut Xdp = bpf
+        .program_mut(XDP_PROGRAM)
+        .ok_or_else(|| anyhow!("the eBPF object has no {XDP_PROGRAM} program"))?
+        .try_into()
+        .with_context(|| format!("{XDP_PROGRAM} is not an XDP program"))?;
+    program.load().context("loading flowspec_xdp")?;
+    let program: &mut SchedClassifier = bpf
+        .program_mut(TC_PROGRAM)
+        .ok_or_else(|| anyhow!("the eBPF object has no {TC_PROGRAM} program"))?
+        .try_into()
+        .with_context(|| format!("{TC_PROGRAM} is not a tc classifier"))?;
+    program.load().context("loading flowspec_tc")?;
+    Ok(())
 }
 
 fn wire_tiers(bpf: &mut Ebpf) -> Result<()> {
@@ -125,7 +202,6 @@ fn attach_xdp(bpf: &mut Ebpf, interface: &CStr, choice: XdpModeChoice) -> Result
         .ok_or_else(|| anyhow!("the eBPF object has no {XDP_PROGRAM} program"))?
         .try_into()
         .with_context(|| format!("{XDP_PROGRAM} is not an XDP program"))?;
-    program.load().context("loading flowspec_xdp")?;
     program
         .attach(interface, mode)
         .context("attaching flowspec_xdp")?;
@@ -146,7 +222,6 @@ fn attach_tc(bpf: &mut Ebpf, interface: &CStr) -> Result<()> {
         .ok_or_else(|| anyhow!("the eBPF object has no {TC_PROGRAM} program"))?
         .try_into()
         .with_context(|| format!("{TC_PROGRAM} is not a tc classifier"))?;
-    program.load().context("loading flowspec_tc")?;
     // Ingress enforcement is XDP's job: a TC ingress hook on the same
     // interface would see every RX packet a second time after XDP passed it,
     // applying each rule's actions twice (rate-limit double-charged, sample

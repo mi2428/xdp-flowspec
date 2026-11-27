@@ -13,12 +13,14 @@
 //! - [`rate`]: the token-bucket rate policy — the fractional refill arithmetic,
 //!   the burst floors and the supported rate ceiling — used by both planes;
 //! - [`proto`] (behind the default `std` feature): the newline-delimited JSON
-//!   control protocol exchanged with the agent.
+//!   control protocol exchanged with the agent;
+//! - [`vrf`] (behind the default `std` feature): the operator's VRF inventory —
+//!   the iface-to-VRF assignment and the RD-to-VRF mapping.
 //!
-//! Everything except `proto` is `no_std`: the codec and evaluator paths use
-//! fixed-size arrays and never allocate. Disabling the default `std` feature
-//! drops the serde-based control protocol and the `std::error::Error` impls;
-//! that is how the eBPF crate consumes this crate.
+//! Everything except `proto` and `vrf` is `no_std`: the codec and evaluator
+//! paths use fixed-size arrays and never allocate. Disabling the default `std`
+//! feature drops the serde-based control protocol, the VRF inventory and the
+//! `std::error::Error` impls; that is how the eBPF crate consumes this crate.
 #![warn(missing_docs)]
 #![cfg_attr(not(feature = "std"), no_std)]
 
@@ -28,4 +30,6 @@ pub mod nlri;
 #[cfg(feature = "std")]
 pub mod proto;
 pub mod rate;
+#[cfg(feature = "std")]
+pub mod vrf;
 pub mod wire;

@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use flowspec_common::fib::MAX_RULES;
-use flowspec_common::proto::{DumpedRule, Request, Response, RuleJson};
+use flowspec_common::nlri::{parse_vpn_nlri_frame, write_nlri_frame};
+use flowspec_common::proto::{DumpedRule, Request, Response, RuleJson, SAFI_FLOW_SPEC_VPN};
 use flowspec_common::wire::{Family, T_IP_PROTOCOL};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
@@ -12,10 +13,43 @@ use tokio::sync::Mutex;
 
 use super::*;
 use crate::api;
-use crate::convert::fixtures::{component_rule, extcom, extcom_attrs, path, prefix_rule};
+use crate::convert::fixtures::{
+    component_rule, extcom, extcom_attrs, hex_bytes, path, prefix_rule, rd_as2, vpn_path,
+};
 
 type RequestLog = Arc<Mutex<Vec<Request>>>;
 type Rules = Arc<Mutex<HashMap<u32, RuleJson>>>;
+
+/// The policy a rule states, as the store compares it. A SAFI-134 rule's route
+/// distinguisher only selects the instance, so the RD-framed body is re-framed
+/// flat before comparing: two RDs over one VRF state one policy.
+fn policy(rule: &RuleJson) -> Option<String> {
+    let hex = rule.nlri_hex.as_deref()?;
+    if rule.safi() != SAFI_FLOW_SPEC_VPN {
+        return Some(hex.to_owned());
+    }
+    let family = if rule.family.as_deref() == Some("ipv6") {
+        Family::Ipv6
+    } else {
+        Family::Ipv4
+    };
+    let (vpn, _) = parse_vpn_nlri_frame(&hex_bytes(hex), family).ok()?;
+    let mut buffer = [0u8; 132];
+    let len = write_nlri_frame(&vpn.flowspec, &mut buffer).ok()?;
+    Some(
+        buffer[..len]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+    )
+}
+
+fn same_policy(left: &RuleJson, right: &RuleJson) -> bool {
+    left.family == right.family
+        && left.components == right.components
+        && left.actions == right.actions
+        && policy(left) == policy(right)
+}
 
 /// A stateful fake agent that models the real store's staging/commit contract:
 /// adds and deletes touch `staged`, a commit publishes it to `active`, and a
@@ -69,17 +103,28 @@ impl FakeAgent {
                 let request: Request =
                     serde_json::from_str(line.trim_end()).expect("a JSON request");
                 let response = match &request {
-                    Request::AddRule { rule, commit } => {
+                    Request::AddRule { rule, commit, .. } => {
                         adds += 1;
+                        let held = shared_staged
+                            .lock()
+                            .await
+                            .iter()
+                            .find(|(_, staged)| same_policy(staged, rule))
+                            .map(|(rule_id, _)| *rule_id);
                         if adds <= reject_adds {
                             Response::err("invalid_rule", "injected failure")
-                        } else if shared_staged.lock().await.values().any(|held| held == rule) {
+                        } else if let Some(held) = held {
                             // the real store refuses a rule it already holds
                             // (staged, or published and not staged for removal)
-                            Response::err(
+                            // and names the rule that holds it
+                            let mut response = Response::err(
                                 "invalid_rule",
-                                "the rule duplicates rule 1 (same family, components and actions)",
-                            )
+                                format!(
+                                    "the rule duplicates rule {held} (same family, components and actions)"
+                                ),
+                            );
+                            response.rule_id = Some(held);
+                            response
                         } else if shared_staged.lock().await.len() >= capacity {
                             Response::err("rule_table_full", "the rule table is full")
                         } else {
@@ -92,7 +137,9 @@ impl FakeAgent {
                             Response::ok_with_rule_id(rule_id)
                         }
                     }
-                    Request::DelRule { rule_id, commit } => {
+                    Request::DelRule {
+                        rule_id, commit, ..
+                    } => {
                         if shared_staged.lock().await.remove(rule_id).is_none() {
                             Response::err(
                                 "unknown_rule",
@@ -108,7 +155,7 @@ impl FakeAgent {
                             }
                         }
                     }
-                    Request::Commit => {
+                    Request::Commit { .. } => {
                         // the real store publishes or leaves the staging set
                         // untouched; a refused commit must do the same
                         if shared_fail_commits.load(Ordering::SeqCst) > 0 {
@@ -122,14 +169,18 @@ impl FakeAgent {
                             }
                         }
                     }
-                    Request::Dump => {
+                    Request::Dump { .. } => {
                         let stored = shared_active.lock().await.clone();
                         Response {
                             ok: true,
                             rules: Some(
                                 stored
                                     .into_iter()
-                                    .map(|(rule_id, rule)| DumpedRule { rule_id, rule })
+                                    .map(|(rule_id, rule)| DumpedRule {
+                                        rule_id,
+                                        rule,
+                                        vrf: "default".to_owned(),
+                                    })
                                     .collect(),
                             ),
                             active: Some(true),
@@ -138,7 +189,7 @@ impl FakeAgent {
                     }
                     _ => Response::err("bad_request", "unexpected request"),
                 };
-                if !matches!(request, Request::Dump) {
+                if !matches!(request, Request::Dump { .. }) {
                     let snapshot = shared_staged.lock().await.values().cloned().collect();
                     shared_staged_log.lock().await.push(snapshot);
                     log.lock().await.push(request);
@@ -270,7 +321,18 @@ fn nlri_of(path: &api::Path) -> String {
 fn add_rule(rule: RuleJson) -> Request {
     Request::AddRule {
         rule,
+        vrf: None,
         commit: false,
+    }
+}
+
+/// The committed add a SAFI-134 install sends: the mapped instance is one the
+/// cycle's `Commit` — scoped to the adapter's own `default` — cannot publish.
+fn committed_add_rule(rule: RuleJson) -> Request {
+    Request::AddRule {
+        rule,
+        vrf: None,
+        commit: true,
     }
 }
 
@@ -279,8 +341,13 @@ fn add_rule(rule: RuleJson) -> Request {
 fn del_rule(rule_id: u32) -> Request {
     Request::DelRule {
         rule_id,
+        vrf: None,
         commit: false,
     }
+}
+
+fn commit() -> Request {
+    Request::Commit { vrf: None }
 }
 
 #[tokio::test]
@@ -295,7 +362,7 @@ async fn a_poll_installs_keeps_an_unchanged_rule_and_withdraws_a_gone_route() {
         .await;
     assert_eq!(
         agent.requests().await,
-        vec![add_rule(rule_of(&route)), Request::Commit],
+        vec![add_rule(rule_of(&route)), commit()],
         "the install is staged and the cycle commits it"
     );
     assert_eq!(agent.published().await.len(), 1);
@@ -311,7 +378,7 @@ async fn a_poll_installs_keeps_an_unchanged_rule_and_withdraws_a_gone_route() {
     reconciler.apply(&client, &[], Family::Ipv4).await;
     assert_eq!(
         agent.requests().await,
-        vec![del_rule(1), Request::Commit],
+        vec![del_rule(1), commit()],
         "the removal is staged and the cycle commits it"
     );
     assert!(agent.published().await.is_empty());
@@ -333,11 +400,7 @@ async fn changed_actions_replace_the_rule() {
         .await;
     assert_eq!(
         agent.requests().await,
-        vec![
-            add_rule(rule_of(&route(2_000.0))),
-            del_rule(1),
-            Request::Commit,
-        ],
+        vec![add_rule(rule_of(&route(2_000.0))), del_rule(1), commit(),],
         "the new rule is staged before the old rule's removal, and one commit publishes both"
     );
     let published = agent.published().await;
@@ -417,7 +480,7 @@ async fn an_interrupted_replacement_is_collapsed_on_the_next_poll() {
         .await;
     assert_eq!(
         agent.requests().await,
-        vec![del_rule(1), Request::Commit],
+        vec![del_rule(1), commit()],
         "the orphaned rule is withdrawn and the new one is kept, in one commit"
     );
     let published = agent.published().await;
@@ -472,7 +535,7 @@ async fn a_full_table_withdraws_the_old_rule_then_commits_the_replacement() {
             add_rule(rule_of(&route(2_000.0))),
             del_rule(1),
             add_rule(rule_of(&route(2_000.0))),
-            Request::Commit,
+            commit(),
         ],
         "the full table rejects the replacement, the withdrawal frees its slot, and the one commit publishes both"
     );
@@ -502,7 +565,7 @@ async fn a_withdraw_path_deletes_the_rule() {
     reconciler.apply(&client, &[withdrawn], Family::Ipv4).await;
     assert_eq!(
         agent.requests().await,
-        vec![del_rule(1), Request::Commit],
+        vec![del_rule(1), commit()],
         "the withdraw path stages the removal and the cycle commits it"
     );
     assert!(agent.published().await.is_empty());
@@ -528,7 +591,7 @@ async fn a_rejected_install_is_retried_on_the_next_poll() {
         .await;
     assert_eq!(
         agent.requests().await,
-        vec![add_rule(rule_of(&route(1_000.0))), Request::Commit],
+        vec![add_rule(rule_of(&route(1_000.0))), commit()],
         "a rejected rule is staged and published again on the next poll"
     );
     assert_eq!(agent.published().await.len(), 1);
@@ -556,7 +619,7 @@ async fn an_agent_that_lost_its_state_is_repaired() {
     let requests = agent.requests().await;
     assert_eq!(
         requests,
-        vec![add_rule(rule_of(&route(1_000.0))), Request::Commit],
+        vec![add_rule(rule_of(&route(1_000.0))), commit()],
         "the route is staged again and the cycle commits it"
     );
     assert_eq!(agent.published().await.len(), 1);
@@ -574,7 +637,7 @@ async fn a_second_path_for_the_same_nlri_is_ignored() {
     let requests = agent.requests().await;
     assert_eq!(
         requests,
-        vec![add_rule(rule_of(&route(1_000.0))), Request::Commit],
+        vec![add_rule(rule_of(&route(1_000.0))), commit()],
         "only the first path is staged"
     );
     let published = agent.published().await;
@@ -612,7 +675,7 @@ async fn a_redirect_rule_needs_a_configured_egress_interface() {
     installed.actions[0].ifindex = Some(5);
     assert_eq!(
         agent.requests().await,
-        vec![add_rule(installed), Request::Commit],
+        vec![add_rule(installed), commit()],
         "the ifindex is filled at staging time"
     );
     let published = agent.published().await;
@@ -700,7 +763,7 @@ async fn a_cycle_publishes_every_staged_change_with_one_commit() {
         vec![
             add_rule(rule_of(&route(1_000.0))),
             add_rule(rule_of(&other_route())),
-            Request::Commit,
+            commit(),
         ],
         "two installs share the cycle's commit"
     );
@@ -717,14 +780,14 @@ async fn a_cycle_publishes_every_staged_change_with_one_commit() {
             del_rule(1),
             add_rule(rule_of(&third_route())),
             del_rule(2),
-            Request::Commit,
+            commit(),
         ],
         "one commit publishes the replacement, the install and the withdrawal"
     );
     assert_eq!(
         requests
             .iter()
-            .filter(|request| matches!(request, Request::Commit))
+            .filter(|request| matches!(request, Request::Commit { .. }))
             .count(),
         1,
         "a reconcile cycle publishes once"
@@ -786,7 +849,7 @@ async fn a_crash_before_the_commit_is_repaired_on_the_next_poll() {
         .await;
     assert_eq!(
         agent.requests().await,
-        vec![Request::Commit],
+        vec![commit()],
         "the next poll publishes the staging set the crash left behind"
     );
     assert_eq!(agent.published().await.len(), 1);
@@ -838,12 +901,12 @@ async fn a_table_sized_reconcile_publishes_with_one_commit() {
     assert_eq!(
         requests
             .iter()
-            .filter(|request| matches!(request, Request::Commit))
+            .filter(|request| matches!(request, Request::Commit { .. }))
             .count(),
         1,
         "the whole reconcile publishes once"
     );
-    assert_eq!(*requests.last().expect("a request"), Request::Commit);
+    assert_eq!(*requests.last().expect("a request"), commit());
     assert_eq!(agent.published().await.len(), 1024);
 }
 
@@ -869,7 +932,7 @@ async fn a_full_table_mid_batch_publishes_the_rules_staged_before_it() {
         vec![
             add_rule(rule_of(&route(1_000.0))),
             add_rule(rule_of(&other_route())),
-            Request::Commit,
+            commit(),
             add_rule(rule_of(&third_route())),
         ],
         "the rule that fit is published at the full table, and the rest is still reported per rule"
@@ -902,7 +965,7 @@ async fn a_failed_commit_is_retried_before_the_next_poll_reconciles() {
         .await;
     assert_eq!(
         agent.requests().await,
-        vec![add_rule(rule_of(&route)), Request::Commit],
+        vec![add_rule(rule_of(&route)), commit()],
         "the commit that failed published nothing"
     );
     assert!(agent.published().await.is_empty());
@@ -912,7 +975,7 @@ async fn a_failed_commit_is_retried_before_the_next_poll_reconciles() {
         .await;
     assert_eq!(
         agent.requests().await,
-        vec![Request::Commit],
+        vec![commit()],
         "the next poll publishes the staged rule before it looks at the snapshot"
     );
     let published = agent.published().await;
@@ -926,4 +989,153 @@ async fn a_failed_commit_is_retried_before_the_next_poll_reconciles() {
         agent.requests().await.is_empty(),
         "the retried commit leaves nothing to reconcile"
     );
+}
+
+fn vpn_route(rd: u32, prefix: &str) -> api::Path {
+    vpn_path(
+        rd_as2(65000, rd),
+        vec![prefix_rule(1, prefix, 24, 0)],
+        Vec::new(),
+    )
+}
+
+fn vpn_rule_of(path: &api::Path) -> RuleJson {
+    convert::vpn_rule_from_path(path, Family::Ipv4)
+        .expect("the fixture converts")
+        .into_rule(Family::Ipv4)
+        .rule
+}
+
+// A SAFI-134 snapshot reaches the agent as an RD-framed rule with the safi
+// selector, and the install carries its commit: the mapped instance is one the
+// adapter's own default-scoped cycle commit cannot publish.
+#[tokio::test]
+async fn a_safi_134_snapshot_is_forwarded_with_its_safi() {
+    let agent = FakeAgent::start(0);
+    let client = agent.client();
+    let mut reconciler = Reconciler::new(None);
+    let route = vpn_route(1, "192.168.100.0");
+
+    reconciler
+        .apply_safi(
+            &client,
+            std::slice::from_ref(&route),
+            Family::Ipv4,
+            convert::Safi::FlowSpecVpn,
+        )
+        .await;
+
+    let expected = vpn_rule_of(&route);
+    assert_eq!(expected.safi, Some(SAFI_FLOW_SPEC_VPN));
+    assert_eq!(
+        agent.requests().await,
+        vec![committed_add_rule(expected.clone())],
+        "the RD-framed rule is forwarded with the safi selector and its own commit"
+    );
+    assert_eq!(agent.published().await, vec![expected]);
+}
+
+// Two route distinguishers mapped to one VRF state one policy. The first
+// committed add publishes it; the agent answers the second with a duplicate
+// naming it, so the adapter binds the second identity to that rule instead of
+// reporting a failure or withdrawing a rule the first identity still needs.
+#[tokio::test]
+async fn a_second_rd_mapped_to_one_vrf_binds_to_the_published_rule() {
+    let agent = FakeAgent::start(0);
+    let client = agent.client();
+    let mut reconciler = Reconciler::new(None);
+    let first = vpn_route(1, "192.168.100.0");
+    let second = vpn_route(2, "192.168.100.0");
+
+    // the first poll stages the first rule and is told the second duplicates
+    // it; the cycle's commit publishes it, so the next poll binds the second
+    reconciler
+        .apply_safi(
+            &client,
+            &[first.clone(), second.clone()],
+            Family::Ipv4,
+            convert::Safi::FlowSpecVpn,
+        )
+        .await;
+    reconciler
+        .apply_safi(
+            &client,
+            &[first.clone(), second.clone()],
+            Family::Ipv4,
+            convert::Safi::FlowSpecVpn,
+        )
+        .await;
+
+    assert_eq!(agent.published().await.len(), 1, "one policy, not two");
+    assert!(
+        reconciler.unsatisfied.is_empty(),
+        "both identities report the rule enforced: {:?}",
+        reconciler.unsatisfied
+    );
+
+    // the first identity leaves the snapshot: the rule it shares with the
+    // second must stay published
+    reconciler
+        .apply_safi(
+            &client,
+            std::slice::from_ref(&second),
+            Family::Ipv4,
+            convert::Safi::FlowSpecVpn,
+        )
+        .await;
+    assert!(
+        agent
+            .requests()
+            .await
+            .iter()
+            .all(|request| !matches!(request, Request::DelRule { .. })),
+        "the shared rule must not be withdrawn while one identity still states it"
+    );
+    assert_eq!(agent.published().await.len(), 1);
+    assert!(reconciler.unsatisfied.is_empty());
+}
+
+// An unmappable VPN path is reported under its own identity: two rules that
+// differ only in their route distinguisher must not share one key.
+#[tokio::test]
+async fn two_unconvertible_vpn_paths_keep_distinct_identities() {
+    let agent = FakeAgent::start(0);
+    let client = agent.client();
+    let mut reconciler = Reconciler::new(None);
+    // component type 14 makes both paths fail to convert; only the RD differs
+    let first = vpn_path(
+        rd_as2(65000, 1),
+        vec![component_rule(14, &[(0x81, 6)])],
+        Vec::new(),
+    );
+    let second = vpn_path(
+        rd_as2(65000, 3),
+        vec![component_rule(14, &[(0x81, 6)])],
+        Vec::new(),
+    );
+
+    reconciler
+        .apply_safi(
+            &client,
+            &[first, second],
+            Family::Ipv4,
+            convert::Safi::FlowSpecVpn,
+        )
+        .await;
+
+    assert_eq!(
+        reconciler.unsatisfied.len(),
+        2,
+        "each RD keeps its own unsatisfied key: {:?}",
+        reconciler.unsatisfied
+    );
+    assert!(
+        reconciler
+            .unsatisfied
+            .keys()
+            .all(|key| key.starts_with("vpnflowspec:65000:")),
+        "{:?}",
+        reconciler.unsatisfied
+    );
+    assert!(agent.requests().await.is_empty());
 }

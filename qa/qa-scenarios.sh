@@ -40,6 +40,25 @@ pair_counts() {
     ' "$3"
 }
 
+# One VRF's `ctl add`: the same contract as add_rule (the rule id on stdout,
+# non-zero on rejection), with the client's answer kept in the file named by
+# the second argument so a failure reason can quote it instead of hiding it.
+add_rule_vrf() {
+    vrf=$1
+    err=$2
+    out=$(ctl --vrf "$vrf" add --match "$3" --action "$4" --commit 2>&1) || {
+        printf '%s\n' "$out" >"$err"
+        return 1
+    }
+    printf '%s\n' "$out" | sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p'
+}
+
+# How many interfaces this batch attaches. A scenario that pins "one XDP
+# attach per interface at startup" follows the batch's own attach list instead
+# of hard-coding the 0.5.0 single-interface count.
+# shellcheck disable=SC2086
+agent_iface_count() { printf '%s\n' $AGENT_IFACES | grep -c '^--iface$'; }
+
 # Stop the running agent and start a fresh process on the same pinned maps.
 # A scenario that needs different daemon flags uses this; the restart itself is
 # what the pinning scenario (S36) verifies, so the helpers stay separate.
@@ -47,6 +66,113 @@ restart_agent() {
     kill "$AGENT_PID" 2>/dev/null
     wait "$AGENT_PID" 2>/dev/null
     start_agent "$@"
+}
+
+# --- containment walk observation ------------------------------------------
+# The shipped entry runs the containment walk for every packet, so the Phase B
+# scenarios (S44-S47) have to say which branch a packet took: the capped
+# candidate walk, or the whole-or-nothing fallback into the shipped tier chain.
+# By construction both branches agree on the verdict, so a verdict cannot tell
+# them apart; the counters the entry advances per packet are the observation.
+# flowspecctl's stats table carries only the per-rule rows, so these come from
+# the metrics endpoint S38 already drives. Row order is
+# flowspec-common/src/fib.rs: capped, fallbacks, then the candidate total.
+METRICS_PID=""
+
+start_metrics() {
+    "$METRICS" --listen 127.0.0.1:9106 --socket "$SOCK" --poll-secs 1 >/tmp/contain-metrics.log 2>&1 &
+    METRICS_PID=$!
+    tries=0
+    while [ "$tries" -lt 15 ]; do
+        if wget -q -O /tmp/contain-metrics.txt http://127.0.0.1:9106/metrics 2>/dev/null &&
+            grep -q '^flowspec_agent_up 1$' /tmp/contain-metrics.txt; then
+            return 0
+        fi
+        kill -0 "$METRICS_PID" 2>/dev/null || return 1
+        tries=$((tries + 1))
+        sleep 1
+    done
+    return 1
+}
+
+stop_metrics() {
+    [ -n "$METRICS_PID" ] || return 0
+    kill "$METRICS_PID" 2>/dev/null
+    wait "$METRICS_PID" 2>/dev/null
+    METRICS_PID=""
+}
+
+# The value of one series for the `default` VRF out of a scrape file. Phase C
+# gives every rule and containment series a vrf label that is always emitted
+# (decisions 8.2-8.4), and every containment scenario here drives the
+# `default` instance only, so the blue instance's counters (S48/S49 traffic)
+# must never be read here.
+metric_default() { # <scrape> <metric>
+    awk -v name="$2" '
+        index($1, name "{") == 1 && index($1, "vrf=\"default\"") { print $2; exit }
+    ' "$1"
+}
+
+# The value of one per-rule series for the `default` VRF, in either label
+# order.
+metric_rule_default() { # <scrape> <metric> <rule-id>
+    awk -v name="$2" -v id="$3" '
+        index($1, name "{") == 1 && index($1, "vrf=\"default\"") &&
+            index($1, "rule_id=\"" id "\"") { print $2; exit }
+    ' "$1"
+}
+
+# one scrape as "<capped> <fallbacks> <candidates>"; nothing until the endpoint
+# has served the containment series
+contain_counters() {
+    wget -q -O /tmp/contain-metrics.txt http://127.0.0.1:9106/metrics 2>/dev/null || return 1
+    capped=$(metric_default /tmp/contain-metrics.txt flowspec_contain_capped_packets)
+    fallbacks=$(metric_default /tmp/contain-metrics.txt flowspec_contain_fallback_packets)
+    candidates=$(metric_default /tmp/contain-metrics.txt flowspec_contain_candidate_total)
+    if [ -z "$capped" ] || [ -z "$fallbacks" ] || [ -z "$candidates" ]; then
+        return 1
+    fi
+    printf '%s %s %s\n' "$capped" "$fallbacks" "$candidates"
+}
+
+# one field of a "<capped> <fallbacks> <candidates>" triple
+counter_at() { printf '%s\n' "$1" | cut -d' ' -f"$2"; }
+
+# the capped+fallbacks sum of a triple: every counted packet took one branch
+branch_total() { echo $(($(counter_at "$1" 1) + $(counter_at "$1" 2))); }
+
+# The three deltas between two "<capped> <fallbacks> <candidates>" triples, in
+# the same order, or "missing missing missing" when the advance never arrived:
+# one line per shape, so a scenario compares each branch against its own count.
+contain_deltas() {
+    if [ -z "$1" ] || [ -z "$2" ]; then
+        printf 'missing missing missing\n'
+        return 1
+    fi
+    printf '%s %s %s\n' \
+        "$(($(counter_at "$2" 1) - $(counter_at "$1" 1)))" \
+        "$(($(counter_at "$2" 2) - $(counter_at "$1" 2)))" \
+        "$(($(counter_at "$2" 3) - $(counter_at "$1" 3)))"
+}
+
+# Wait until capped+fallbacks has advanced by at least $1 over $2, then print
+# the triple: the metrics poll is one second, so a scrape can trail the traffic.
+contain_advance() {
+    want=$1
+    base=$2
+    tries=0
+    triple=""
+    while [ "$tries" -lt 10 ]; do
+        triple=$(contain_counters) || triple=""
+        if [ -n "$triple" ] && [ "$(branch_total "$triple")" -ge $((base + want)) ]; then
+            printf '%s\n' "$triple"
+            return 0
+        fi
+        tries=$((tries + 1))
+        sleep 1
+    done
+    [ -n "$triple" ] && printf '%s\n' "$triple"
+    return 1
 }
 
 scenario_s3() {
@@ -118,7 +244,8 @@ scenario_s4() {
     [ -n "$port_id" ] || reason="$reason port-rule-rejected"
     [ "$received" = ok ] || reason="$reason delivery-gap:$(last_recv /tmp/s4-recv.log)"
     [ "$commits" -ge 2 ] || reason="$reason commits=$commits"
-    [ "$attaches" -eq 1 ] || reason="$reason xdp-attaches=$attaches"
+    [ "$attaches" -eq "$(agent_iface_count)" ] ||
+        reason="$reason xdp-attaches=$attaches-want=$(agent_iface_count)-one-per-attach-interface"
     if [ -z "$reason" ]; then
         pass "$name"
     else
@@ -1063,7 +1190,8 @@ scenario_s26() {
     reason=""
     [ "$delivered" = ok ] || reason="$reason delivery-gap:$(last_recv /tmp/s26-recv.log)"
     [ "$commits" -ge 2 ] || reason="$reason commits=$commits"
-    [ "$attaches" -eq 1 ] || reason="$reason xdp-attaches=$attaches"
+    [ "$attaches" -eq "$(agent_iface_count)" ] ||
+        reason="$reason xdp-attaches=$attaches-want=$(agent_iface_count)-one-per-attach-interface"
     [ "$rules" -ge 2 ] || reason="$reason race-rules=$rules"
     if [ -z "$reason" ]; then
         pass "$name"
@@ -1677,37 +1805,41 @@ scenario_s37() {
     # egress ifindex. Two listed targets must resolve to two distinct links
     # while a third, unlisted target stays unpublished instead of inheriting
     # someone else's interface.
-    $IP link add fs-e type veth peer name fs-f || {
+    # A transient pair of its own, deliberately NOT named fs-e/fs-f: that pair
+    # is part of the Phase C topology created in setup_topology and carries the
+    # agent's blue-VRF hook, so borrowing the names would fail the add and a
+    # cleanup would delete a live attach point.
+    $IP link add fs-r type veth peer name fs-s || {
         fail "$name" "cannot create the second redirect pair"
         return
     }
-    $IP link set fs-e up || {
-        $IP link del fs-e 2>/dev/null
-        fail "$name" "cannot bring fs-e up"
+    $IP link set fs-r up || {
+        $IP link del fs-r 2>/dev/null
+        fail "$name" "cannot bring fs-r up"
         return
     }
-    $IP link set fs-f netns "$NETNS" || {
-        $IP link del fs-e 2>/dev/null
-        fail "$name" "cannot move fs-f into $NETNS"
+    $IP link set fs-s netns "$NETNS" || {
+        $IP link del fs-r 2>/dev/null
+        fail "$name" "cannot move fs-s into $NETNS"
         return
     }
-    $IP netns exec "$NETNS" $IP link set fs-f up
-    FS_E_IFINDEX=$(cat /sys/class/net/fs-e/ifindex 2>/dev/null)
-    FS_F_IFINDEX=$($IP netns exec "$NETNS" cat /sys/class/net/fs-f/ifindex 2>/dev/null)
+    $IP netns exec "$NETNS" $IP link set fs-s up
+    FS_R_IFINDEX=$(cat /sys/class/net/fs-r/ifindex 2>/dev/null)
+    FS_S_IFINDEX=$($IP netns exec "$NETNS" cat /sys/class/net/fs-s/ifindex 2>/dev/null)
     FS_B_IFINDEX=$($IP netns exec "$NETNS" cat /sys/class/net/fs-b/ifindex 2>/dev/null)
-    if [ -z "$FS_E_IFINDEX" ] || [ -z "$FS_F_IFINDEX" ] || [ -z "$FS_B_IFINDEX" ]; then
-        $IP link del fs-e 2>/dev/null
-        fail "$name" "ifindex unavailable (fs-e=[$FS_E_IFINDEX] fs-f=[$FS_F_IFINDEX] fs-b=[$FS_B_IFINDEX])"
+    if [ -z "$FS_R_IFINDEX" ] || [ -z "$FS_S_IFINDEX" ] || [ -z "$FS_B_IFINDEX" ]; then
+        $IP link del fs-r 2>/dev/null
+        fail "$name" "ifindex unavailable (fs-r=[$FS_R_IFINDEX] fs-s=[$FS_S_IFINDEX] fs-b=[$FS_B_IFINDEX])"
         return
     fi
     cat >/tmp/s37-table.json <<EOF
 [
   {"target-as2": {"asn": 65000, "local": 1}, "ifindex": $FS_C_IFINDEX},
-  {"target-as2": {"asn": 65000, "local": 2}, "ifindex": $FS_E_IFINDEX}
+  {"target-as2": {"asn": 65000, "local": 2}, "ifindex": $FS_R_IFINDEX}
 ]
 EOF
     if ! restart_agent --redirect-table /tmp/s37-table.json; then
-        $IP link del fs-e 2>/dev/null
+        $IP link del fs-r 2>/dev/null
         fail "$name" "the agent did not start with --redirect-table: $(tail -2 "$AGENT_LOG")"
         return
     fi
@@ -1722,7 +1854,7 @@ EOF
     ctl dump >/tmp/s37-dump.txt 2>/dev/null
     published=$(dump_count)
     on_c=$(grep -c "\"ifindex\": $FS_C_IFINDEX" /tmp/s37-dump.txt || true)
-    on_e=$(grep -c "\"ifindex\": $FS_E_IFINDEX" /tmp/s37-dump.txt || true)
+    on_e=$(grep -c "\"ifindex\": $FS_R_IFINDEX" /tmp/s37-dump.txt || true)
     unlisted=$(grep -c '"redirect_id": 3' /tmp/s37-dump.txt || true)
     warned=$(log_count 'skipping a staged rule' "$AGENT_LOG")
 
@@ -1746,7 +1878,7 @@ EOF
     ctl del "$id_c" >/dev/null 2>&1
     ctl flush >/dev/null 2>&1
     ctl commit >/dev/null 2>&1
-    $IP link del fs-e 2>/dev/null
+    $IP link del fs-r 2>/dev/null
 
     reason=""
     [ -n "$id_a" ] || reason="$reason target-1-rejected:$(cat /tmp/s37-a.err)"
@@ -1754,13 +1886,13 @@ EOF
     [ -n "$id_c" ] || reason="$reason target-3-rejected:$(cat /tmp/s37-c.err)"
     [ "$published" = 2 ] || reason="$reason published=$published want=2"
     [ "$on_c" = 1 ] || reason="$reason fs-c-ifindex-lines=$on_c want=1"
-    [ "$on_e" = 1 ] || reason="$reason fs-e-ifindex-lines=$on_e want=1"
+    [ "$on_e" = 1 ] || reason="$reason fs-r-ifindex-lines=$on_e want=1"
     [ "$unlisted" = 0 ] || reason="$reason unlisted-target-published=$unlisted"
     [ -n "$warned" ] && [ "$warned" -ge 1 ] 2>/dev/null || reason="$reason skip-warning-not-logged=${warned:-unreadable}"
     [ "$da" = ok ] || reason="$reason target-1-lost:$(last_recv /tmp/s37-a.log)"
     [ "$arrived_a" = "$FS_D_IFINDEX" ] || reason="$reason target-1-arrived-on=$arrived_a want=$FS_D_IFINDEX"
     [ "$db" = ok ] || reason="$reason target-2-lost:$(last_recv /tmp/s37-b.log)"
-    [ "$arrived_b" = "$FS_F_IFINDEX" ] || reason="$reason target-2-arrived-on=$arrived_b want=$FS_F_IFINDEX"
+    [ "$arrived_b" = "$FS_S_IFINDEX" ] || reason="$reason target-2-arrived-on=$arrived_b want=$FS_S_IFINDEX"
     [ "$dc" = ok ] || reason="$reason unlisted-rule-blocked-traffic:$(last_recv /tmp/s37-c-leg.log)"
     [ "$arrived_c" = "$FS_B_IFINDEX" ] || reason="$reason unlisted-arrived-on=$arrived_c want=$FS_B_IFINDEX"
     if [ -z "$reason" ]; then
@@ -1775,6 +1907,8 @@ scenario_s38() {
     # Metrics regression (683aa48): flowspec-metrics polls the same stats API
     # flowspecctl reads and serves the counters as Prometheus text, so a
     # per-rule series must equal the flowspecctl row it was rendered from. The
+    # series carry the always-emitted vrf label from Phase C (decision 8.4), so
+    # metric_rule_default reads exactly the `default` instance's row. The
     # sample action passes traffic (RFC 8955 7.3), which keeps the receiver as
     # a delivery check on top of the counter comparison.
     "$METRICS" --listen 127.0.0.1:9106 --socket "$SOCK" --poll-secs 1 >/tmp/s38-metrics.log 2>&1 &
@@ -1826,8 +1960,8 @@ scenario_s38() {
     tries=0
     while [ "$tries" -lt 5 ]; do
         wget -q -O /tmp/s38-metrics.txt http://127.0.0.1:9106/metrics 2>/dev/null
-        metric_matched=$(sed -n 's/^flowspec_rule_matched_packets{rule_id="'"$id"'"} \([0-9][0-9]*\)$/\1/p' /tmp/s38-metrics.txt)
-        metric_sampled=$(sed -n 's/^flowspec_rule_sampled_packets{rule_id="'"$id"'"} \([0-9][0-9]*\)$/\1/p' /tmp/s38-metrics.txt)
+        metric_matched=$(metric_rule_default /tmp/s38-metrics.txt flowspec_rule_matched_packets "$id")
+        metric_sampled=$(metric_rule_default /tmp/s38-metrics.txt flowspec_rule_sampled_packets "$id")
         if [ -n "$metric_matched" ] && [ "$metric_matched" = "$matched" ] && [ "$metric_sampled" = "$sampled" ]; then
             break
         fi
@@ -1855,15 +1989,16 @@ scenario_s38() {
 }
 
 scenario_s39() {
-    name="S39 safi-134-codec"
-    # SAFI 134 codec (d3283f6 + fd00134, RFC 8955 section 8): a VPN Flow Spec
-    # is a route distinguisher followed by the section 4.2 components, framed
-    # by the outer length. gobgpd v4.11.0 carries the family (AFI 1, SAFI 134)
-    # on the same calls as SAFI 133, so the scenario injects one and reads it
-    # back through the daemon. The adapter refuses to install it because this
-    # data plane keys one global rule table with no RD/VRF dimension, and that
-    # refusal is pinned here rather than claiming enforcement the plane cannot
-    # scope.
+    name="S39 safi-134-enforcement"
+    # SAFI 134 enforcement (design 4.7, RFC 8955 section 8): a VPN Flow Spec is
+    # a route distinguisher followed by the section 4.2 components, framed by
+    # the outer length. gobgpd carries the family (AFI 1, SAFI 134) on the same
+    # calls as SAFI 133, so the scenario injects three paths and lets the
+    # adapter install them: the two whose RD the QA VRF table maps to `blue`
+    # must be enforced in that instance only, and the third, whose RD no VRF
+    # claims, must be refused at the agent and reach neither instance. The QA
+    # agent runs with the shared VRF table from its first start (design 7.2),
+    # so this needs no restart.
     cat >/tmp/s39-gobgpd.conf <<'EOF'
 [global.config]
   as = 65001
@@ -1895,40 +2030,125 @@ EOF
         return
     fi
 
-    # RD type 0 (2-octet AS 65000, assigned 1) + dst-prefix 192.0.2.0/24 +
-    # ip-protocol tcp: frames as 0x10 = 16 octets, the same NLRI the converter
-    # unit test pins (crates/flowspec-gobgp/src/convert/tests.rs).
-    vpn_nlri=100000fde8000000010118c00002038106
-    "$INJECT" --gobgp 127.0.0.1:50051 --family vpn-v4 add --nlri "$vpn_nlri" >/tmp/s39-inject.log 2>&1
-    injected=$?
+    # The three paths, each a discard action, injected without --agent: the lab
+    # tool keeps refusing to install VPN families, so the adapter is the only
+    # enforcement entry point.
+    #   codec    RD 65000:1, dst 192.0.2.0/24 + ip-protocol tcp: frames as 16
+    #            octets and is the same NLRI the converter unit test pins
+    #            (crates/flowspec-gobgp/src/convert/tests.rs), kept so wire
+    #            coverage does not regress;
+    #   enforce  RD 65000:1, dst 192.168.100.2/32 + ip-protocol udp: the QA
+    #            flow's components, and the frame the assertion measures;
+    #   unmapped RD 65000:3, the same components: no VRF in /tmp/qa-vrf.json
+    #            claims it, so the agent must refuse it.
+    codec_nlri=100000fde8000000010118c00002038106
+    vpn_nlri=110000fde8000000010120c0a86402038111
+    unmapped_nlri=110000fde8000000030120c0a86402038111
+    warm_blue
+    injected=0
+    : >/tmp/s39-inject.log
+    for frame in "$codec_nlri" "$vpn_nlri" "$unmapped_nlri"; do
+        "$INJECT" --gobgp 127.0.0.1:50051 --family vpn-v4 add --nlri "$frame" \
+            --action '[{"kind":"discard"}]' >>/tmp/s39-inject.log 2>&1 || injected=1
+    done
     "$INJECT" --gobgp 127.0.0.1:50051 --family vpn-v4 list >/tmp/s39-list.log 2>&1
     listed=$?
-    rd_line=$(grep "rd=65000:1" /tmp/s39-list.log | head -1)
-    hex_seen=$(printf '%s\n' "$rd_line" | grep -c "$vpn_nlri" || true)
 
-    before=$(dump_count)
-    "$INJECT" --gobgp 127.0.0.1:50051 --family vpn-v4 add --nlri "$vpn_nlri" --agent "$SOCK" >/tmp/s39-agent.log 2>&1
-    agent_status=$?
-    after=$(dump_count)
+    "$ADAPTER" --gobgp 127.0.0.1:50051 --agent "$SOCK" --family vpn-v4 --poll-secs 1 \
+        >/tmp/s39-adapter.log 2>&1 &
+    adapter_pid=$!
+    # Wait until a poll has installed both mapped frames in `blue` (bounded so a
+    # dead adapter fails here instead of hanging): the dump re-emits the
+    # RD-framed NLRI, so the two component strings identify them.
+    mapped=no
+    tries=0
+    while [ "$tries" -lt 15 ]; do
+        ctl --vrf blue dump >/tmp/s39-blue-dump.txt 2>/dev/null
+        if grep -q 'c0a86402' /tmp/s39-blue-dump.txt && grep -q 'c00002038106' /tmp/s39-blue-dump.txt; then
+            mapped=yes
+            break
+        fi
+        kill -0 "$adapter_pid" 2>/dev/null || break
+        tries=$((tries + 1))
+        sleep 1
+    done
+
+    # Enforcement and scope in one measurement: the blue path enters through
+    # fs-e (VRF blue) and must be dropped, while the default path enters
+    # through fs-a (VRF default) to the same address and port and must be
+    # delivered. The second half is what "not widened to default" means.
+    recv_in_netns --bind "$B_IP" --port 7460 --timeout 3 --expect 0 >/tmp/s39-blue-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow_blue --port 7460 --count 20 >/tmp/s39-blue-send.log 2>&1
+    if wait "$recv_pid"; then blue_blocked=ok; else blue_blocked=bad; fi
+
+    recv_in_netns --bind "$B_IP" --port 7460 --timeout 3 --expect 20 >/tmp/s39-default-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 7460 --count 20 >/tmp/s39-default-send.log 2>&1
+    if wait "$recv_pid"; then default_passed=ok; else default_passed=bad; fi
+
+    # The unmapped RD: the agent owns the mapping, so it refuses the rule and
+    # the adapter reports it through the existing unsatisfied path. Both dump
+    # counts are taken before the refusal is waited for, so the comparison
+    # covers the whole window in which the adapter could have installed it.
+    ctl --vrf blue dump >/tmp/s39-blue-before.txt 2>/dev/null
+    ctl --vrf default dump >/tmp/s39-default-before.txt 2>/dev/null
+    blue_before=$(grep -c '"rule_id"' /tmp/s39-blue-before.txt || true)
+    default_before=$(grep -c '"rule_id"' /tmp/s39-default-before.txt || true)
+    refused=no
+    tries=0
+    while [ "$tries" -lt 15 ]; do
+        if grep -q 'is not mapped to a VRF' /tmp/s39-adapter.log 2>/dev/null; then
+            refused=yes
+            break
+        fi
+        kill -0 "$adapter_pid" 2>/dev/null || break
+        tries=$((tries + 1))
+        sleep 1
+    done
+    ctl --vrf blue dump >/tmp/s39-blue-after.txt 2>/dev/null
+    ctl --vrf default dump >/tmp/s39-default-after.txt 2>/dev/null
+    blue_after=$(grep -c '"rule_id"' /tmp/s39-blue-after.txt || true)
+    default_after=$(grep -c '"rule_id"' /tmp/s39-default-after.txt || true)
+    rd_logged=$(grep -c '65000:3' /tmp/s39-adapter.log 2>/dev/null || true)
+    blue_unmapped=$(grep -c "$unmapped_nlri" /tmp/s39-blue-after.txt || true)
+    default_unmapped=$(grep -c "$unmapped_nlri" /tmp/s39-default-after.txt || true)
+
     # The flat control path has no RD field either: the same frame offered as a
-    # SAFI-133 NLRI must be rejected instead of being read as a different rule.
+    # SAFI-133 NLRI must be rejected instead of being read as a different rule
+    # (the first component octet after the length is the RD type 00, which no
+    # SAFI-133 component type matches).
     ctl add-nlri --nlri "$vpn_nlri" --family ipv4 >/tmp/s39-ctl.log 2>&1
     ctl_status=$?
 
+    kill "$adapter_pid" 2>/dev/null
+    wait "$adapter_pid" 2>/dev/null
     kill "$gobgpd_pid" 2>/dev/null
     wait "$gobgpd_pid" 2>/dev/null
-    ctl flush >/dev/null 2>&1
-    ctl commit >/dev/null 2>&1
+    ctl --vrf blue flush >/dev/null 2>&1
+    ctl --vrf blue commit >/dev/null 2>&1
+    ctl --vrf default flush >/dev/null 2>&1
+    ctl --vrf default commit >/dev/null 2>&1
 
     reason=""
     [ "$injected" -eq 0 ] || reason="$reason vpn-inject-failed:$(tail -1 /tmp/s39-inject.log)"
     [ "$listed" -eq 0 ] || reason="$reason vpn-list-failed:$(tail -1 /tmp/s39-list.log)"
-    [ -n "$rd_line" ] || reason="$reason rd-not-listed:$(tail -3 /tmp/s39-list.log | tr '\n' ' ')"
-    [ "$hex_seen" = 1 ] || reason="$reason nlri-hex-not-listed-in:$rd_line"
-    [ "$agent_status" -ne 0 ] || reason="$reason vpn-rule-was-installed-into-the-agent"
-    grep -q 'VRF-scoped' /tmp/s39-agent.log || reason="$reason refusal-reason-missing:[$(tail -1 /tmp/s39-agent.log)]"
-    [ "$before" = "$after" ] || reason="$reason dump-count-changed:$before->$after"
-    [ "$ctl_status" -ne 0 ] || reason="$reason flat-control-path-accepted-an-rd-framed-nlri"
+    [ "$mapped" = yes ] ||
+        reason="$reason mapped-frame-not-installed:blue-dump-rows=$(grep -c '"rule_id"' /tmp/s39-blue-dump.txt 2>/dev/null || true)-adapter=[$(tail -1 /tmp/s39-adapter.log 2>/dev/null)]"
+    [ "$blue_blocked" = ok ] || reason="$reason mapped-rule-not-enforced:$(last_recv /tmp/s39-blue-recv.log)"
+    [ "$default_passed" = ok ] || reason="$reason mapped-rule-widened-to-default:$(last_recv /tmp/s39-default-recv.log)"
+    if [ "$blue_after" != "$blue_before" ] || [ "$default_after" != "$default_before" ]; then
+        reason="$reason unmapped-rd-installed:blue=$blue_before->$blue_after default=$default_before->$default_after"
+    fi
+    if [ "${blue_unmapped:-0}" != 0 ] || [ "${default_unmapped:-0}" != 0 ]; then
+        reason="$reason unmapped-rd-installed:frame-in-dumps blue=$blue_unmapped default=$default_unmapped"
+    fi
+    if [ "$refused" != yes ] || [ "${rd_logged:-0}" -lt 1 ] 2>/dev/null; then
+        reason="$reason unmapped-rd-not-reported:[$(grep '65000:3' /tmp/s39-adapter.log 2>/dev/null | tail -1)]"
+    fi
+    [ "$ctl_status" -ne 0 ] || reason="$reason flat-path-accepted-an-rd-framed-nlri"
     if [ -z "$reason" ]; then
         pass "$name"
     else
@@ -2114,5 +2334,916 @@ scenario_s43() {
         pass "$name"
     else
         fail "$name" "received=$received dropped=$dropped want received in [1,10] (the 64 KiB floor would deliver ~65) $(last_recv /tmp/s43-recv.log)"
+    fi
+}
+
+scenario_s44() {
+    name="S44 contain-equivalence"
+    # C8 of the containment design (.omo/study-050/candidate-e-design.md 2.6,
+    # Phase B obligations in 6): the capped candidate walk and the
+    # whole-or-nothing fallback into the shipped tier chain must produce the
+    # same verdict and the same per-rule counters. The two branches are built
+    # to agree (2.5), so a verdict cannot tell them apart: which branch a
+    # packet took is read from the entry's own counters, exposed by the metrics
+    # endpoint (flowspec_contain_capped_packets,
+    # flowspec_contain_fallback_packets, flowspec_contain_candidate_total).
+    #
+    # Shape 1 (capped): one dst-prefix /32 + dst-port rule. Its bucket is the
+    # packet's whole candidate list, so the capped counter advances once per
+    # packet and the candidate total by exactly one per packet (the rule the
+    # walk planned).
+    # Shape 2 (overflow): the same rule plus 65 rules whose first component is
+    # a dst-port pair. A rule without a destination-prefix first component is
+    # never a trie key, so it lives in the family's always suffix (2.1), and 65
+    # of them push that suffix past the 64-candidate cap: every IPv4 packet
+    # evaluates nothing in the containment walk and takes the tier chain. The
+    # same traffic must leave the same verdict (dropped, nothing delivered) and
+    # move the rule's counters by the same amount.
+    #
+    # The capped COUNTER is a floor, not an equality: any IP packet the window
+    # picks up that does not overflow (an MLD report or an NDP datagram, whose
+    # families carry no rules in either shape) takes the capped branch with an
+    # empty candidate set and adds one capped with zero candidates (batch r1
+    # measured capped=31 candidates=30 on exactly such a stray). The exact
+    # pins are the candidate total, the fallback counter, the per-rule
+    # counters and the delivery; the capped counter is asserted from below.
+    port=7480
+    n=30
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    if ! start_metrics; then
+        fail "$name" "the metrics endpoint never reported a successful poll: $(tail -1 /tmp/contain-metrics.log 2>/dev/null)"
+        return
+    fi
+    id=$(add_rule '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":'"$port"'}]' '[{"kind":"discard"}]') || id=""
+    if [ -z "$id" ]; then
+        stop_metrics
+        fail "$name" "the agent rejected the containment target rule"
+        return
+    fi
+    base=$(contain_counters) || base=""
+    if [ -z "$base" ]; then
+        stop_metrics
+        fail "$name" "the metrics endpoint served no containment series: $(tail -1 /tmp/contain-metrics.txt 2>/dev/null)"
+        return
+    fi
+
+    recv_in_netns --port "$port" --timeout 3 --expect 0 >/tmp/s44-capped-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port "$port" --count "$n" >/tmp/s44-capped-send.log 2>&1
+    if wait "$recv_pid"; then capped_delivered=ok; else capped_delivered=bad; fi
+    capped_triple=$(contain_advance "$n" "$(branch_total "$base")") || capped_triple=""
+    capped_deltas=$(contain_deltas "$base" "$capped_triple") || true
+    capped_matched=$(rule_stat "$id" 2)
+    capped_dropped=$(rule_stat "$id" 5)
+
+    # Shape 2: stage the 65 always-suffix rules and publish them in one commit
+    # (65 committing adds would be 65 flips for one table shape).
+    i=0
+    staged=0
+    while [ "$i" -lt 65 ]; do
+        filler=$((31000 + i))
+        fid=$(ctl add --match '[{"type":"dst-port","op":"eq","value":'"$filler"'}]' \
+            --action '[{"kind":"discard"}]' 2>/dev/null |
+            sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+        if [ -z "$fid" ]; then
+            break
+        fi
+        staged=$((staged + 1))
+        i=$((i + 1))
+    done
+    ctl commit >/dev/null 2>&1
+    installed=$(dump_count)
+    base=$(contain_counters) || base=""
+    if [ -z "$base" ]; then
+        stop_metrics
+        fail "$name" "the metrics endpoint stopped serving the containment series before the overflow shape"
+        return
+    fi
+
+    recv_in_netns --port "$port" --timeout 3 --expect 0 >/tmp/s44-overflow-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port "$port" --count "$n" >/tmp/s44-overflow-send.log 2>&1
+    if wait "$recv_pid"; then overflow_delivered=ok; else overflow_delivered=bad; fi
+    overflow_triple=$(contain_advance "$n" "$(branch_total "$base")") || overflow_triple=""
+    overflow_deltas=$(contain_deltas "$base" "$overflow_triple") || true
+    overflow_matched=$(rule_stat "$id" 2)
+    overflow_dropped=$(rule_stat "$id" 5)
+
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    stop_metrics
+    hint "S44 deltas (capped fallbacks candidates): capped=$capped_deltas overflow=$overflow_deltas"
+
+    reason=""
+    [ "$staged" -eq 65 ] || reason="$reason staged-always-suffix=$staged"
+    [ "$installed" = 66 ] || reason="$reason installed=$installed"
+    [ "$capped_delivered" = ok ] || reason="$reason capped-shape-leaked:$(last_recv /tmp/s44-capped-recv.log)"
+    cap1="$(counter_at "$capped_deltas" 1)"; [ "${cap1:-0}" -ge "$n" ] || reason="$reason capped-advance=${cap1:-none}-want->=$n"
+    [ "$(counter_at "$capped_deltas" 2)" = 0 ] || reason="$reason capped-shape-fell-back=$(counter_at "$capped_deltas" 2)"
+    [ "$(counter_at "$capped_deltas" 3)" = "$n" ] || reason="$reason capped-candidates=$(counter_at "$capped_deltas" 3)-want=$n(one planned rule per packet)"
+    [ -n "$capped_matched" ] || reason="$reason no-stats-row-for-rule-$id"
+    [ "$capped_matched" = "$n" ] || reason="$reason capped-matched=$capped_matched-want=$n"
+    [ "$capped_dropped" = "$n" ] || reason="$reason capped-dropped=$capped_dropped-want=$n"
+    [ "$overflow_delivered" = ok ] || reason="$reason overflow-shape-leaked:$(last_recv /tmp/s44-overflow-recv.log)"
+    [ "$(counter_at "$overflow_deltas" 2)" = "$n" ] || reason="$reason overflow-fallbacks=$(counter_at "$overflow_deltas" 2)-want=$n"
+    # the overflow shape's capped counter is not pinned: a stray takes it with
+    # an empty candidate set (see the stray note above)
+    [ "$(counter_at "$overflow_deltas" 3)" = 0 ] || reason="$reason overflow-candidates=$(counter_at "$overflow_deltas" 3)-want=0(the-capped-walk-evaluated-nothing)"
+    [ "$overflow_matched" = "$(( ${capped_matched:-0} + n ))" ] || reason="$reason overflow-matched=$overflow_matched-want=$(( ${capped_matched:-0} + n ))"
+    [ "$overflow_dropped" = "$(( ${capped_dropped:-0} + n ))" ] || reason="$reason overflow-dropped=$overflow_dropped-want=$(( ${capped_dropped:-0} + n ))"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s45() {
+    name="S45 contain-stale-key"
+    # C2 of the containment design (2.6): each generation's trie maps a prefix
+    # to the bucket holding exactly that prefix's rules, and the keys the
+    # previous content of a buffer carried are deleted before the flip. A key
+    # that survives selects a bucket that now belongs to another prefix, so the
+    # packet walks a foreign bucket and skips the rules that should have
+    # matched it: the skip lemma inverted, an unsoundness.
+    #
+    # The commits alternate the double buffer, so the third generation is where
+    # this is testable: A' writes the buffer A wrote, whose trie still holds A's
+    # /32 key while A' has no /32 rule at all. Bucket ids are assigned in first
+    # appearance over the published order (C1) and the /32 rule sorts first, so
+    # A's /32 key carries bucket id 0; in A' id 0 is the 10.0.0.0/24 bucket. A
+    # stale key therefore makes the $B_IP packet walk the 10/24 rule (which
+    # cannot match it), so nothing matches and the 192.168.100.0/24 rule that
+    # should sample the packet stays flat.
+    #
+    # A->B deletes the /32 rule itself: the traffic on its port then falls to
+    # the surviving /24 rule, so the deleted rule's stats row leaves the table
+    # (the control plane reports only active slots) while the survivor's
+    # Sampled row advances and the verdict flips from drop to pass.
+    #
+    # Candidate counts pin the layout at each step: the /32 packet plans its own
+    # bucket plus its /24 parent (2 candidates) in A, and only the /24 bucket (1)
+    # once the /32 rule is gone.
+    port=7481
+    n=20
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    if ! start_metrics; then
+        fail "$name" "the metrics endpoint never reported a successful poll: $(tail -1 /tmp/contain-metrics.log 2>/dev/null)"
+        return
+    fi
+
+    # Generation A: a /32 rule that sorts first, a foreign /24 bucket whose
+    # rule cannot match $B_IP (it keeps a second bucket id in play), and the
+    # /24 that contains $B_IP.
+    s1=$(ctl add --match '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":'"$port"'}]' \
+        --action '[{"kind":"discard"}]' 2>/dev/null |
+        sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+    s2=$(ctl add --match '[{"type":"dst-prefix","addr":"10.0.0.0","prefix_len":24},{"type":"dst-port","op":"eq","value":'"$port"'}]' \
+        --action '[{"kind":"traffic-action","sample":true}]' 2>/dev/null |
+        sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+    q=$(ctl add --match '[{"type":"dst-prefix","addr":"192.168.100.0","prefix_len":24},{"type":"dst-port","op":"eq","value":'"$port"'}]' \
+        --action '[{"kind":"traffic-action","sample":true}]' 2>/dev/null |
+        sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+    ctl commit >/dev/null 2>&1
+    gen_a=$(dump_count)
+    if [ -z "$s1" ] || [ -z "$s2" ] || [ -z "$q" ]; then
+        stop_metrics
+        fail "$name" "generation A was rejected (s1=${s1:-none} s2=${s2:-none} q=${q:-none})"
+        return
+    fi
+    base=$(contain_counters) || base=""
+    if [ -z "$base" ]; then
+        stop_metrics
+        fail "$name" "the metrics endpoint served no containment series"
+        return
+    fi
+
+    recv_in_netns --port "$port" --timeout 3 --expect 0 >/tmp/s45-a-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port "$port" --count "$n" >/tmp/s45-a-send.log 2>&1
+    if wait "$recv_pid"; then a_delivered=ok; else a_delivered=bad; fi
+    a_triple=$(contain_advance "$n" "$(branch_total "$base")") || a_triple=""
+    a_deltas=$(contain_deltas "$base" "$a_triple") || true
+    a_dropped=$(rule_stat "$s1" 5)
+    a_sampled=$(rule_stat "$q" 4)
+
+    # Generation B: the /32 rule is gone, so the $B_IP packet lands in the /24
+    # bucket and the surviving rule must decide it.
+    ctl del "$s1" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    gen_b=$(dump_count)
+    b_stale_row=$(rule_stat "$s1" 2)
+    base=$(contain_counters) || base=""
+    recv_in_netns --port "$port" --timeout 3 --expect "$n" >/tmp/s45-b-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port "$port" --count "$n" >/tmp/s45-b-send.log 2>&1
+    if wait "$recv_pid"; then b_delivered=ok; else b_delivered=bad; fi
+    b_triple=$(contain_advance "$n" "$(branch_total "$base")") || b_triple=""
+    b_deltas=$(contain_deltas "$base" "$b_triple") || true
+    b_sampled=$(rule_stat "$q" 4)
+
+    # Generation A': a real content change that lands in A's buffer, so A's /32
+    # key must be deleted before the flip. The added rule goes to a prefix that
+    # cannot contain $B_IP, so it changes the bucket list without touching this
+    # packet's candidate count.
+    a3=$(ctl add --match '[{"type":"dst-prefix","addr":"203.0.113.0","prefix_len":24},{"type":"dst-port","op":"eq","value":'"$port"'}]' \
+        --action '[{"kind":"traffic-action","sample":true}]' 2>/dev/null |
+        sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+    ctl commit >/dev/null 2>&1
+    gen_a2=$(dump_count)
+    base=$(contain_counters) || base=""
+    recv_in_netns --port "$port" --timeout 3 --expect "$n" >/tmp/s45-a2-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port "$port" --count "$n" >/tmp/s45-a2-send.log 2>&1
+    if wait "$recv_pid"; then a2_delivered=ok; else a2_delivered=bad; fi
+    a2_triple=$(contain_advance "$n" "$(branch_total "$base")") || a2_triple=""
+    a2_deltas=$(contain_deltas "$base" "$a2_triple") || true
+    a2_sampled=$(rule_stat "$q" 4)
+
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    stop_metrics
+    hint "S45 deltas (capped fallbacks candidates): A=$a_deltas B=$b_deltas A'=$a2_deltas; survivor sampled A=$a_sampled B=$b_sampled A'=$a2_sampled"
+
+    reason=""
+    [ "$gen_a" = 3 ] || reason="$reason gen-a-rules=$gen_a"
+    [ "$a_delivered" = ok ] || reason="$reason gen-a-leaked:$(last_recv /tmp/s45-a-recv.log)"
+    [ "$(counter_at "$a_deltas" 1)" = "$n" ] || reason="$reason gen-a-capped=$(counter_at "$a_deltas" 1)-want=$n"
+    [ "$(counter_at "$a_deltas" 2)" = 0 ] || reason="$reason gen-a-fallbacks=$(counter_at "$a_deltas" 2)"
+    [ "$(counter_at "$a_deltas" 3)" = "$((2 * n))" ] || reason="$reason gen-a-candidates=$(counter_at "$a_deltas" 3)-want=$((2 * n))(the-/32-bucket-and-its-/24-parent)"
+    [ "$a_dropped" = "$n" ] || reason="$reason gen-a-dropped=$a_dropped-want=$n"
+    [ "$a_sampled" = 0 ] || reason="$reason gen-a-sampled=$a_sampled-want=0(the-deeper-rule-stopped-the-walk)"
+    [ "$gen_b" = 2 ] || reason="$reason gen-b-rules=$gen_b"
+    [ -z "$b_stale_row" ] || reason="$reason gen-b-deleted-rule-row-still-listed=$b_stale_row"
+    [ "$b_delivered" = ok ] || reason="$reason gen-b-lost:$(last_recv /tmp/s45-b-recv.log)"
+    [ "$(counter_at "$b_deltas" 2)" = 0 ] || reason="$reason gen-b-fallbacks=$(counter_at "$b_deltas" 2)"
+    [ "$(counter_at "$b_deltas" 3)" = "$n" ] || reason="$reason gen-b-candidates=$(counter_at "$b_deltas" 3)-want=$n(only-the-/24-bucket)"
+    [ "$b_sampled" = "$n" ] || reason="$reason gen-b-survivor-sampled=$b_sampled-want=$n"
+    [ "$gen_a2" = 3 ] || reason="$reason gen-a2-rules=$gen_a2"
+    [ -n "$a3" ] || reason="$reason generation-A-republish-rule-was-rejected"
+    [ "$a2_delivered" = ok ] || reason="$reason gen-a2-lost:$(last_recv /tmp/s45-a2-recv.log)"
+    [ "$(counter_at "$a2_deltas" 2)" = 0 ] || reason="$reason gen-a2-fallbacks=$(counter_at "$a2_deltas" 2)"
+    [ "$(counter_at "$a2_deltas" 3)" = "$n" ] || reason="$reason gen-a2-candidates=$(counter_at "$a2_deltas" 3)-want=$n"
+    [ "$a2_sampled" = "$((2 * n))" ] || reason="$reason gen-a2-survivor-sampled=$a2_sampled-want=$((2 * n))(a-stale-/32-key-walks-the-foreign-bucket)"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s46() {
+    name="S46 contain-offset-rules"
+    # C5 and C6 of the containment design (2.6).
+    #
+    # C5: the trie covers destination prefixes with offset 0 only; an IPv6
+    # windowed prefix (offset > 0) matches bits at that offset, so containment
+    # does not hold for it and it must stay in the family's always suffix. A
+    # misplaced window would be keyed on the window bits placed at the top of
+    # the address (0:0:0:2::/128 for the rule below), which does not contain
+    # fd00:100::2, so the packet would walk no bucket and no suffix and the
+    # rule's Matched row would stay flat while the traffic flows.
+    #
+    # The window below is bits 96..128 of fd00:100::2, i.e. its low 32 bits, so
+    # it matches the destination regardless of its upper bits. The v4 filler
+    # rule keeps the v4 family's always suffix at one rule as well, which makes
+    # "one candidate per packet" the identity under test for either family: a
+    # stray packet cannot turn the check into a false alarm, and the equality
+    # fails exactly when the window is missing from the v6 candidate list.
+    #
+    # C6: the population path pins v4 prefixes to offset 0 by rejecting an
+    # offset outright, because cmp_prefix orders by an offset that
+    # prefix_matches ignores. The scenario pins that contract as implemented,
+    # with the offset-0 form of the same match as the control.
+    port=7483
+    n=20
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    if ! start_metrics; then
+        fail "$name" "the metrics endpoint never reported a successful poll: $(tail -1 /tmp/contain-metrics.log 2>/dev/null)"
+        return
+    fi
+    rid=$(ctl add --family ipv6 \
+        --match '[{"type":"dst-prefix","addr":"'"$B_IP6"'","prefix_len":128,"offset":96}]' \
+        --action '[{"kind":"traffic-action","sample":true}]' --commit 2>/dev/null |
+        sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+    ctl add --match '[{"type":"dst-port","op":"eq","value":'"$port"'}]' \
+        --action '[{"kind":"traffic-action","sample":true}]' --commit >/dev/null 2>&1
+    installed=$(dump_count)
+    ctl dump >/tmp/s46-dump.txt 2>/dev/null
+    window_lines=$(grep -c '"offset": 96' /tmp/s46-dump.txt 2>/dev/null || true)
+    base=$(contain_counters) || base=""
+    if [ -z "$rid" ] || [ -z "$base" ]; then
+        stop_metrics
+        fail "$name" "the windowed IPv6 rule was rejected (id=${rid:-none}) or the containment series was missing"
+        return
+    fi
+
+    recv_in_netns --bind "$B_IP6" --port "$port" --timeout 3 --expect "$n" >/tmp/s46-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    raw6_send --port "$port" --count "$n" --pps 100 >/tmp/s46-send.log 2>&1
+    if wait "$recv_pid"; then delivered=ok; else delivered=bad; fi
+    triple=$(contain_advance "$n" "$(branch_total "$base")") || triple=""
+    deltas=$(contain_deltas "$base" "$triple") || true
+    matched=$(rule_stat "$rid" 2)
+    sampled=$(rule_stat "$rid" 4)
+
+    # C6 as the population path implements it: the offset is refused, the same
+    # match at offset 0 is accepted, and nothing is installed by the refusal.
+    ctl add --match '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32,"offset":8}]' \
+        --action '[{"kind":"discard"}]' --commit >/tmp/s46-v4-offset.log 2>&1
+    v4_status=$?
+    v4_message=$(cat /tmp/s46-v4-offset.log 2>/dev/null)
+    v4_installed=$(dump_count)
+    v4_ok=$(ctl add --match '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32}]' \
+        --action '[{"kind":"discard"}]' 2>/dev/null |
+        sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+    ctl del "${v4_ok:-0}" >/dev/null 2>&1
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    stop_metrics
+    hint "S46 deltas (capped fallbacks candidates): $deltas; matched=$matched sampled=$sampled"
+
+    reason=""
+    [ "$installed" = 2 ] || reason="$reason installed=$installed-want=2"
+    [ "$window_lines" = 1 ] || reason="$reason windowed-offset-96-in-dump=$window_lines(the-window-did-not-survive-the-round-trip)"
+    [ "$delivered" = ok ] || reason="$reason delivery-gap:$(last_recv /tmp/s46-recv.log)"
+    [ "$matched" = "$n" ] || reason="$reason matched=$matched-want=$n"
+    [ "$sampled" = "$n" ] || reason="$reason sampled=$sampled-want=$n"
+    [ "$(counter_at "$deltas" 2)" = 0 ] || reason="$reason fallbacks=$(counter_at "$deltas" 2)-want=0"
+    [ "$(counter_at "$deltas" 1)" -ge "$n" ] 2>/dev/null || reason="$reason capped=$(counter_at "$deltas" 1)-want-at-least=$n"
+    [ "$(counter_at "$deltas" 3)" = "$(counter_at "$deltas" 1)" ] || reason="$reason candidates=$(counter_at "$deltas" 3)-vs-capped=$(counter_at "$deltas" 1)(the-window-is-not-in-every-v6-candidate-list)"
+    [ "$v4_status" -ne 0 ] || reason="$reason a-v4-prefix-with-offset-8-was-accepted"
+    case "$v4_message" in
+    *"dst-prefix: IPv4 prefixes have no offset"*) ;;
+    *) reason="$reason v4-offset-reason-missing:[$v4_message]" ;;
+    esac
+    [ "$v4_installed" = 2 ] || reason="$reason installed-after-v4-refusal=$v4_installed-want=2"
+    [ -n "$v4_ok" ] || reason="$reason the-offset-0-control-rule-was-rejected"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s47() {
+    name="S47 contain-suffix-overflow"
+    # The always-suffix overflow (2.2 and 4; Phase B obligations in 6): when the
+    # family's always suffix alone passes the 64-candidate cap, every packet of
+    # that family overflows and the shipped tier chain walks it. Three things
+    # are pinned: the fallback counter advances by the offered count and the
+    # candidate total stays at zero (no rule was evaluated by the containment
+    # walk for any of the offered packets), the commit logs the operator
+    # warning, and the tier walk still enforces the table under load. The
+    # capped counter itself is not pinned to zero: an IPv6 stray (MLD, NDP)
+    # takes the capped branch with an empty candidate set because the v6
+    # suffix is empty here (batch r1 measured capped=2 on exactly such strays).
+    #
+    # Every rule below is dst-port-only, so all of them are always-suffix rules
+    # and the suffix alone is 66. The target sits above every filler in the
+    # published order (dst-port 32099 against 32000..32064), so the fallback
+    # walk has to pass 65 non-matching rules before it reaches the one that
+    # drops the traffic: a walk that stopped early, or one over a truncated
+    # table, would deliver the packets instead.
+    port=32099
+    n=2000
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    if ! start_metrics; then
+        fail "$name" "the metrics endpoint never reported a successful poll: $(tail -1 /tmp/contain-metrics.log 2>/dev/null)"
+        return
+    fi
+    warn_before=$(log_count 'the containment always suffix alone exceeds the candidate cap' "$AGENT_LOG")
+
+    i=0
+    staged=0
+    while [ "$i" -lt 65 ]; do
+        filler=$((32000 + i))
+        fid=$(ctl add --match '[{"type":"dst-port","op":"eq","value":'"$filler"'}]' \
+            --action '[{"kind":"discard"}]' 2>/dev/null |
+            sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+        if [ -z "$fid" ]; then
+            break
+        fi
+        staged=$((staged + 1))
+        i=$((i + 1))
+    done
+    id=$(ctl add --match '[{"type":"dst-port","op":"eq","value":'"$port"'}]' \
+        --action '[{"kind":"discard"}]' 2>/dev/null |
+        sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+    ctl commit >/dev/null 2>&1
+    warn_after=$(log_count 'the containment always suffix alone exceeds the candidate cap' "$AGENT_LOG")
+    installed=$(dump_count)
+    base=$(contain_counters) || base=""
+    if [ -z "$id" ] || [ -z "$base" ]; then
+        stop_metrics
+        fail "$name" "the suffix-overflow target rule was rejected (id=${id:-none}) or the containment series was missing"
+        return
+    fi
+
+    recv_in_netns --port "$port" --timeout 4 --expect 0 >/tmp/s47-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port "$port" --count "$n" --pps 4000 >/tmp/s47-send.log 2>&1
+    if wait "$recv_pid"; then delivered=ok; else delivered=bad; fi
+    triple=$(contain_advance "$n" "$(branch_total "$base")") || triple=""
+    deltas=$(contain_deltas "$base" "$triple") || true
+    dropped=$(rule_stat "$id" 5)
+
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    stop_metrics
+    hint "S47 deltas (capped fallbacks candidates): $deltas; dropped=$dropped warned=$((warn_after - warn_before))"
+
+    reason=""
+    [ "$staged" -eq 65 ] || reason="$reason staged-suffix-rules=$staged"
+    [ "$installed" = 66 ] || reason="$reason installed=$installed-want=66"
+    [ "$((warn_after - warn_before))" = 1 ] || reason="$reason operator-warning-count=$((warn_after - warn_before))-want=1"
+    [ "$delivered" = ok ] || reason="$reason overflow-leaked:$(last_recv /tmp/s47-recv.log)"
+    [ "$(counter_at "$deltas" 2)" = "$n" ] || reason="$reason fallbacks=$(counter_at "$deltas" 2)-want=$n"
+    # the capped counter is a floor, not an equality (see the stray note above)
+    [ "$(counter_at "$deltas" 3)" = 0 ] || reason="$reason candidates=$(counter_at "$deltas" 3)-want=0"
+    [ "$dropped" = "$n" ] || reason="$reason dropped=$dropped-want=$n(the-tier-walk-did-not-reach-the-target-under-load)"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+# --- S48-S51: the Phase C obligations (design 7.4). The batch's VRF table puts
+# fs-a in the `default` instance and shares fs-e/fs-g in `blue` (7.2), so these
+# are the only scenarios that address an instance other than `default`, and
+# each one flushes the instance it touched before it returns ---
+
+scenario_s48() {
+    name="S48 vrf-independent-tables"
+    # Design 6.2 and 7.4: the same inner destination is policed differently per
+    # VRF. $B_IP is reached both through fs-a (VRF `default`) and through fs-e
+    # (VRF `blue`), so a rule installed in one instance must not decide the
+    # other one's packets. The dump header (`vrf: <name>`, design 3.4) is
+    # asserted with the isolation, because the counts below are per instance
+    # only if the client asked the instance it printed.
+    #
+    # The port is 7482 and not the design's 7480: S44 already owns 7480.
+    port=7482
+    match='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32}]'
+    action='[{"kind":"discard"}]'
+    # Warm both blue paths before any rule exists, so no measured datagram is
+    # spent on ARP resolution.
+    warm_blue
+    id_default=$(add_rule_vrf default /tmp/s48-default.err "$match" "$action") || {
+        fail "$name" "the agent rejected the discard rule in default: $(cat /tmp/s48-default.err)"
+        return
+    }
+    if [ -z "$id_default" ]; then
+        fail "$name" "the agent returned no rule id for the default instance: $(cat /tmp/s48-default.err)"
+        return
+    fi
+
+    # Default path (fs-a): the rule drops. Blue path (fs-e): that instance
+    # holds no rule, so every datagram arrives.
+    recv_in_netns --bind "$B_IP" --port "$port" --timeout 3 --expect 0 >/tmp/s48-red.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port "$port" --count 20 >/tmp/s48-red-send.log 2>&1
+    if wait "$recv_pid"; then red_blocked=ok; else red_blocked=bad; fi
+
+    recv_in_fsb2 --bind "$B_IP" --port "$port" --timeout 3 --expect 20 >/tmp/s48-blue.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow_blue --port "$port" --count 20 >/tmp/s48-blue-send.log 2>&1
+    if wait "$recv_pid"; then blue_passed=ok; else blue_passed=bad; fi
+
+    ctl --vrf blue dump >/tmp/s48-blue-dump.txt 2>&1
+    ctl --vrf default dump >/tmp/s48-default-dump.txt 2>&1
+    blue_rules=$(grep -c '"rule_id"' /tmp/s48-blue-dump.txt || true)
+    default_rules=$(grep -c '"rule_id"' /tmp/s48-default-dump.txt || true)
+    blue_head=$(sed -n '1s/^vrf: \(.*\)$/\1/p' /tmp/s48-blue-dump.txt)
+    default_head=$(sed -n '1s/^vrf: \(.*\)$/\1/p' /tmp/s48-default-dump.txt)
+
+    # Move the identical rule to blue and assert the reverse: the interface a
+    # packet arrives on, not a rule's presence, decides which instance owns it.
+    ctl --vrf default del "$id_default" >/tmp/s48-del.log 2>&1
+    ctl --vrf default commit >/dev/null 2>&1
+    id_blue=$(add_rule_vrf blue /tmp/s48-blue.err "$match" "$action") || {
+        fail "$name" "the agent rejected the same discard rule in blue: $(cat /tmp/s48-blue.err)"
+        return
+    }
+    if [ -z "$id_blue" ]; then
+        fail "$name" "the agent returned no rule id for the blue instance: $(cat /tmp/s48-blue.err)"
+        return
+    fi
+
+    recv_in_netns --bind "$B_IP" --port "$port" --timeout 3 --expect 20 >/tmp/s48-red-rev.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port "$port" --count 20 >/tmp/s48-red-rev-send.log 2>&1
+    if wait "$recv_pid"; then red_rev_passed=ok; else red_rev_passed=bad; fi
+
+    recv_in_fsb2 --bind "$B_IP" --port "$port" --timeout 3 --expect 0 >/tmp/s48-blue-rev.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow_blue --port "$port" --count 20 >/tmp/s48-blue-rev-send.log 2>&1
+    if wait "$recv_pid"; then blue_rev_blocked=ok; else blue_rev_blocked=bad; fi
+
+    ctl --vrf blue dump >/tmp/s48-blue-rev-dump.txt 2>&1
+    ctl --vrf default dump >/tmp/s48-default-rev-dump.txt 2>&1
+    blue_rules_rev=$(grep -c '"rule_id"' /tmp/s48-blue-rev-dump.txt || true)
+    default_rules_rev=$(grep -c '"rule_id"' /tmp/s48-default-rev-dump.txt || true)
+
+    ctl --vrf blue flush >/dev/null 2>&1
+    ctl --vrf blue commit >/dev/null 2>&1
+    ctl --vrf default flush >/dev/null 2>&1
+    ctl --vrf default commit >/dev/null 2>&1
+
+    reason=""
+    [ "$red_blocked" = ok ] || reason="$reason default-path-leaked:$(last_recv /tmp/s48-red.log)"
+    [ "$blue_passed" = ok ] || reason="$reason blue-path-lost:$(last_recv /tmp/s48-blue.log)"
+    [ "$blue_rules" = 0 ] || reason="$reason blue-dump-rules=$blue_rules-want=0 (the default rule reached blue)"
+    [ "$default_rules" = 1 ] || reason="$reason default-dump-rules=$default_rules-want=1"
+    [ "$blue_head" = blue ] || reason="$reason blue-dump-header=[$(head -1 /tmp/s48-blue-dump.txt 2>/dev/null)]"
+    [ "$default_head" = default ] || reason="$reason default-dump-header=[$(head -1 /tmp/s48-default-dump.txt 2>/dev/null)]"
+    [ "$red_rev_passed" = ok ] || reason="$reason default-path-lost-after-the-move:$(last_recv /tmp/s48-red-rev.log)"
+    [ "$blue_rev_blocked" = ok ] || reason="$reason blue-path-leaked-after-the-move:$(last_recv /tmp/s48-blue-rev.log)"
+    [ "$blue_rules_rev" = 1 ] || reason="$reason blue-dump-rules-after-the-move=$blue_rules_rev-want=1"
+    [ "$default_rules_rev" = 0 ] || reason="$reason default-dump-rules-after-the-move=$default_rules_rev-want=0"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+# `ctl --vrf <name> stats` ends with "contain: capped=<n> fallbacks=<n>
+# candidates=<n>" (design 3.4); this is that trailer as a
+# "<capped> <fallbacks> <candidates>" triple, or nothing when it is absent.
+contain_trailer() {
+    sed -n 's/^contain: capped=\([0-9][0-9]*\) fallbacks=\([0-9][0-9]*\) candidates=\([0-9][0-9]*\)$/\1 \2 \3/p' "$1" | tail -1
+}
+
+scenario_s49() {
+    name="S49 vrf-multi-nic-shared-policy"
+    # Design 7.4 and 1.1: interfaces in one VRF share one policy. fs-e and fs-g
+    # both belong to `blue`, so the single rule below is served by two attach
+    # points and its one slot counts both interfaces' packets: matched==40 with
+    # 20 datagrams per interface is the shared-policy evidence. The default
+    # path over the same /24 is untouched, which is the widening check, and the
+    # per-VRF stats trailer (design 3.4) must report this instance's own
+    # containment counters: one candidate per matched packet, no fallback, and
+    # a capped figure that is only a floor (an IPv6 stray takes that branch
+    # with an empty candidate set).
+    warm_blue
+    match='[{"type":"dst-prefix","addr":"192.168.100.0","prefix_len":24}]'
+    action='[{"kind":"discard"}]'
+    id=$(add_rule_vrf blue /tmp/s49-blue.err "$match" "$action") || {
+        fail "$name" "the agent rejected the discard rule in blue: $(cat /tmp/s49-blue.err)"
+        return
+    }
+    if [ -z "$id" ]; then
+        fail "$name" "the agent returned no rule id for the blue instance: $(cat /tmp/s49-blue.err)"
+        return
+    fi
+    ctl --vrf blue stats >/tmp/s49-stats-before.txt 2>&1
+    contain_before=$(contain_trailer /tmp/s49-stats-before.txt)
+
+    recv_in_netns --bind "$B_IP" --port 7491 --timeout 3 --expect 20 >/tmp/s49-default-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 7491 --count 20 >/tmp/s49-default-send.log 2>&1
+    if wait "$recv_pid"; then default_passed=ok; else default_passed=bad; fi
+
+    recv_in_netns --bind "$B_IP" --port 7492 --timeout 3 --expect 0 >/tmp/s49-blue1-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow_blue --port 7492 --count 20 >/tmp/s49-blue1-send.log 2>&1
+    if wait "$recv_pid"; then blue1_blocked=ok; else blue1_blocked=bad; fi
+
+    recv_in_netns --bind "$B3_IP" --port 7493 --timeout 3 --expect 0 >/tmp/s49-blue2-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow_blue2 --port 7493 --count 20 >/tmp/s49-blue2-send.log 2>&1
+    if wait "$recv_pid"; then blue2_blocked=ok; else blue2_blocked=bad; fi
+
+    ctl --vrf blue stats >/tmp/s49-stats.txt 2>&1
+    ctl --vrf default dump >/tmp/s49-default-dump.txt 2>&1
+    contain_after=$(contain_trailer /tmp/s49-stats.txt)
+    blue_head=$(sed -n '1s/^vrf: \(.*\)$/\1/p' /tmp/s49-stats.txt)
+    blue_rows=$(awk '$1 ~ /^[0-9][0-9]*$/' /tmp/s49-stats.txt | wc -l)
+    matched=$(awk -v id="$id" '$1 == id { print $2; exit }' /tmp/s49-stats.txt)
+    default_rules=$(grep -c '"rule_id"' /tmp/s49-default-dump.txt || true)
+
+    ctl --vrf blue flush >/dev/null 2>&1
+    ctl --vrf blue commit >/dev/null 2>&1
+
+    reason=""
+    [ "$default_passed" = ok ] || reason="$reason default-path-lost:$(last_recv /tmp/s49-default-recv.log)"
+    [ "$blue1_blocked" = ok ] || reason="$reason blue-iface-1-leaked:$(last_recv /tmp/s49-blue1-recv.log)"
+    [ "$blue2_blocked" = ok ] || reason="$reason blue-iface-2-leaked:$(last_recv /tmp/s49-blue2-recv.log)"
+    [ "$blue_rows" = 1 ] || reason="$reason blue-stats-rows=$blue_rows-want=1 (one published rule serves both blue interfaces)"
+    [ "$matched" = 40 ] || reason="$reason blue-matched=${matched:-missing}-want=40 (20 datagrams per blue interface, one shared policy)"
+    [ "$default_rules" = 0 ] || reason="$reason default-dump-rules=$default_rules-want=0"
+    [ "$blue_head" = blue ] || reason="$reason blue-stats-header=[$(head -1 /tmp/s49-stats.txt 2>/dev/null)]"
+    if [ -z "$contain_before" ] || [ -z "$contain_after" ]; then
+        reason="$reason contain-trailer-missing:[$(tail -1 /tmp/s49-stats.txt 2>/dev/null)]"
+    else
+        cand_delta=$(($(counter_at "$contain_after" 3) - $(counter_at "$contain_before" 3)))
+        fallback_delta=$(($(counter_at "$contain_after" 2) - $(counter_at "$contain_before" 2)))
+        capped_delta=$(($(counter_at "$contain_after" 1) - $(counter_at "$contain_before" 1)))
+        [ "$cand_delta" = 40 ] || reason="$reason contain-candidates=$cand_delta-want=40 (one candidate per matched packet)"
+        [ "$fallback_delta" = 0 ] || reason="$reason contain-fallbacks=$fallback_delta-want=0"
+        [ "$capped_delta" -ge 40 ] 2>/dev/null || reason="$reason contain-capped=$capped_delta-want-at-least-40 (the capped counter is a floor)"
+    fi
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+# S50's interfaces live in a private namespace, so the shared agent's namespace
+# and the shared pins are untouched, and the cleanup has two things to remove:
+# that namespace (which takes its fv* interfaces with it) and the private
+# socket and table files. A failed early step therefore never leaves a live
+# interface behind, and removing the namespace also drops any attachment a
+# hung run managed to make.
+S50_NETNS=s50
+S50_SOCK=/tmp/s50.sock
+S50_TABLE=/tmp/s50-vrf.json
+S50_STATUS=/tmp/s50-status.log
+s50_cleanup() {
+    "$IP" netns del "$S50_NETNS" 2>/dev/null
+    rm -f "$S50_SOCK" "$S50_TABLE"
+}
+
+scenario_s50() {
+    name="S50 vrf-cap-attach-failure"
+    # Design 5.1-5.3 and 7.5: nine distinct VRFs exceed the ceiling of 8, and
+    # the check runs before the first load, so a refused start must attach
+    # nothing. That all-or-nothing property is what the kernel shows: no fv*
+    # interface carries an XDP program. The scenario is self-contained (it
+    # creates its interfaces, runs a private agent and cleans up on every
+    # path), and it costs no verifier time because the refusal precedes the
+    # loads.
+    s50_netns=$S50_NETNS
+    s50_sock=$S50_SOCK
+    s50_table=$S50_TABLE
+    "$IP" netns add "$s50_netns" 2>/tmp/s50-netns.log || {
+        fail "$name" "cannot create the private namespace: $(cat /tmp/s50-netns.log)"
+        return
+    }
+    # Five veth pairs = ten interfaces fv0..fv9, all in the private namespace;
+    # fv0..fv8 are the nine attach ifaces and fv9 is only the last peer.
+    i=0
+    while [ "$i" -lt 5 ]; do
+        lo=$((2 * i))
+        hi=$((2 * i + 1))
+        if ! "$IP" netns exec "$s50_netns" "$IP" link add "fv$lo" type veth peer name "fv$hi"; then
+            s50_cleanup
+            fail "$name" "cannot create the fv$lo/fv$hi pair"
+            return
+        fi
+        if ! "$IP" netns exec "$s50_netns" "$IP" link set "fv$lo" up ||
+            ! "$IP" netns exec "$s50_netns" "$IP" link set "fv$hi" up; then
+            s50_cleanup
+            fail "$name" "cannot bring the fv$lo/fv$hi pair up"
+            return
+        fi
+        i=$((i + 1))
+    done
+    cat >"$s50_table" <<'EOF'
+{
+  "ifaces": [
+    {"iface": "fv0", "vrf": "fv0"},
+    {"iface": "fv1", "vrf": "fv1"},
+    {"iface": "fv2", "vrf": "fv2"},
+    {"iface": "fv3", "vrf": "fv3"},
+    {"iface": "fv4", "vrf": "fv4"},
+    {"iface": "fv5", "vrf": "fv5"},
+    {"iface": "fv6", "vrf": "fv6"},
+    {"iface": "fv7", "vrf": "fv7"},
+    {"iface": "fv8", "vrf": "fv8"}
+  ],
+  "rds": []
+}
+EOF
+    if [ ! -s "$s50_table" ]; then
+        s50_cleanup
+        fail "$name" "cannot write the nine-VRF table"
+        return
+    fi
+
+    # The exit status is written by the wrapping subshell into a file, and that
+    # file is the authority: `wait` is only here to reap, because a shell that
+    # reports the status of an already-collected job on a second call would
+    # turn a legitimate exit 0 into a failure code and hide the very bug this
+    # scenario exists to catch.
+    : >"$S50_STATUS"
+    (
+        "$IP" netns exec "$s50_netns" "$AGENT" \
+            --iface fv0 --iface fv1 --iface fv2 --iface fv3 --iface fv4 \
+            --iface fv5 --iface fv6 --iface fv7 --iface fv8 \
+            --vrf-table "$s50_table" --xdp-mode native --socket "$s50_sock" \
+            >/tmp/s50-agent.log 2>&1
+        printf '%s\n' "$?" >"$S50_STATUS"
+    ) &
+    s50_pid=$!
+    exited=no
+    tries=0
+    while [ "$tries" -lt 20 ]; do
+        if [ -s "$S50_STATUS" ]; then
+            exited=yes
+            break
+        fi
+        tries=$((tries + 1))
+        sleep 1
+    done
+    wait "$s50_pid" 2>/dev/null
+    status=$(sed -n '1p' "$S50_STATUS" 2>/dev/null)
+    ceiling=$(grep -c 'exceeds the ceiling of 8 VRFs per agent' /tmp/s50-agent.log 2>/dev/null || true)
+    socket_seen=no
+    [ -e "$s50_sock" ] && socket_seen=yes
+    # The all-or-nothing evidence, read while the interfaces still exist: an
+    # attachment survives the attaching process, so a refused start that
+    # reached the attach phase would leave "prog/xdp" on some fv* link. The
+    # count of interfaces the check could actually see is asserted too, so a
+    # link query that failed for all ten cannot read as "no attachment".
+    xdp_ifaces=""
+    fv_seen=0
+    i=0
+    while [ "$i" -lt 10 ]; do
+        show=$("$IP" netns exec "$s50_netns" "$IP" -d link show dev "fv$i" 2>/dev/null)
+        if [ -n "$show" ]; then
+            fv_seen=$((fv_seen + 1))
+            if printf '%s\n' "$show" | grep -q 'prog/xdp'; then
+                xdp_ifaces="$xdp_ifaces fv$i"
+            fi
+        fi
+        i=$((i + 1))
+    done
+    s50_cleanup
+    if $IP netns list 2>/dev/null | grep -q "^$s50_netns"; then leftover_netns=yes; else leftover_netns=no; fi
+
+    reason=""
+    [ "$exited" = yes ] || reason="$reason agent-still-running-after-20s-pid=$s50_pid"
+    case "$status" in
+    '' | 0) reason="$reason exit-status=${status:-missing}-want-non-zero" ;;
+    esac
+    [ "${ceiling:-0}" -ge 1 ] 2>/dev/null || reason="$reason ceiling-refusal-not-logged:[$(tail -1 /tmp/s50-agent.log 2>/dev/null)]"
+    [ "$socket_seen" = no ] || reason="$reason control-socket-created-by-a-refused-start"
+    [ "$fv_seen" = 10 ] || reason="$reason fv-interfaces-visible=$fv_seen-want=10 (the all-or-nothing check saw nothing)"
+    [ -z "$xdp_ifaces" ] || reason="$reason xdp-attached-on:$xdp_ifaces (a refused start must attach nothing)"
+    [ "$leftover_netns" = no ] || reason="$reason cleanup-left-the-$s50_netns-namespace"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s51() {
+    name="S51 per-cpu-two-cpu-aggregate"
+    # Design 7.4 and the per-CPU bucket model: TOKENS is a PerCpuArray keyed by
+    # (rule slot, CPU) (crates/flowspec-common/src/rate.rs), so N CPUs see N
+    # buckets and the aggregate admission is N times the configured rate. The
+    # rule is a packet rate of 100 pps, which bursts at max(per_sec,
+    # MIN_PACKET_BURST) = 100 packets and refills continuously at 100 pps
+    # (crates/flowspec-ebpf/src/engine.rs:364). Over the 300-packet, 1.5 s offer
+    # at 200 pps one bucket admits its 100-packet burst plus the refill during
+    # the ~1 s it takes to drain it (~250, band [200,300]), and two buckets
+    # admit about twice as much (band [450,560]). The invariant asserted is the
+    # ratio, not the constant: the point is that the second CPU got its own
+    # bucket. The senders are pinned with --cpu the way S41 is, because the
+    # ingress hook runs on the CPU that transmits into the veth.
+    port=7500
+    n=300
+    pps=200
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    # Warm the path before the rule exists, so the phase-A burst is not spent
+    # on ARP resolution.
+    send_flow --port 7495 --count 5 --pps 50 >/dev/null 2>&1
+    match='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"ip-protocol","op":"eq","value":17}]'
+    action='[{"kind":"rate-limit-packets","pps":100.0}]'
+    id=$(add_rule_vrf default /tmp/s51-default.err "$match" "$action") || {
+        fail "$name" "the agent rejected the policer rule: $(cat /tmp/s51-default.err)"
+        return
+    }
+    if [ -z "$id" ]; then
+        fail "$name" "the agent returned no rule id: $(cat /tmp/s51-default.err)"
+        return
+    fi
+
+    # Phase A: one sending CPU, so one bucket decides the whole offer.
+    recv_in_netns --bind "$B_IP" --port "$port" --timeout 2 >/tmp/s51-a-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --cpu 0 --port "$port" --count "$n" --pps "$pps" >/tmp/s51-a-send.log 2>&1
+    wait "$recv_pid"
+    received_a=$(sed -n 's/^RECV count=\([0-9][0-9]*\) .*/\1/p' /tmp/s51-a-recv.log)
+
+    # Let the drained bucket refill to its burst (100 pps against a 100-packet
+    # burst), so phase B measures the second bucket and not a carried-over
+    # deficit. The phase-A receiver's own 2 s idle window already covers it.
+    sleep 1
+
+    # Phase B: the same offer from two pinned CPUs at once, so two buckets.
+    recv_in_netns --bind "$B_IP" --port "$port" --timeout 2 >/tmp/s51-b-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --cpu 0 --port "$port" --count "$n" --pps "$pps" >/tmp/s51-b0-send.log 2>&1 &
+    send0=$!
+    send_flow --cpu 1 --port "$port" --count "$n" --pps "$pps" >/tmp/s51-b1-send.log 2>&1 &
+    send1=$!
+    wait "$send0"
+    wait "$send1"
+    wait "$recv_pid"
+    received_b=$(sed -n 's/^RECV count=\([0-9][0-9]*\) .*/\1/p' /tmp/s51-b-recv.log)
+
+    ctl del "$id" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    reason=""
+    if [ -z "$received_a" ] || [ "$received_a" -lt 200 ] || [ "$received_a" -gt 300 ]; then
+        reason="$reason phase-a-received=${received_a:-missing}-want-in[200,300]-$(last_recv /tmp/s51-a-recv.log)-send=[$(tail -1 /tmp/s51-a-send.log 2>/dev/null)]"
+    fi
+    if [ -z "$received_b" ] || [ "$received_b" -lt 450 ] || [ "$received_b" -gt 560 ]; then
+        reason="$reason phase-b-received=${received_b:-missing}-want-in[450,560]-$(last_recv /tmp/s51-b-recv.log)-sends=[$(tail -1 /tmp/s51-b0-send.log 2>/dev/null)][$(tail -1 /tmp/s51-b1-send.log 2>/dev/null)]"
+    fi
+    if [ -n "$received_a" ] && [ -n "$received_b" ]; then
+        [ "$((received_b * 10))" -ge "$((received_a * 16))" ] ||
+            reason="$reason aggregate-ratio=$received_b/$received_a-want-at-least-1.6 (the second CPU did not get its own bucket)"
+    fi
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s52() {
+    name="S52 same-walk-dscp-match"
+    # 78c117e (the 0.6.0 same-walk DSCP visibility): a dscp-match component
+    # evaluated after a marking action in the same walk compares against the
+    # marked value - what the packet will carry - instead of the parse-time
+    # TOS. The reach depends on the traffic-action terminal bit (RFC 8955
+    # §7.3, Figure 5): T set evaluates the subsequent Flow Specifications, T
+    # unset stops at this rule - so the mark rule pairs its mark with
+    # {"kind":"traffic-action","terminal":true}, which is the mechanism the
+    # RFC's interfering-marks paragraph names for more than one Flow Spec
+    # matching one flow. All three rules share the one containing bucket, so
+    # the order is the §5.1 component comparison: the mark rule's lower-typed
+    # ip-protocol component (type 3 against the dscp rules' type 11) puts it
+    # first. The discriminator is the eq-0 rule: under the retired
+    # parse-time semantics it matched the unmarked packet (Dropped =
+    # offered), under the marked semantics its Dropped counter stays flat.
+    # The receiver's tos_first pins the end-of-walk write (DSCP 46 -> 0xb8)
+    # the match agrees with.
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    match='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":7510},{"type":"ip-protocol","op":"eq","value":17}]'
+    id_mark=$(add_rule "$match" '[{"kind":"mark","dscp":46},{"kind":"traffic-action","terminal":true}]') || id_mark=""
+    id_hit=$(add_rule '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":7510},{"type":"dscp","op":"eq","value":46}]' '[{"kind":"traffic-action","sample":true}]') || id_hit=""
+    id_ctl=$(add_rule '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":7510},{"type":"dscp","op":"eq","value":0}]' '[{"kind":"discard"}]') || id_ctl=""
+    if [ -z "$id_mark" ] || [ -z "$id_hit" ] || [ -z "$id_ctl" ]; then
+        fail "$name" "the agent rejected a rule (mark=${id_mark:-none} hit=${id_hit:-none} ctl=${id_ctl:-none})"
+        return
+    fi
+    recv_in_netns --port 7510 --timeout 4 --expect 20 >/tmp/s52-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 7510 --count 20 --pps 100 >/tmp/s52-send.log 2>&1
+    if wait "$recv_pid"; then delivered=ok; else delivered=bad; fi
+    marked=$(rule_stat "$id_mark" 6)
+    mark_matched=$(rule_stat "$id_mark" 2)
+    hit=$(rule_stat "$id_hit" 4)
+    hit_matched=$(rule_stat "$id_hit" 2)
+    ctl_dropped=$(rule_stat "$id_ctl" 5)
+    ctl_matched=$(rule_stat "$id_ctl" 2)
+    tos=$(sed -n 's/^RECV count=[0-9][0-9]* tos_first=\(0x[0-9a-f][0-9a-f]\) .*/\1/p' /tmp/s52-recv.log)
+    ctl dump >/tmp/s52-dump.txt 2>/dev/null
+    hint "S52 counters: mark(matched=$mark_matched marked=$marked) hit(matched=$hit_matched sampled=$hit) ctl(matched=$ctl_matched dropped=$ctl_dropped) tos=$tos"
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    reason=""
+    [ "$delivered" = ok ] || reason="$reason leaked:$(last_recv /tmp/s52-recv.log)"
+    [ "$marked" = 20 ] || reason="$reason marked=$marked-want=20"
+    [ "$hit" = 20 ] || reason="$reason same-walk-hit=$hit-want=20 (the dscp rule did not see the mark collected earlier in the walk; mark.matched=$mark_matched hit.matched=$hit_matched ctl.matched=$ctl_matched ctl.dropped=$ctl_dropped dump=$(tr '\n' ' ' </tmp/s52-dump.txt | head -c 400))"
+    [ "$ctl_dropped" = 0 ] || reason="$reason eq0-dropped=$ctl_dropped-want=0 (the eq-0 rule matched the parse-time TOS: the retired semantics)"
+    [ "$tos" = "0xb8" ] || reason="$reason tos_first=$tos-want=0xb8"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
     fi
 }

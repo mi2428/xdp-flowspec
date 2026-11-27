@@ -110,10 +110,25 @@ fn dump_prints_the_agent_response_and_exits_zero() {
     let output = agent.run(&["dump"]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let printed = stdout(&output);
-    assert!(printed.starts_with("active: true\n["), "{printed}");
+    assert!(
+        printed.starts_with("vrf: default\nactive: true\n["),
+        "{printed}"
+    );
     assert!(printed.contains("\"rule_id\": 1"), "{printed}");
     assert_eq!(stderr(&output), "");
     assert_eq!(agent.finish(), vec![r#"{"op":"dump"}"#.to_owned() + "\n"]);
+}
+
+#[test]
+fn a_vrf_scoped_dump_addresses_that_instance_and_labels_the_reply() {
+    let agent = FakeAgent::start(&[r#"{"ok":true,"rules":[],"active":true}"#]);
+    let output = agent.run(&["--vrf", "blue", "dump"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "vrf: blue\nactive: true\n[]\n");
+    assert_eq!(
+        agent.finish(),
+        vec![r#"{"op":"dump","vrf":"blue"}"#.to_owned() + "\n"]
+    );
 }
 
 #[test]
