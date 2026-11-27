@@ -421,6 +421,29 @@ fn group_end(comp: &FsComponent) -> bool {
     comp.op & OP_END != 0
 }
 
+/// The index just past the component group that starts at `start`: the run of
+/// slots sharing that component's type.
+///
+/// A pair group ends at the slot carrying `OP_END`; a prefix component is its
+/// own one-slot group, because its `op` octet is the IPv6 offset and never an
+/// operator, so its group also ends where the next slot's type changes.
+/// Advancing past the type change is what keeps the comparison going: the
+/// advance that ignored it stopped the ordering at a leading prefix and made
+/// every pair of rules sharing a prefix compare equal, so their evaluation
+/// order fell back to insertion order instead of RFC 8955 §5.1.
+fn group_after(entry: &FsRuleEntry, start: usize) -> usize {
+    let count = entry.component_count as usize;
+    let typ = entry.components[start].typ;
+    let mut next = start + 1;
+    while next < count
+        && !group_end(&entry.components[next - 1])
+        && entry.components[next].typ == typ
+    {
+        next += 1;
+    }
+    next
+}
+
 fn compare_entry_components(a: &FsRuleEntry, b: &FsRuleEntry) -> Ordering {
     let mut i = 0usize;
     let mut j = 0usize;
@@ -446,18 +469,8 @@ fn compare_entry_components(a: &FsRuleEntry, b: &FsRuleEntry) -> Ordering {
                 if ord != Ordering::Equal {
                     return ord;
                 }
-                while i < a.component_count as usize {
-                    i += 1;
-                    if group_end(&a.components[i - 1]) {
-                        break;
-                    }
-                }
-                while j < b.component_count as usize {
-                    j += 1;
-                    if group_end(&b.components[j - 1]) {
-                        break;
-                    }
-                }
+                i = group_after(a, i);
+                j = group_after(b, j);
             }
             (true, false) => return Ordering::Less,
             (false, true) => return Ordering::Greater,
@@ -653,6 +666,45 @@ mod tests {
             local: 42,
         });
         assert_eq!(FsActionSpec::from_action(&r).redirect_id, 42);
+    }
+
+    #[test]
+    fn a_leading_prefix_does_not_hide_the_rest_of_the_rule() {
+        let mut prefix_only = Flowspec::empty(Family::Ipv4);
+        prefix_only
+            .push(ComponentSpec::prefix(
+                T_DST_PREFIX,
+                PrefixSpec {
+                    len: 24,
+                    offset: 0,
+                    pattern: [10, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                    pattern_len: 3,
+                },
+            ))
+            .unwrap();
+        let with_port = |port: u64| {
+            let mut fs = prefix_only;
+            fs.push(ComponentSpec::pairs(T_DST_PORT, &[Pair::numeric(OP_EQ, port).end()]).unwrap())
+                .unwrap();
+            fs
+        };
+        let low = with_port(80);
+        let high = with_port(443);
+        let entry_low = rule_from_flowspec(&low, &[]).unwrap();
+        let entry_high = rule_from_flowspec(&high, &[]).unwrap();
+        assert_eq!(
+            rule_precedence(&entry_low, &entry_high),
+            Ordering::Less,
+            "the lower port has higher precedence"
+        );
+        assert_eq!(
+            rule_precedence(&entry_low, &entry_high),
+            cmp_precedence(&low, &high)
+        );
+        assert_eq!(
+            rule_precedence(&entry_high, &entry_low),
+            cmp_precedence(&high, &low)
+        );
     }
 
     // Entry-level precedence agrees with the semantic-level comparison.
