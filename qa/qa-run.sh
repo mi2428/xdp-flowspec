@@ -197,18 +197,6 @@ finish() {
     poweroff -f
 }
 
-# The guest ELF identity is a hard gate: run it after the pass/fail/finish
-# helpers exist (an earlier placement made the fail branch a silent no-op in
-# busybox ash) and fail on both a missing md5sum and a missing ELF, so an
-# unverifiable identity can never print an all-green QA_RESULT.
-md5=$(md5sum /app/flowspec-ebpf 2>/dev/null | cut -d' ' -f1)
-if command -v md5sum >/dev/null 2>&1 && [ -n "$md5" ]; then
-    echo "FLOWSPEC_ELF_MD5: $md5"
-else
-    fail "agent" "the guest ELF identity is unavailable (md5sum or /app/flowspec-ebpf missing)"
-    finish
-fi
-
 here=${0%/*}
 [ "$here" = "$0" ] && here=.
 # shellcheck source-path=SCRIPTDIR
@@ -246,6 +234,18 @@ if ! start_agent; then
     finish
 fi
 hint "agent: $SOCK ready"
+
+# The identity of the object the agent embedded is the gate: the agent logs it
+# at startup and this line carries that value onto the serial, which is where
+# qa/vm.sh reads it. Hashing a file shipped in the initramfs used to stand in
+# for it and stayed green over an embedded copy nobody had rebuilt.
+md5=$(sed -n 's/.*FLOWSPEC_ELF_MD5: \([0-9a-f]\{32\}\).*/\1/p' "$AGENT_LOG" 2>/dev/null | tail -1)
+if [ -n "$md5" ]; then
+    echo "FLOWSPEC_ELF_MD5: $md5"
+else
+    fail "agent" "the agent never logged the identity of the ELF it loads: $(tail -2 "$AGENT_LOG" 2>/dev/null)"
+    finish
+fi
 
 scenario_s3
 scenario_s4
