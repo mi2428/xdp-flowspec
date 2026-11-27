@@ -274,6 +274,10 @@ scenario_s23
 scenario_s24
 scenario_s24b
 scenario_s24c
+scenario_s24d
+scenario_s24e
+scenario_s24f
+scenario_s24g
 scenario_s25
 scenario_s26
 scenario_s27

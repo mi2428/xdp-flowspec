@@ -9,10 +9,12 @@ use anyhow::{anyhow, bail, Context, Result};
 use clap::Parser;
 use flowspec_qa::{
     build_encap_ipv4_udp_frame, build_ipv4_icmp_packet, build_ipv4_tcp_packet,
-    build_ipv4_udp_fragments, build_ipv4_udp_packet, build_ipv6_udp_packet,
+    build_ipv4_udp_fragments, build_ipv4_udp_packet, build_ipv6_tail_fragment,
+    build_ipv6_udp_fragments, build_ipv6_udp_packet, build_ipv6_udp_packet_chain,
     build_ipv6_udp_packet_ext, icmp_type_after_ipv4, packet_interval, reached_expect, tos_text,
-    verdict, Cli, Command, ForgeSendArgs, FragSendArgs, IcmpRecvArgs, IcmpSendArgs, Raw6SendArgs,
-    RawSendArgs, RecvArgs, SendArgs, TcpSendArgs, FRAG_ID_BASE, RAW_NOP_OPTIONS, RAW_SOURCE_PORT,
+    verdict, Cli, Command, ForgeSendArgs, FragMode, FragSendArgs, IcmpRecvArgs, IcmpSendArgs,
+    Raw6SendArgs, RawSendArgs, RecvArgs, SendArgs, TcpSendArgs, FRAG6_ID_BASE, FRAG_ID_BASE,
+    RAW_NOP_OPTIONS, RAW_SOURCE_PORT,
 };
 
 use crate::udp::{Datagram, IcmpReceiver, L2Socket, RawSocket, Receiver};
@@ -177,13 +179,17 @@ fn tcp_send(args: &TcpSendArgs) -> Result<()> {
 }
 
 fn frag_send(args: &FragSendArgs) -> Result<()> {
+    let interval = packet_interval(args.pps).map_err(|err| anyhow!(err))?;
     let (src, dst) = match (args.bind, args.dst) {
         (IpAddr::V4(src), IpAddr::V4(dst)) => (src, dst),
-        _ => bail!("frag-send requires IPv4 source and destination addresses"),
+        (IpAddr::V6(src), IpAddr::V6(dst)) => return frag6_send(src, dst, args, interval),
+        _ => bail!("frag-send requires a source and a destination of the same family"),
     };
-    let interval = packet_interval(args.pps).map_err(|err| anyhow!(err))?;
     let payload = vec![PAYLOAD_BYTE; 32];
     let socket = RawSocket::ipv4_hdrincl()?;
+    if args.mode != FragMode::Pair {
+        bail!("frag-send --mode tail is IPv6 only");
+    }
     paced(args.count, interval, |index| {
         let (first, second) = build_ipv4_udp_fragments(
             src,
@@ -209,6 +215,57 @@ fn frag_send(args: &FragSendArgs) -> Result<()> {
     Ok(())
 }
 
+fn frag6_send(
+    src: std::net::Ipv6Addr,
+    dst: std::net::Ipv6Addr,
+    args: &FragSendArgs,
+    interval: Duration,
+) -> Result<()> {
+    let payload = vec![PAYLOAD_BYTE; 32];
+    let socket = RawSocket::ipv6_hdrincl()?;
+    let mut sent = 0u64;
+    paced(args.count, interval, |index| {
+        let identification = FRAG6_ID_BASE.wrapping_add(index as u32);
+        match args.mode {
+            FragMode::Pair => {
+                let (first, second) = build_ipv6_udp_fragments(
+                    src,
+                    dst,
+                    RAW_SOURCE_PORT,
+                    args.port,
+                    identification,
+                    &payload,
+                )
+                .map_err(|err| anyhow!(err))
+                .with_context(|| format!("building IPv6 fragment pair {index}"))?;
+                socket
+                    .send_to6(&first, dst)
+                    .with_context(|| format!("sending IPv6 fragment 1 of pair {index} to {dst}"))?;
+                sent += 1;
+                socket
+                    .send_to6(&second, dst)
+                    .with_context(|| format!("sending IPv6 fragment 2 of pair {index} to {dst}"))?;
+                sent += 1;
+                Ok(())
+            }
+            FragMode::Tail => {
+                let tail =
+                    build_ipv6_tail_fragment(src, dst, args.inner_next, identification, &payload);
+                socket
+                    .send_to6(&tail, dst)
+                    .with_context(|| format!("sending IPv6 non-first fragment {index} to {dst}"))?;
+                sent += 1;
+                Ok(())
+            }
+        }
+    })?;
+    println!(
+        "FRAGSEND6 count={} fragments={sent} mode={:?} inner_next={} dst={dst} sport={} dport={}",
+        args.count, args.mode, args.inner_next, RAW_SOURCE_PORT, args.port
+    );
+    Ok(())
+}
+
 fn raw6_send(args: &Raw6SendArgs) -> Result<()> {
     let (src, dst) = match (args.bind, args.dst) {
         (IpAddr::V6(src), IpAddr::V6(dst)) => (src, dst),
@@ -216,24 +273,26 @@ fn raw6_send(args: &Raw6SendArgs) -> Result<()> {
     };
     let interval = packet_interval(args.pps).map_err(|err| anyhow!(err))?;
     let payload = vec![PAYLOAD_BYTE; 24];
-    let packet = if args.ext_hdr {
-        build_ipv6_udp_packet_ext(
+    let packet = match (args.ext_hdr, args.dst_chain) {
+        (_, Some(chain)) => {
+            build_ipv6_udp_packet_chain(src, dst, RAW_SOURCE_PORT, args.port, chain, &payload)
+        }
+        (true, None) => build_ipv6_udp_packet_ext(
             src,
             dst,
             RAW_SOURCE_PORT,
             args.port,
             args.flow_label,
             &payload,
-        )
-    } else {
-        build_ipv6_udp_packet(
+        ),
+        (false, None) => build_ipv6_udp_packet(
             src,
             dst,
             RAW_SOURCE_PORT,
             args.port,
             args.flow_label,
             &payload,
-        )
+        ),
     }
     .map_err(|err| anyhow!(err))?;
     let socket = RawSocket::ipv6_hdrincl()?;
@@ -243,8 +302,14 @@ fn raw6_send(args: &Raw6SendArgs) -> Result<()> {
             .with_context(|| format!("sending raw IPv6 datagram {index} to {dst}"))
     })?;
     println!(
-        "RAW6SEND count={} dst={dst} sport={} dport={} flow_label=0x{:05x} ext_hdr={}",
-        args.count, RAW_SOURCE_PORT, args.port, args.flow_label, args.ext_hdr
+        "RAW6SEND count={} dst={dst} sport={} dport={} flow_label=0x{:05x} ext_hdr={} dst_chain={}",
+        args.count,
+        RAW_SOURCE_PORT,
+        args.port,
+        args.flow_label,
+        args.ext_hdr,
+        args.dst_chain
+            .map_or("none".to_owned(), |chain| chain.to_string())
     );
     Ok(())
 }

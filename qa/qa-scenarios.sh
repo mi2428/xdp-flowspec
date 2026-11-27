@@ -18,6 +18,9 @@ icmp_send() { "$QA" icmp-send --dst "$B_IP" --bind "$A_IP" "$@"; }
 icmp_recv_local() { "$QA" icmp-recv "$@"; }
 tcp_send() { "$QA" tcp-send --dst "$B_IP" --bind "$A_IP" "$@"; }
 frag_send() { "$QA" frag-send --dst "$B_IP" --bind "$A_IP" "$@"; }
+# IPv6 fragment pairs, and with --mode tail the lone non-first fragment: the
+# shapes the type-3 attribution direction is decided on (0.7.0 dp F1).
+frag6_send() { "$QA" frag-send --dst "$B_IP6" --bind "$A_IP6" "$@"; }
 raw6_send() { "$QA" raw6-send --dst "$B_IP6" --bind "$A_IP6" "$@"; }
 # Hand-built L2 frames (QinQ / MPLS / PPPoE): the QA initramfs ships no
 # 8021q/MPLS/PPPoE kernel module, so the parser's encapsulation coverage is
@@ -48,6 +51,16 @@ add_rule_vrf() {
     err=$2
     out=$(ctl --vrf "$vrf" add --match "$3" --action "$4" --commit 2>&1) || {
         printf '%s\n' "$out" >"$err"
+        return 1
+    }
+    printf '%s\n' "$out" | sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p'
+}
+
+# One IPv6 rule through `ctl add --family ipv6`: the same contract as
+# add_rule (the rule id on stdout, non-zero on rejection).
+add_rule6() {
+    out=$(ctl add --match "$1" --action "$2" --family ipv6 --commit 2>&1) || {
+        printf '%s\n' "$out" >&2
         return 1
     }
     printf '%s\n' "$out" | sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p'
@@ -1125,6 +1138,142 @@ scenario_s24c() {
     reason=""
     [ "$drop" = ok ] || reason="$reason ext-hdr-leaked:$(last_recv /tmp/s24c-drop.log)"
     [ "$pass2" = ok ] || reason="$reason after-del-lost:$(last_recv /tmp/s24c-pass.log)"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s24d() {
+    name="S24d v6-frag-protocol-scoped"
+    # 0.7.0 dp F1: the Fragment header is identical in every fragment (RFC 8200
+    # §4.5), so a non-first fragment decodes the datagram's protocol even though
+    # the transport header itself is absent. A rule naming TCP must therefore
+    # leave a UDP datagram's fragments alone; the pre-0.7.0 parser cleared
+    # proto_ok for every non-first fragment, the skipped type-3 group counted as
+    # satisfied, and the TCP rule dropped them.
+    id=$(add_rule6 '[{"type":"dst-prefix","addr":"'"$B_IP6"'","prefix_len":128},{"type":"ip-protocol","op":"eq","value":6}]' '[{"kind":"discard"}]') || id=""
+    if [ -z "$id" ]; then
+        fail "$name" "the agent rejected the v6 protocol-scoped rule"
+        return
+    fi
+    recv_in_netns --bind "$B_IP6" --port 7365 --timeout 4 --expect 20 >/tmp/s24d-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    frag6_send --port 7365 --count 20 --pps 100 >/tmp/s24d-send.log 2>&1
+    if wait "$recv_pid"; then delivered=ok; else delivered=bad; fi
+    dropped=$(rule_stat "$id" 5)
+    ctl del "$id" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    reason=""
+    [ "$delivered" = ok ] || reason="$reason udp-fragments-policed-by-a-tcp-rule:$(last_recv /tmp/s24d-recv.log)"
+    case "$dropped" in
+    '' | 0) ;;
+    *) reason="$reason dropped=$dropped-want=0" ;;
+    esac
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s24e() {
+    name="S24e v6-frag-same-protocol"
+    # The other half of S24d: a rule naming the datagram's own protocol (UDP)
+    # still matches BOTH fragments, so the fix is not bought by clearing the
+    # protocol of non-first fragments. Two fragments per pair, 20 pairs, so the
+    # rule's Dropped must reach 40 and the reassembled datagrams must be gone.
+    id=$(add_rule6 '[{"type":"dst-prefix","addr":"'"$B_IP6"'","prefix_len":128},{"type":"ip-protocol","op":"eq","value":17}]' '[{"kind":"discard"}]') || id=""
+    if [ -z "$id" ]; then
+        fail "$name" "the agent rejected the v6 UDP fragment rule"
+        return
+    fi
+    recv_in_netns --bind "$B_IP6" --port 7366 --timeout 3 --expect 0 >/tmp/s24e-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    frag6_send --port 7366 --count 20 --pps 100 >/tmp/s24e-send.log 2>&1
+    if wait "$recv_pid"; then leaked=ok; else leaked=bad; fi
+    dropped=$(rule_stat "$id" 5)
+    ctl del "$id" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    reason=""
+    [ "$leaked" = ok ] || reason="$reason udp-fragments-leaked:$(last_recv /tmp/s24e-recv.log)"
+    [ "$dropped" = 40 ] || reason="$reason dropped=$dropped-want=40 (both fragments of each pair must match the UDP rule)"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s24f() {
+    name="S24f v6-frag-tail-protocol-unknown"
+    # A non-first fragment whose Fragment header names destination options (60)
+    # cannot decode its protocol: the header it names lives in the first
+    # fragment alone. RFC 8956 §7 leaves the type-3 component unenforced for
+    # such a packet, so the group is satisfied and the prefix decides - the tail
+    # fragment IS policed by a rule naming TCP. The sample rule with the same
+    # match proves the walk saw the packet, so a zero Dropped cannot pass for
+    # "the frame never arrived".
+    match='[{"type":"dst-prefix","addr":"'"$B_IP6"'","prefix_len":128},{"type":"ip-protocol","op":"eq","value":6}]'
+    id_seen=$(add_rule6 "$match" '[{"kind":"traffic-action","sample":true}]') || id_seen=""
+    id_drop=$(add_rule6 "$match" '[{"kind":"discard"}]') || id_drop=""
+    if [ -z "$id_seen" ] || [ -z "$id_drop" ]; then
+        fail "$name" "the agent rejected the tail-fragment pair (seen=${id_seen:-none} drop=${id_drop:-none})"
+        return
+    fi
+    frag6_send --port 7367 --count 20 --pps 100 --mode tail --inner-next 60 >/tmp/s24f-send.log 2>&1
+    sampled=$(rule_stat "$id_seen" 4)
+    dropped=$(rule_stat "$id_drop" 5)
+    ctl del "$id_seen" >/dev/null 2>&1
+    ctl del "$id_drop" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    reason=""
+    [ "$sampled" = 20 ] || reason="$reason sampled=$sampled-want=20 (the tail fragment must reach the walk: $(cat /tmp/s24f-send.log 2>/dev/null | tail -1))"
+    [ "$dropped" = 20 ] || reason="$reason dropped=$dropped-want=20 (the unattributable type-3 group must stay satisfied)"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s24g() {
+    name="S24g v6-ext-chain-budget"
+    # Five destination-options headers are a legal chain (RFC 8200 §4.3/§4.6)
+    # but one past the data plane's four-header walk budget: the protocol cannot
+    # be attributed, the type-3 group is satisfied (RFC 8956 §7), and a rule
+    # naming TCP polices the UDP datagram behind the chain. The control is the
+    # same datagram after the rule is removed - the chain is deliverable, so the
+    # drop above is the rule's decision, not the receiver's judgement.
+    id=$(add_rule6 '[{"type":"dst-prefix","addr":"'"$B_IP6"'","prefix_len":128},{"type":"ip-protocol","op":"eq","value":6}]' '[{"kind":"discard"}]') || id=""
+    if [ -z "$id" ]; then
+        fail "$name" "the agent rejected the extension-chain rule"
+        return
+    fi
+    recv_in_netns --bind "$B_IP6" --port 7368 --timeout 3 --expect 0 >/tmp/s24g-drop.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    raw6_send --port 7368 --count 20 --pps 100 --dst-chain 5 >/tmp/s24g-send.log 2>&1
+    if wait "$recv_pid"; then drop=ok; else drop=bad; fi
+    dropped=$(rule_stat "$id" 5)
+    ctl del "$id" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    recv_in_netns --bind "$B_IP6" --port 7368 --timeout 4 --expect 20 >/tmp/s24g-pass.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    raw6_send --port 7368 --count 20 --pps 100 --dst-chain 5 >/dev/null 2>&1
+    if wait "$recv_pid"; then pass2=ok; else pass2=bad; fi
+
+    reason=""
+    [ "$drop" = ok ] || reason="$reason over-budget-chain-leaked:$(last_recv /tmp/s24g-drop.log)"
+    [ "$dropped" = 20 ] || reason="$reason dropped=$dropped-want=20 (the unattributable type-3 group must stay satisfied)"
+    [ "$pass2" = ok ] || reason="$reason chain-not-deliverable-after-del:$(last_recv /tmp/s24g-pass.log)"
     if [ -z "$reason" ]; then
         pass "$name"
     else
@@ -3572,3 +3721,4 @@ scenario_s52() {
         fail "$name" "$reason"
     fi
 }
+
