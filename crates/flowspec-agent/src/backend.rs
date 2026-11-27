@@ -9,8 +9,8 @@ use flowspec_common::fib::{
     MAP_REDIR, MAP_RULES0, MAP_RULES1, MAP_STATS, MAP_TOKENS, MAX_RULES,
 };
 
-use crate::contain::{stale_keys, ContainPlan, FamilyPlan, PrefixKey};
-use crate::store::{FibBackend, SlotMove};
+use crate::contain::{stale_keys, warn_suffix_overflow, ContainPlan, FamilyPlan, PrefixKey};
+use crate::store::{validate_pinned, FibBackend, SlotMove};
 
 /// `Pod` is a foreign trait, so map values need a local wrapper around the
 /// shared `FsRuleEntry` layout.
@@ -66,21 +66,11 @@ impl AyaFib {
 
 impl FibBackend for AyaFib {
     fn active_index(&mut self) -> Result<u32> {
-        let map = self
-            .bpf
-            .map_mut(MAP_ACTIVE)
-            .ok_or_else(|| anyhow!("the eBPF object has no {MAP_ACTIVE} map"))?;
-        let active: Array<_, u32> =
-            Array::try_from(map).with_context(|| format!("{MAP_ACTIVE} is not a u32 array"))?;
-        active.get(&0, 0).context("reading ACTIVE")
+        active_index(&mut self.bpf)
     }
 
     fn write_rules(&mut self, buffer: u32, entries: &[FsRuleEntry]) -> Result<()> {
-        let name = match buffer {
-            0 => MAP_RULES0,
-            1 => MAP_RULES1,
-            other => return Err(anyhow!("no rule buffer {other}")),
-        };
+        let name = rule_buffer_name(buffer)?;
         let map = self
             .bpf
             .map_mut(name)
@@ -136,22 +126,7 @@ impl FibBackend for AyaFib {
     }
 
     fn write_containment(&mut self, buffer: u32, plan: &ContainPlan) -> Result<()> {
-        sync_trie::<[u8; 4]>(
-            &mut self.bpf,
-            paired_name(buffer, MAP_LPM4A, MAP_LPM4B),
-            &plan.v4,
-        )?;
-        sync_trie::<[u8; 16]>(
-            &mut self.bpf,
-            paired_name(buffer, MAP_LPM6A, MAP_LPM6B),
-            &plan.v6,
-        )?;
-        write_buckets(
-            &mut self.bpf,
-            paired_name(buffer, MAP_BUCKETSA, MAP_BUCKETSB),
-            &plan.bucket_rows(),
-        )?;
-        write_contain_cfg(&mut self.bpf, buffer, plan.cfg())
+        publish_containment(&mut self.bpf, buffer, plan)
     }
 
     fn read_contain_stats(&mut self) -> Result<[u64; CONTAIN_STATS_ROWS as usize]> {
@@ -354,6 +329,171 @@ impl AyaFib {
 
 fn stats_stride() -> Result<u32> {
     u32::try_from(StatsKind::COUNT).context("stats kind count exceeds u32")
+}
+
+/// The rule set a previous process published into the pinned maps, read back at
+/// startup before anything attaches (see [`reconcile_pinned`]).
+pub(crate) struct PinnedImage {
+    /// The ACTIVE buffer's entries, in published (slot) order.
+    pub(crate) entries: Vec<FsRuleEntry>,
+    /// Every REDIR entry the maps hold: redirect id -> egress ifindex.
+    pub(crate) redirects: Vec<(u32, u32)>,
+}
+
+/// Read the pinned rule set back and rebuild both buffers' containment tables
+/// from their own slots.
+///
+/// A release that adds maps to the pin set hands the next restart a rule table
+/// full of published rules and the new maps created empty. The containment maps
+/// joined the set in 0.6.0, so an in-place 0.5.0 upgrade reopens the six
+/// rule-table pins and creates `LPM4A/B`, `LPM6A/B`, `BUCKETSA/B` and
+/// `CONTAIN_CFG` fresh: `CONTAIN_CFG[active]` is all zeros, every trie is empty,
+/// `plan_chain` plans no candidate, and every packet passes while the rule
+/// table still holds the policy and the agent reports itself up.
+///
+/// The tables are a pure function of the published entries
+/// ([`ContainPlan::from_slots`], the same derivation a commit runs), so the
+/// reconcile re-derives them from the read-back instead of trusting a memory of
+/// the previous process. The ACTIVE buffer is what the walk reads the instant an
+/// interface attaches, so it is rebuilt strictly: a buffer that cannot be read
+/// back, or that holds entries this agent could not have written, is an error
+/// and the caller refuses to start. When its tables already are the ones its
+/// slots imply — an ordinary 0.6.0 restart — the writes are idempotent, because
+/// the plan carries the same buckets and boundaries the previous commit derived.
+///
+/// The retired buffer is rebuilt leniently. Nothing serves it until a commit
+/// rewrites it wholesale under its grace window, and a commit interrupted
+/// between removing a retired redirect id and rewriting the buffer leaves an
+/// entry that still names the removed id: refusing over that state would take a
+/// correctly enforcing data plane down.
+pub(crate) fn reconcile_pinned(bpf: &mut Ebpf) -> Result<PinnedImage> {
+    let active = active_index(bpf)?;
+    let retired = match active {
+        0 => 1,
+        _ => 0,
+    };
+    let redirects = read_redirects(bpf)?;
+    let entries = read_rules(bpf, active)?;
+    validate_pinned(&entries, &redirects)
+        .with_context(|| format!("the pinned {} buffer", rules_name(active)))?;
+
+    let plan = ContainPlan::from_slots(&entries);
+    publish_containment(bpf, active, &plan).with_context(|| {
+        format!(
+            "rebuilding the containment tables of {}",
+            rules_name(active)
+        )
+    })?;
+    warn_suffix_overflow(&plan);
+
+    match read_rules(bpf, retired) {
+        Ok(retired_entries) => {
+            let retired_plan = ContainPlan::from_slots(&retired_entries);
+            if let Err(err) = publish_containment(bpf, retired, &retired_plan) {
+                tracing::warn!(
+                    %err,
+                    buffer = rules_name(retired),
+                    "cannot rebuild the retired generation's containment tables; the next commit overwrites them"
+                );
+            }
+        }
+        Err(err) => tracing::warn!(
+            %err,
+            buffer = rules_name(retired),
+            "cannot read the retired rule buffer; the next commit overwrites it"
+        ),
+    }
+    Ok(PinnedImage { entries, redirects })
+}
+
+/// The rule buffer `ACTIVE` names: the generation the walk reads.
+fn active_index(bpf: &mut Ebpf) -> Result<u32> {
+    let map = bpf
+        .map_mut(MAP_ACTIVE)
+        .ok_or_else(|| anyhow!("the eBPF object has no {MAP_ACTIVE} map"))?;
+    let active: Array<_, u32> =
+        Array::try_from(map).with_context(|| format!("{MAP_ACTIVE} is not a u32 array"))?;
+    active.get(&0, 0).context("reading ACTIVE")
+}
+
+fn rule_buffer_name(buffer: u32) -> Result<&'static str> {
+    match buffer {
+        0 => Ok(MAP_RULES0),
+        1 => Ok(MAP_RULES1),
+        other => Err(anyhow!("no rule buffer {other}")),
+    }
+}
+
+/// The map name of `buffer`, for error messages that name what was read.
+fn rules_name(buffer: u32) -> &'static str {
+    if buffer == 0 {
+        MAP_RULES0
+    } else {
+        MAP_RULES1
+    }
+}
+
+/// One rule buffer's published entries: the contiguous run of enabled slots a
+/// commit writes from slot 0, its tail cleared to [`FsRuleEntry::EMPTY`].
+///
+/// The read stops at the first disabled slot. A run that continues past one is
+/// not a set this agent writes, and [`validate_pinned`] cannot see it from here;
+/// the store's rehydrate would then take a shorter set than the buffer holds,
+/// which is why a commit's write path is the only writer of these maps.
+fn read_rules(bpf: &mut Ebpf, buffer: u32) -> Result<Vec<FsRuleEntry>> {
+    let name = rule_buffer_name(buffer)?;
+    let map = bpf
+        .map_mut(name)
+        .ok_or_else(|| anyhow!("the eBPF object has no {name} map"))?;
+    let rules: Array<_, MapRuleEntry> =
+        Array::try_from(map).with_context(|| format!("{name} does not hold FsRuleEntry values"))?;
+    let mut entries = Vec::new();
+    for slot in 0..MAX_RULES {
+        let slot = u32::try_from(slot).context("rule slot index exceeds u32")?;
+        let entry = rules
+            .get(&slot, 0)
+            .with_context(|| format!("reading {name}[{slot}]"))?
+            .0;
+        if entry.enabled == 0 {
+            break;
+        }
+        entries.push(entry);
+    }
+    Ok(entries)
+}
+
+/// Every REDIR entry the map holds: the id a rule's redirect action names and
+/// the egress ifindex a commit programmed for it.
+fn read_redirects(bpf: &mut Ebpf) -> Result<Vec<(u32, u32)>> {
+    let map = bpf
+        .map_mut(MAP_REDIR)
+        .ok_or_else(|| anyhow!("the eBPF object has no {MAP_REDIR} map"))?;
+    let redir: HashMap<_, u32, u32> =
+        HashMap::try_from(map).with_context(|| format!("{MAP_REDIR} is not a u32 hash map"))?;
+    let mut entries = Vec::new();
+    for key in redir.keys() {
+        let id = key.with_context(|| format!("reading a {MAP_REDIR} key"))?;
+        let ifindex = redir
+            .get(&id, 0)
+            .with_context(|| format!("reading {MAP_REDIR}[{id}]"))?;
+        entries.push((id, ifindex));
+    }
+    entries.sort_unstable();
+    Ok(entries)
+}
+
+/// Write one generation's containment tables: the tries, the bucket rows and
+/// the boundaries row. Shared by the commit and the startup reconcile so both
+/// publish a generation the same way.
+fn publish_containment(bpf: &mut Ebpf, buffer: u32, plan: &ContainPlan) -> Result<()> {
+    sync_trie::<[u8; 4]>(bpf, paired_name(buffer, MAP_LPM4A, MAP_LPM4B), &plan.v4)?;
+    sync_trie::<[u8; 16]>(bpf, paired_name(buffer, MAP_LPM6A, MAP_LPM6B), &plan.v6)?;
+    write_buckets(
+        bpf,
+        paired_name(buffer, MAP_BUCKETSA, MAP_BUCKETSB),
+        &plan.bucket_rows(),
+    )?;
+    write_contain_cfg(bpf, buffer, plan.cfg())
 }
 
 fn paired_name(buffer: u32, first: &'static str, second: &'static str) -> &'static str {

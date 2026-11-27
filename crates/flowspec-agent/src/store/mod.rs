@@ -33,17 +33,17 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use flowspec_common::fib::{
-    FsRuleEntry, StatsKind, CONTAIN_ROW_CANDIDATES, CONTAIN_ROW_CAPPED, CONTAIN_ROW_FALLBACKS,
-    CONTAIN_STATS_ROWS, MAX_CONTAIN_CANDIDATES, MAX_RULES,
+    FsRuleEntry, StatsKind, ACTION_REDIRECT, CONTAIN_ROW_CANDIDATES, CONTAIN_ROW_CAPPED,
+    CONTAIN_ROW_FALLBACKS, CONTAIN_STATS_ROWS, MAP_REDIR, MAX_ACTIONS, MAX_RULES,
 };
 use flowspec_common::proto::{ContainStatsJson, DumpedRule, RuleStatsJson};
-use flowspec_common::wire::Rd;
+use flowspec_common::wire::{Rd, MAX_COMPONENTS};
 
 #[cfg(test)]
 use flowspec_common::proto::RuleJson;
 
-use crate::contain::{publish_order, ContainPlan, SlotKey};
-use crate::convert::{family_name, invalid, InvalidRule, PreparedRule};
+use crate::contain::{publish_order, warn_suffix_overflow, ContainPlan, SlotKey};
+use crate::convert::{invalid, InvalidRule, PreparedRule};
 
 #[cfg(test)]
 use crate::convert::prepare_rule;
@@ -214,6 +214,39 @@ impl From<anyhow::Error> for StoreError {
     }
 }
 
+/// Why the startup reconcile refused the rule set the pinned maps hold: the
+/// maps do not carry what a commit of this agent writes, so the store cannot
+/// prove that the walk it is about to attach sees those rules.
+///
+/// A refusal is deliberate: the alternative is an agent that reports itself up
+/// while the data plane polices nothing, which is the failure an in-place
+/// upgrade over a partially pinned map set used to produce.
+#[derive(Debug)]
+pub(crate) enum ReconcileError {
+    /// A published slot that is not a rule entry this agent wrote.
+    Corrupt { slot: usize, what: &'static str },
+    /// A redirect action whose id the REDIR map does not hold: the data plane
+    /// would redirect that traffic nowhere.
+    UnresolvedRedirect { slot: usize, redirect_id: u32 },
+}
+
+impl fmt::Display for ReconcileError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Corrupt { slot, what } => write!(
+                formatter,
+                "the published rule in slot {slot} is not an entry this agent writes: {what}"
+            ),
+            Self::UnresolvedRedirect { slot, redirect_id } => write!(
+                formatter,
+                "the published rule in slot {slot} redirects to id {redirect_id}, which the {MAP_REDIR} map does not hold"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ReconcileError {}
+
 /// One stats reply: the per-rule rows, the data plane's no-match row, and the
 /// containment walk's routing counters.
 pub(crate) struct StatsSnapshot {
@@ -317,6 +350,98 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
             committed: false,
             next_id: 1,
         }
+    }
+
+    /// Take the rule set a previous process published, and the pinned maps
+    /// still serve, as this process's staged and published set.
+    ///
+    /// The startup reconcile has already rebuilt the containment walk from
+    /// these same entries (see `backend::reconcile_pinned`), so the adopted
+    /// image is the one the data plane serves: `dump` lists it, `del <id>`
+    /// resolves against it, and the next commit publishes it again together
+    /// with whatever the operator staged, instead of replacing it with a
+    /// one-rule set.
+    ///
+    /// The maps carry no rule id and no route distinguisher (an
+    /// [`FsRuleEntry`] has neither, and the RD is userspace-only state), so a
+    /// rehydrated rule cannot get its original id back: ids are handed out in
+    /// published slot order — which is also the slot its counters live in —
+    /// and `next_id` continues after them. A SAFI-134 rule is kept, because it
+    /// is enforcing, but its RD is gone, so `dump` shows it unframed and a
+    /// withdraw cannot name it by RD.
+    ///
+    /// A redirect action keeps the ifindex the `REDIR` map holds, which is the
+    /// pair the data plane was already redirecting to, rather than re-resolving
+    /// through the route-target table at the next commit: a restart must not
+    /// move live traffic because the table file changed while the agent was
+    /// down.
+    ///
+    /// An empty published run (a restart over pins that hold nothing) leaves
+    /// the store exactly as a fresh one: there is no set to rehydrate and no
+    /// commit to report.
+    pub(crate) fn adopt_pinned(
+        &mut self,
+        entries: &[FsRuleEntry],
+        redirects: &[(u32, u32)],
+    ) -> Result<usize, ReconcileError> {
+        debug_assert!(
+            self.staged.is_empty() && self.active.is_empty(),
+            "the pinned image is adopted at startup, before any rule is staged"
+        );
+        validate_pinned(entries, redirects)?;
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let mut adopted: Vec<StagedRule> = Vec::with_capacity(entries.len());
+        let mut union: Vec<(u32, u32)> = Vec::new();
+        let mut next_id = 1u32;
+        for entry in entries {
+            let mut resolved: Vec<(u32, u32)> = Vec::new();
+            for action in &entry.actions[..usize::from(entry.action_count)] {
+                if action.kind != ACTION_REDIRECT
+                    || resolved.iter().any(|(id, _)| *id == action.redirect_id)
+                {
+                    continue;
+                }
+                // validate_pinned resolved every redirect id against the same
+                // table, so a miss here is a contract violation, not operator
+                // input.
+                let ifindex = redirects
+                    .iter()
+                    .find(|(id, _)| *id == action.redirect_id)
+                    .map(|(_, ifindex)| *ifindex)
+                    .expect("validate_pinned resolved every redirect id");
+                resolved.push((action.redirect_id, ifindex));
+            }
+            union.extend(resolved.iter().copied());
+            adopted.push(StagedRule {
+                id: next_id,
+                entry: *entry,
+                rd: None,
+                redirects: resolved,
+                pending_redirects: Vec::new(),
+            });
+            // the published run is at most MAX_RULES long, so this cannot
+            // overflow (MAX_RULES = 16384)
+            next_id += 1;
+        }
+        union.sort_unstable();
+        union.dedup();
+        let rules = adopted.len();
+        self.staged = adopted.clone();
+        self.active = adopted;
+        self.active_redirects = union;
+        self.committed = true;
+        self.next_id = next_id;
+        self.pending_redirect_removals.clear();
+        self.undo.clear();
+        self.undo_generation += 1;
+        tracing::warn!(
+            rules,
+            redirects = self.active_redirects.len(),
+            "reconciled the pinned rule set: the maps carry no rule ids or route distinguishers, so ids follow the published slot order and a rehydrated SAFI-134 rule keeps enforcing without its RD"
+        );
+        Ok(rules)
     }
 
     /// Own the operator's route-target table at `path`, seeded with the
@@ -559,14 +684,7 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
         // removes the keys this plan no longer names before it inserts (C2).
         let plan = ContainPlan::from_slots(&entries);
         self.backend.write_containment(buffer, &plan)?;
-        if let Some((family, candidates)) = plan.suffix_overflow() {
-            tracing::warn!(
-                family = family_name(family),
-                candidates,
-                cap = MAX_CONTAIN_CANDIDATES,
-                "the containment always suffix alone exceeds the candidate cap: every packet of this family takes the full tier walk until the set shrinks"
-            );
-        }
+        warn_suffix_overflow(&plan);
         // The new slot's counters and bucket must be the rule's own the
         // instant a packet can first match there, so the rows move before
         // the flip. A packet counted during the swap still lands in the old
@@ -756,6 +874,64 @@ fn same_redirects(
 
 #[cfg(test)]
 mod tests;
+
+/// Check that `entries` is the rule set a commit writes: one contiguous run of
+/// enabled slots, each a rule whose family and counts the data plane can read,
+/// with every redirect action resolved by `redirects`.
+///
+/// The startup reconcile publishes containment tables derived from these
+/// entries and then makes them the store's image, so a single entry this agent
+/// could not have written means the maps are not a state the process can
+/// serve: the caller refuses to start instead of attaching a walk that plans
+/// slots nobody validated.
+pub(crate) fn validate_pinned(
+    entries: &[FsRuleEntry],
+    redirects: &[(u32, u32)],
+) -> Result<(), ReconcileError> {
+    if entries.len() > MAX_RULES {
+        return Err(ReconcileError::Corrupt {
+            slot: MAX_RULES,
+            what: "the published run is longer than the rule table",
+        });
+    }
+    for (slot, entry) in entries.iter().enumerate() {
+        if entry.enabled == 0 {
+            return Err(ReconcileError::Corrupt {
+                slot,
+                what: "a disabled slot inside the published run",
+            });
+        }
+        if entry.family > 1 {
+            return Err(ReconcileError::Corrupt {
+                slot,
+                what: "the family byte is neither IPv4 nor IPv6",
+            });
+        }
+        if usize::from(entry.component_count) > MAX_COMPONENTS {
+            return Err(ReconcileError::Corrupt {
+                slot,
+                what: "the component count exceeds the entry's slots",
+            });
+        }
+        if usize::from(entry.action_count) > MAX_ACTIONS {
+            return Err(ReconcileError::Corrupt {
+                slot,
+                what: "the action count exceeds the entry's slots",
+            });
+        }
+        for action in &entry.actions[..usize::from(entry.action_count)] {
+            if action.kind == ACTION_REDIRECT
+                && !redirects.iter().any(|(id, _)| *id == action.redirect_id)
+            {
+                return Err(ReconcileError::UnresolvedRedirect {
+                    slot,
+                    redirect_id: action.redirect_id,
+                });
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Union of the published rules' redirect resolutions, one entry per id.
 /// Two published rules that resolve the same id to different egress

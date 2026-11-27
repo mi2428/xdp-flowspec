@@ -23,6 +23,8 @@ use flowspec_common::fib::{
 };
 use flowspec_common::wire::{Family, T_DST_PREFIX};
 
+use crate::convert::family_name;
+
 /// Publication order: family-major, then the RFC 8955 §5.1 precedence, then the
 /// rule id.
 ///
@@ -177,6 +179,24 @@ impl ContainPlan {
             .into_iter()
             .flat_map(|(_, plan)| plan.buckets.iter().map(|bucket| bucket.row))
             .collect()
+    }
+}
+
+/// Warn when a family's always suffix alone overflows the candidate cap: every
+/// packet of that family then takes the shipped tier chain, which is a
+/// deployment signal rather than an unsoundness, and the set is still enforced.
+///
+/// Both publishing paths report it the same way: a commit, and the startup
+/// reconcile that rebuilds the tables a restart (or an upgrade from a release
+/// without them) left empty.
+pub(crate) fn warn_suffix_overflow(plan: &ContainPlan) {
+    if let Some((family, candidates)) = plan.suffix_overflow() {
+        tracing::warn!(
+            family = family_name(family),
+            candidates,
+            cap = MAX_CONTAIN_CANDIDATES,
+            "the containment always suffix alone exceeds the candidate cap: every packet of this family takes the full tier walk until the set shrinks"
+        );
     }
 }
 

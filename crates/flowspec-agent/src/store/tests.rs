@@ -905,3 +905,180 @@ async fn a_published_commit_retires_its_rollback_point() {
     assert_eq!(store.dump().0.len(), 1);
     assert_eq!(store.commit().await.unwrap(), 1, "and stays published");
 }
+
+/// The entries a previous process published. The rule buffers hold only the
+/// entry, so a restart's read-back is exactly what the conversion produced.
+fn published_entries(rules: &[RuleJson]) -> Vec<FsRuleEntry> {
+    rules
+        .iter()
+        .map(|rule| prepare_rule(rule).unwrap().entry)
+        .collect()
+}
+
+#[tokio::test]
+async fn adopt_pinned_makes_the_published_set_the_staged_and_live_one() {
+    // A restart over reused pins: the maps serve these entries and the store
+    // has just been constructed empty. Adoption hands ids out in published
+    // slot order, so dump names the live set and del resolves against it
+    // instead of answering unknown_rule.
+    let mut store = store();
+    let entries = published_entries(&[
+        prefix_rule("192.0.2.0", 24, 25),
+        prefix_rule("198.51.100.0", 24, 443),
+    ]);
+
+    assert_eq!(store.adopt_pinned(&entries, &[]).unwrap(), 2);
+
+    let (rules, active) = store.dump();
+    assert!(
+        active,
+        "the adopted set is what the maps serve, so dump reports it live"
+    );
+    assert_eq!(
+        rules.iter().map(|rule| rule.rule_id).collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    assert_eq!(
+        staged_ids(&store),
+        vec![1, 2],
+        "the adopted set is staged, so the next commit republishes it"
+    );
+    assert_eq!(
+        store.next_id, 3,
+        "a new rule continues after the adopted ids"
+    );
+    assert_eq!(store.active.len(), 2);
+    assert_eq!(store.active_redirects, Vec::new());
+}
+
+#[tokio::test]
+async fn a_commit_after_a_pinned_restart_publishes_the_adopted_set_plus_the_new_rule() {
+    // The dangerous half of the restart contract: before the reconcile the new
+    // process staged nothing, so the first post-restart add published a
+    // one-rule set and the pinned policy vanished from the data plane.
+    let mut store = store();
+    let entries = published_entries(&[prefix_rule("192.0.2.0", 24, 25)]);
+    store.adopt_pinned(&entries, &[]).unwrap();
+
+    let added = store.add_rule(&prefix_rule("203.0.113.0", 24, 80)).unwrap();
+    assert_eq!(added, 2);
+    assert_eq!(store.commit().await.unwrap(), 2);
+
+    let mut published: Vec<u32> = store.dump().0.iter().map(|rule| rule.rule_id).collect();
+    published.sort_unstable();
+    assert_eq!(
+        published,
+        vec![1, 2],
+        "the emergency add must not drop the reconciled set"
+    );
+    let buffer = usize::try_from(store.backend.active).expect("a buffer index");
+    assert_eq!(store.backend.buffers[buffer].len(), 2);
+}
+
+#[tokio::test]
+async fn del_rule_resolves_against_the_adopted_ids() {
+    let mut store = store();
+    let entries = published_entries(&[
+        prefix_rule("192.0.2.0", 24, 25),
+        prefix_rule("198.51.100.0", 24, 443),
+    ]);
+    store.adopt_pinned(&entries, &[]).unwrap();
+
+    store.del_rule(1).unwrap();
+    assert_eq!(staged_ids(&store), vec![2]);
+    assert_eq!(
+        store.active.len(),
+        2,
+        "the published set is untouched until the commit"
+    );
+
+    assert_eq!(store.commit().await.unwrap(), 1);
+    assert_eq!(
+        store
+            .dump()
+            .0
+            .iter()
+            .map(|rule| rule.rule_id)
+            .collect::<Vec<_>>(),
+        vec![2]
+    );
+}
+
+#[tokio::test]
+async fn adopt_pinned_resolves_a_redirect_action_from_the_redir_image() {
+    // The entry carries the redirect id; the ifindex lives only in the REDIR
+    // map. A rehydrated rule that forgot this pair would program nothing at
+    // its next commit and redirect its traffic nowhere.
+    let mut store = store();
+    let entries = published_entries(&[redirect_rule("198.51.100.0", 24, 443, 42, 9)]);
+
+    assert_eq!(store.adopt_pinned(&entries, &[(42, 9)]).unwrap(), 1);
+    let (rules, _) = store.dump();
+    let action = &rules[0].rule.actions[0];
+    assert_eq!(action.kind, "redirect");
+    assert_eq!(action.redirect_id, Some(42));
+    assert_eq!(action.ifindex, Some(9));
+
+    assert_eq!(store.commit().await.unwrap(), 1);
+    assert_eq!(store.backend.redirects, vec![(42, 9)]);
+    assert_eq!(store.active_redirects, vec![(42, 9)]);
+}
+
+#[tokio::test]
+async fn adopt_pinned_refuses_an_entry_this_agent_did_not_write() {
+    let mut store = store();
+    let mut entries = published_entries(&[prefix_rule("192.0.2.0", 24, 25)]);
+    entries[0].family = 7;
+
+    let err = store.adopt_pinned(&entries, &[]).unwrap_err();
+    assert!(
+        format!("{err}").contains("neither IPv4 nor IPv6"),
+        "unexpected refusal: {err}"
+    );
+    assert!(store.staged.is_empty() && store.active.is_empty());
+    assert!(
+        !store.dump().1,
+        "a refused image must not report a published set"
+    );
+    assert_eq!(store.next_id, 1, "a refusal leaves the id space untouched");
+
+    // a run that stops and starts again is not what a commit writes either:
+    // the read-back would silently take a shorter set than the buffer holds
+    entries[0].family = 0;
+    entries[0].enabled = 0;
+    let err = store.adopt_pinned(&entries, &[]).unwrap_err();
+    assert!(
+        format!("{err}").contains("disabled slot inside the published run"),
+        "unexpected refusal: {err}"
+    );
+}
+
+#[tokio::test]
+async fn adopt_pinned_refuses_a_redirect_the_redir_map_does_not_hold() {
+    let mut store = store();
+    let entries = published_entries(&[redirect_rule("198.51.100.0", 24, 443, 42, 9)]);
+
+    let err = store.adopt_pinned(&entries, &[(7, 3)]).unwrap_err();
+    assert!(
+        format!("{err}").contains("does not hold"),
+        "unexpected refusal: {err}"
+    );
+    assert!(store.active.is_empty());
+}
+
+#[tokio::test]
+async fn an_empty_published_run_leaves_the_store_fresh() {
+    // Pins that hold no rule (a crash before the first commit) must not turn
+    // into "a commit happened": dump stays inactive and ids still start at 1,
+    // which is exactly what a fresh boot does.
+    let mut store = store();
+
+    assert_eq!(store.adopt_pinned(&[], &[(42, 9)]).unwrap(), 0);
+    assert!(!store.dump().1);
+    assert_eq!(store.next_id, 1);
+    assert_eq!(
+        store.add_rule(&prefix_rule("192.0.2.0", 24, 25)).unwrap(),
+        1
+    );
+    assert_eq!(store.commit().await.unwrap(), 1);
+}
