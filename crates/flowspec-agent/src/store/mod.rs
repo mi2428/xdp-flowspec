@@ -663,7 +663,7 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
     }
 
     pub(crate) async fn commit(&mut self) -> Result<CommitOutcome, StoreError> {
-        self.refresh_redirect_table();
+        self.refresh_redirect_table().await;
         self.wait_out_grace().await?;
 
         let active = self.backend.active_index()?;
@@ -852,16 +852,34 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
     /// keeps the previous table in effect: taking the data plane's redirect
     /// resolution down because of a bad edit would turn every later commit
     /// into a skipped-rule log stream, and the warning names the file to fix.
-    fn refresh_redirect_table(&mut self) {
+    ///
+    /// The read runs on the blocking pool: it is a `std::fs` read of a path an
+    /// operator points at an arbitrary mount, and `commit` holds this instance's
+    /// `tokio::Mutex` (0.7.0 control F8). A stalled mount therefore parks one
+    /// blocking thread instead of a tokio worker, so the other instances keep
+    /// answering while this one's commit waits.
+    async fn refresh_redirect_table(&mut self) {
         let Some(path) = self.redirect_path.clone() else {
             return;
         };
-        match RedirectTable::load(&path) {
-            Ok(table) => self.redirect_table = table,
-            Err(err) => tracing::warn!(
+        let loaded = tokio::task::spawn_blocking({
+            let path = path.clone();
+            move || RedirectTable::load(&path)
+        })
+        .await;
+        match loaded {
+            Ok(Ok(table)) => self.redirect_table = table,
+            Ok(Err(err)) => tracing::warn!(
                 %err,
                 path = %path.display(),
                 "keeping the previous redirect table; fix the file for the next commit"
+            ),
+            // The blocking task panicked; the table file is still the previous
+            // one, which is the same outcome as a failed parse.
+            Err(err) => tracing::warn!(
+                %err,
+                path = %path.display(),
+                "the redirect table read did not complete; keeping the previous table"
             ),
         }
     }
