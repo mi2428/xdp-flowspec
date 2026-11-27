@@ -52,7 +52,7 @@ The programs are never recompiled or reloaded while rules change; on commit, the
 | `flowspec-agent` | Tokio daemon: embeds the eBPF ELF, attaches XDP (ingress) and TC (egress), serves newline-delimited JSON over a unix socket, and publishes rule sets with atomic double-buffer swaps. |
 | `flowspecctl` | CLI client for the agent's control socket. |
 | `flowspec-gobgp` | GoBGP v4 gRPC integration: `flowspec-gobgpd` reconciles the agent's rule set from gobgpd's FlowSpec table; `flowspec-gobgp-inject` pushes a FlowSpec route into gobgpd. |
-| `flowspec-qa` | Traffic generator and receiver used by the QA VM: paced UDP plus raw senders for optioned IPv4, ICMP, TCP flags, fragment pairs, full IPv6 datagrams, and forged QinQ/MPLS/PPPoE Ethernet frames. |
+| `flowspec-qa` | Traffic generator and receiver used by the QA VM: paced UDP plus raw senders for optioned IPv4, ICMP, TCP flags, fragment pairs, full IPv6 datagrams, and forged QinQ/MPLS/PPPoE Ethernet frames. The `send` and `forge-send` subcommands accept `--cpu N` to pin the sending thread, which the per-CPU policer scenarios use so a scheduler hop does not swap the bucket under test. |
 | `flowspec-metrics` | Prometheus exporter: polls the agent's control socket and serves the data plane counters as text. |
 
 ## Build
