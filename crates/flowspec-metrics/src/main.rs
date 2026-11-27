@@ -7,8 +7,17 @@
 //! inventory names. Scrapes serve the latest snapshot, so a slow or dead agent
 //! never blocks a scrape — the body just goes stale next to
 //! `flowspec_agent_up 0`.
+//!
+//! The inventory is re-read every poll, like the agent re-reads it: a staged
+//! migration that adds a VRF to the table reaches the exporter without a
+//! restart, and an instance the agent answers `unknown_vrf` for is reported as
+//! not provided rather than as an outage (the agent has not attached it yet).
+//! The other direction is a warn per poll: an instance the agent serves but the
+//! inventory does not list exports nothing, so the gap is visible in the
+//! journal instead of only in a dashboard that never saw the series.
 
-use std::path::PathBuf;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -17,7 +26,9 @@ use clap::Parser;
 use flowspec_common::proto::{Request, Response};
 use flowspec_common::vrf::{VrfTable, DEFAULT_VRF};
 use flowspec_ctl::client;
-use flowspec_metrics::{http_response, render, request_line, VrfStats};
+use flowspec_metrics::{
+    http_response, render, render_unsatisfied, request_line, VrfState, VrfStats,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -25,15 +36,18 @@ use tokio::net::{TcpListener, TcpStream};
 struct VrfView {
     vrf: String,
     stats: Option<Response>,
-    up: bool,
+    state: VrfState,
 }
 
 /// What the poll loop knows about the agent across polls.
 #[derive(Default)]
 struct AgentView {
     vrfs: Vec<VrfView>,
-    /// When the current period of every instance being reachable began.
+    /// When the current period of every served instance being reachable began.
     up_since: Option<Instant>,
+    /// The gobgpd adapter's unenforced set as of the last read of its state
+    /// file: one entry per advertised rule the adapter could not install.
+    unsatisfied: Vec<flowspec_metrics::UnsatisfiedRule>,
 }
 
 #[derive(Debug, Parser)]
@@ -53,6 +67,14 @@ struct Args {
     /// names the instances to poll. Absent means the single `default` VRF.
     #[arg(long, value_name = "PATH")]
     vrf_table: Option<PathBuf>,
+    /// The gobgpd adapter's unenforced-rule state file, served as
+    /// `flowspec_unsatisfied_rules` and `flowspec_unsatisfied{reason=...}`.
+    #[arg(
+        long,
+        value_name = "PATH",
+        default_value = "/run/flowspec/unsatisfied.json"
+    )]
+    unsatisfied_state: PathBuf,
     /// Seconds between polls of the agent's stats.
     #[arg(long, default_value_t = 10)]
     poll_secs: u64,
@@ -67,7 +89,12 @@ async fn main() -> Result<()> {
         )
         .with_target(false)
         .init();
-    let args = Args::parse();
+    let mut args = Args::parse();
+    // The packaged unit passes the inventory path through the environment, so
+    // an out-of-band FLOWSPEC_OPTS that names a second flag cannot swallow it.
+    if args.vrf_table.is_none() {
+        args.vrf_table = env_path("FLOWSPEC_VRF_TABLE");
+    }
     let vrfs = vrf_inventory(args.vrf_table.as_deref())?;
 
     let listener = TcpListener::bind(&args.listen)
@@ -86,14 +113,17 @@ async fn main() -> Result<()> {
             .map(|vrf| VrfView {
                 vrf: vrf.clone(),
                 stats: None,
-                up: false,
+                state: VrfState::Down,
             })
             .collect(),
         up_since: None,
+        unsatisfied: Vec::new(),
     }));
     let poll = poll_loop(
         Arc::clone(&state),
         args.socket,
+        args.vrf_table,
+        args.unsatisfied_state,
         vrfs,
         Duration::from_secs(args.poll_secs),
     );
@@ -105,9 +135,17 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// A path an operator configures through the environment (an empty value,
+/// which `Environment=NAME=` sets, is unset).
+fn env_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
 /// The instances to poll: the table's `ifaces` section, or the single
 /// `default` VRF when no table is configured.
-fn vrf_inventory(table: Option<&std::path::Path>) -> Result<Vec<String>> {
+fn vrf_inventory(table: Option<&Path>) -> Result<Vec<String>> {
     let Some(path) = table else {
         return Ok(vec![DEFAULT_VRF.to_owned()]);
     };
@@ -123,63 +161,147 @@ fn vrf_inventory(table: Option<&std::path::Path>) -> Result<Vec<String>> {
     Ok(vrfs)
 }
 
+/// The agent's instances that the inventory does not name, read out of an
+/// all-instances dump. An instance with no rule at all leaves no row, which is
+/// the one gap this check cannot see.
+fn unlisted_instances(dump: &Response, inventory: &[String]) -> Vec<String> {
+    let mut served: BTreeSet<&str> = BTreeSet::new();
+    for rows in [dump.rules.as_deref(), dump.staged.as_deref()] {
+        for row in rows.unwrap_or_default() {
+            served.insert(row.vrf.as_str());
+        }
+    }
+    served
+        .into_iter()
+        .filter(|vrf| !inventory.iter().any(|name| name == vrf))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Poll every instance every `interval` and publish a fresh rendered snapshot.
 async fn poll_loop(
     state: Arc<RwLock<AgentView>>,
     socket: PathBuf,
-    vrfs: Vec<String>,
+    table: Option<PathBuf>,
+    unsatisfied_state: PathBuf,
+    mut inventory: Vec<String>,
     interval: Duration,
 ) -> Result<()> {
     let mut tick = tokio::time::interval(interval);
     loop {
         tick.tick().await;
-        let socket = socket.clone();
-        let names = vrfs.clone();
-        // The NDJSON client is a blocking unix-socket exchange.
-        let outcomes = tokio::task::spawn_blocking(move || {
-            names
-                .into_iter()
-                .map(|vrf| {
-                    let request = Request::Stats {
-                        vrf: Some(vrf.clone()),
-                        all: false,
-                    };
-                    (vrf, client::send(&socket, &request))
-                })
-                .collect::<Vec<_>>()
-        })
-        .await
-        .context("the poll task failed")?;
-        let mut view = state.write().expect("the agent view lock");
-        for (vrf, outcome) in outcomes {
-            let Some(instance) = view.vrfs.iter_mut().find(|view| view.vrf == vrf) else {
-                continue;
-            };
-            match outcome {
-                Ok(response) if response.ok => {
-                    instance.up = true;
-                    instance.stats = Some(response);
-                }
-                Ok(response) => {
-                    tracing::warn!(
-                        %vrf,
-                        error = ?response.error.as_deref().unwrap_or("unknown"),
-                        message = ?response.message.as_deref().unwrap_or(""),
-                        "the agent refused the stats request"
-                    );
-                    instance.up = false;
-                }
-                Err(err) => {
-                    tracing::warn!(%vrf, error = %err, "polling the agent failed");
-                    instance.up = false;
-                }
+        match vrf_inventory(table.as_deref()) {
+            Ok(names) => inventory = names,
+            Err(err) => {
+                tracing::warn!(%err, "keeping the previous VRF inventory after a failed re-read");
             }
         }
-        let all_up = !view.vrfs.is_empty() && view.vrfs.iter().all(|vrf| vrf.up);
+        {
+            let names = inventory.clone();
+            let socket = socket.clone();
+            let outcomes = tokio::task::spawn_blocking(move || poll_once(&socket, &names))
+                .await
+                .context("the poll task failed")?;
+            apply_poll(&state, &inventory, outcomes);
+        }
+        let unsatisfied = std::fs::read(&unsatisfied_state)
+            .ok()
+            .and_then(|bytes| flowspec_metrics::parse_unsatisfied(&bytes))
+            .unwrap_or_default();
+        let mut view = state.write().expect("the agent view lock");
+        view.unsatisfied = unsatisfied;
+        let all_up = !view.vrfs.is_empty()
+            && view
+                .vrfs
+                .iter()
+                .filter(|vrf| vrf.state != VrfState::NotProvided)
+                .all(|vrf| vrf.state == VrfState::Up);
         if all_up {
             view.up_since.get_or_insert_with(Instant::now);
         } else {
             view.up_since = None;
+        }
+    }
+}
+
+/// One poll's worth of answers: the per-instance stats replies and the
+/// all-instances dump used to find instances the inventory does not list.
+fn poll_once(socket: &Path, names: &[String]) -> PollOutcome {
+    let mut instances = Vec::with_capacity(names.len());
+    for vrf in names {
+        let request = Request::Stats {
+            vrf: Some(vrf.clone()),
+            all: false,
+        };
+        instances.push((vrf.clone(), client::send(socket, &request)));
+    }
+    let dump = client::send(
+        socket,
+        &Request::Dump {
+            vrf: None,
+            rd: None,
+            all: true,
+        },
+    );
+    PollOutcome { instances, dump }
+}
+
+struct PollOutcome {
+    instances: Vec<(String, Result<Response>)>,
+    dump: Result<Response>,
+}
+
+fn apply_poll(state: &RwLock<AgentView>, inventory: &[String], outcome: PollOutcome) {
+    let mut view = state.write().expect("the agent view lock");
+    view.vrfs
+        .retain(|instance| inventory.contains(&instance.vrf));
+    for name in inventory {
+        if !view.vrfs.iter().any(|instance| &instance.vrf == name) {
+            view.vrfs.push(VrfView {
+                vrf: name.clone(),
+                stats: None,
+                state: VrfState::Down,
+            });
+        }
+    }
+    if let Ok(dump) = &outcome.dump {
+        for vrf in unlisted_instances(dump, inventory) {
+            tracing::warn!(
+                %vrf,
+                "the agent serves a VRF instance the inventory does not list: its rules are not exported"
+            );
+        }
+    }
+    for (vrf, result) in outcome.instances {
+        let Some(instance) = view.vrfs.iter_mut().find(|instance| instance.vrf == vrf) else {
+            continue;
+        };
+        match result {
+            Ok(response) if response.ok => {
+                instance.state = VrfState::Up;
+                instance.stats = Some(response);
+            }
+            Ok(response) if response.error.as_deref() == Some("unknown_vrf") => {
+                tracing::warn!(
+                    %vrf,
+                    "the agent does not serve this instance: the inventory lists a VRF it has not attached, so it is reported as not provided"
+                );
+                instance.state = VrfState::NotProvided;
+                instance.stats = None;
+            }
+            Ok(response) => {
+                tracing::warn!(
+                    %vrf,
+                    error = ?response.error.as_deref().unwrap_or("unknown"),
+                    message = ?response.message.as_deref().unwrap_or(""),
+                    "the agent refused the stats request"
+                );
+                instance.state = VrfState::Down;
+            }
+            Err(err) => {
+                tracing::warn!(%vrf, error = %err, "polling the agent failed");
+                instance.state = VrfState::Down;
+            }
         }
     }
 }
@@ -223,10 +345,12 @@ fn view_body(view: &AgentView) -> String {
         .map(|instance| VrfStats {
             vrf: &instance.vrf,
             stats: instance.stats.as_ref(),
-            up: instance.up,
+            state: instance.state,
         })
         .collect();
-    render(&vrfs, uptime)
+    let mut body = render(&vrfs, uptime);
+    body.push_str(&render_unsatisfied(&view.unsatisfied));
+    body
 }
 
 /// Read one request head (through its blank line) with a bounded budget.

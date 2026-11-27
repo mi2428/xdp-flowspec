@@ -22,6 +22,7 @@
 //! instance-local, so `{rule_id="3"}` alone stops being unique as soon as two
 //! instances exist.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use flowspec_common::proto::{ContainStatsJson, Response, RuleStatsJson};
@@ -93,23 +94,45 @@ pub struct VrfStats<'a> {
     pub vrf: &'a str,
     /// Its last successful stats reply (None before the first one).
     pub stats: Option<&'a Response>,
-    /// Whether the latest poll of this instance reached the agent.
-    pub up: bool,
+    /// What the latest poll of this instance established.
+    pub state: VrfState,
+}
+
+/// What the latest poll of one configured instance established.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VrfState {
+    /// The agent answered its stats request.
+    Up,
+    /// The poll failed, or the request was refused for any reason other than
+    /// `unknown_vrf`: the instance exists and is not answering.
+    Down,
+    /// The agent answered `unknown_vrf`: the inventory lists an instance this
+    /// agent does not serve, which is a configuration gap, not an outage.
+    NotProvided,
 }
 
 /// Render the Prometheus text body for one snapshot.
 ///
 /// `vrfs` holds every configured instance in a fixed order, each with its last
-/// successful stats reply (`None` before the first one) and whether the latest
-/// poll of it succeeded; `uptime` is how long all of them have been
-/// continuously reachable.
+/// successful stats reply (`None` before the first one) and what the latest
+/// poll established; `uptime` is how long all of them have been continuously
+/// reachable.
+///
+/// An instance the agent does not serve (`unknown_vrf`) is excluded from the
+/// conjunction and gets no `flowspec_vrf_up` series: a table entry the agent
+/// has not attached is a configuration gap, and letting it read as an outage
+/// turned every staged migration red.
 pub fn render(vrfs: &[VrfStats<'_>], uptime: Duration) -> String {
     let mut out = String::new();
-    let up = !vrfs.is_empty() && vrfs.iter().all(|vrf| vrf.up);
+    let provided: Vec<&VrfStats<'_>> = vrfs
+        .iter()
+        .filter(|vrf| vrf.state != VrfState::NotProvided)
+        .collect();
+    let up = !provided.is_empty() && provided.iter().all(|vrf| vrf.state == VrfState::Up);
     push_gauge(
         &mut out,
         "flowspec_agent_up",
-        "Whether the last poll of every configured VRF instance succeeded.",
+        "Whether the last poll of every VRF instance this agent serves and the inventory lists succeeded.",
         u64::from(up),
     );
     push_gauge(
@@ -123,11 +146,12 @@ pub fn render(vrfs: &[VrfStats<'_>], uptime: Duration) -> String {
          # TYPE flowspec_vrf_up gauge\n",
     );
     for vrf in vrfs {
-        out.push_str(&format!(
-            "flowspec_vrf_up{{vrf=\"{}\"}} {}\n",
-            vrf.vrf,
-            u64::from(vrf.up)
-        ));
+        let value = match vrf.state {
+            VrfState::Up => 1,
+            VrfState::Down => 0,
+            VrfState::NotProvided => continue,
+        };
+        out.push_str(&format!("flowspec_vrf_up{{vrf=\"{}\"}} {value}\n", vrf.vrf));
     }
     for (name, help, read) in COUNTERS {
         let mut family = String::new();
@@ -177,6 +201,81 @@ pub fn render(vrfs: &[VrfStats<'_>], uptime: Duration) -> String {
         }
     }
     out
+}
+
+/// One FlowSpec the gobgpd adapter advertises but has not installed in the
+/// data plane, as the adapter's state file reports it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UnsatisfiedRule {
+    /// The NLRI identity the adapter keys the rule by (its canonical hex).
+    pub nlri: String,
+    /// The adapter's reason for leaving it uninstalled, as of its last
+    /// transition.
+    pub reason: String,
+}
+
+/// Parse the adapter's state file: a JSON array of `{nlri, reason}` objects.
+///
+/// `None` when the bytes are not that shape, so the caller keeps serving what
+/// it has instead of turning a truncated write into "everything is enforced".
+pub fn parse_unsatisfied(bytes: &[u8]) -> Option<Vec<UnsatisfiedRule>> {
+    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let rows = value.as_array()?;
+    Some(
+        rows.iter()
+            .filter_map(|row| {
+                Some(UnsatisfiedRule {
+                    nlri: row.get("nlri")?.as_str()?.to_owned(),
+                    reason: row.get("reason")?.as_str()?.to_owned(),
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Render the adapter's unenforced set: how many advertised FlowSpecs are not
+/// enforced, and how many per reason.
+///
+/// The reason is the adapter's own transition-time text, so the family carries
+/// one series per distinct failure in play rather than one per rule; the NLRI
+/// is not a label on purpose (it would be one series per rule on a scrape that
+/// is meant to page on "a FlowSpec is not enforced").
+pub fn render_unsatisfied(rules: &[UnsatisfiedRule]) -> String {
+    if rules.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    push_family(
+        &mut out,
+        "flowspec_unsatisfied_rules",
+        "FlowSpec routes the adapter reconciles but has not installed in the data plane.",
+        "gauge",
+    );
+    out.push_str(&format!("flowspec_unsatisfied_rules {}\n", rules.len()));
+    let mut by_reason: BTreeMap<&str, u64> = BTreeMap::new();
+    for rule in rules {
+        *by_reason.entry(rule.reason.as_str()).or_default() += 1;
+    }
+    push_family(
+        &mut out,
+        "flowspec_unsatisfied",
+        "Rules the adapter could not install, counted by the reason it recorded.",
+        "gauge",
+    );
+    for (reason, count) in by_reason {
+        out.push_str(&format!(
+            "flowspec_unsatisfied{{reason=\"{}\"}} {count}\n",
+            escape_label(reason)
+        ));
+    }
+    out
+}
+
+fn escape_label(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
 }
 
 fn push_family(out: &mut String, name: &str, help: &str, kind: &str) {
@@ -258,17 +357,20 @@ mod tests {
         .expect("a response")
     }
 
-    fn one<'a>(vrf: &'a str, stats: Option<&'a Response>, up: bool) -> Vec<VrfStats<'a>> {
-        vec![VrfStats { vrf, stats, up }]
+    fn one<'a>(vrf: &'a str, stats: Option<&'a Response>, state: VrfState) -> Vec<VrfStats<'a>> {
+        vec![VrfStats { vrf, stats, state }]
     }
 
     #[test]
     fn a_stats_response_renders_per_rule_and_global_counters_under_its_vrf() {
         let stats = fixture_response();
-        let text = render(&one("default", Some(&stats), true), Duration::from_secs(42));
+        let text = render(
+            &one("default", Some(&stats), VrfState::Up),
+            Duration::from_secs(42),
+        );
         assert_eq!(
             text,
-            "# HELP flowspec_agent_up Whether the last poll of every configured VRF instance succeeded.\n\
+            "# HELP flowspec_agent_up Whether the last poll of every VRF instance this agent serves and the inventory lists succeeded.\n\
              # TYPE flowspec_agent_up gauge\n\
              flowspec_agent_up 1\n\
              # HELP flowspec_agent_uptime_seconds Seconds every configured VRF instance has been continuously reachable from this exporter; the control protocol carries no agent start time, so the clock runs from the first poll that reached all of them and resets after any failed poll.\n\
@@ -324,12 +426,12 @@ mod tests {
             VrfStats {
                 vrf: "blue",
                 stats: Some(&blue),
-                up: true,
+                state: VrfState::Up,
             },
             VrfStats {
                 vrf: "default",
                 stats: Some(&default),
-                up: true,
+                state: VrfState::Up,
             },
         ];
         let text = render(&vrfs, Duration::ZERO);
@@ -356,12 +458,12 @@ mod tests {
             VrfStats {
                 vrf: "blue",
                 stats: Some(&blue),
-                up: true,
+                state: VrfState::Up,
             },
             VrfStats {
                 vrf: "default",
                 stats: Some(&default),
-                up: false,
+                state: VrfState::Down,
             },
         ];
         let text = render(&vrfs, Duration::ZERO);
@@ -383,13 +485,51 @@ mod tests {
             r#"{"ok":true,"stats":[],"global":{"rule_id":0,"matched":0,"passed":0,"sampled":0,"dropped":0,"marked":0}}"#,
         )
         .expect("a response");
-        let text = render(&one("default", Some(&response), true), Duration::ZERO);
+        let text = render(
+            &one("default", Some(&response), VrfState::Up),
+            Duration::ZERO,
+        );
         assert!(!text.contains("flowspec_contain_"), "{text}");
+    }
+
+    // A table entry the agent never attached is a configuration gap: it must
+    // not read as an outage of the plane the agent does serve.
+    #[test]
+    fn an_instance_the_agent_does_not_serve_is_excluded_from_the_conjunction() {
+        let stats = fixture_response();
+        let vrfs = vec![
+            VrfStats {
+                vrf: "default",
+                stats: Some(&stats),
+                state: VrfState::Up,
+            },
+            VrfStats {
+                vrf: "blue",
+                stats: None,
+                state: VrfState::NotProvided,
+            },
+        ];
+        let text = render(&vrfs, Duration::ZERO);
+        assert!(text.contains("flowspec_agent_up 1\n"), "{text}");
+        assert!(
+            text.contains("flowspec_vrf_up{vrf=\"default\"} 1\n"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("flowspec_vrf_up{vrf=\"blue\"}"),
+            "a not-provided instance gets no up series: {text}"
+        );
+    }
+
+    #[test]
+    fn an_inventory_of_nothing_but_unserved_instances_reports_the_agent_down() {
+        let text = render(&one("blue", None, VrfState::NotProvided), Duration::ZERO);
+        assert!(text.contains("flowspec_agent_up 0\n"), "{text}");
     }
 
     #[test]
     fn before_the_first_poll_only_up_and_uptime_are_served() {
-        let text = render(&one("default", None, false), Duration::ZERO);
+        let text = render(&one("default", None, VrfState::Down), Duration::ZERO);
         assert!(text.contains("flowspec_agent_up 0\n"));
         assert!(text.contains("flowspec_agent_uptime_seconds 0\n"));
         assert!(text.contains("flowspec_vrf_up{vrf=\"default\"} 0\n"));
@@ -399,7 +539,10 @@ mod tests {
     #[test]
     fn a_failed_poll_keeps_the_last_counters_next_to_up_zero() {
         let stats = fixture_response();
-        let text = render(&one("default", Some(&stats), false), Duration::ZERO);
+        let text = render(
+            &one("default", Some(&stats), VrfState::Down),
+            Duration::ZERO,
+        );
         assert!(text.contains("flowspec_agent_up 0\n"));
         assert!(
             text.contains("flowspec_rule_matched_packets{vrf=\"default\",rule_id=\"global\"} 10\n")
@@ -410,7 +553,10 @@ mod tests {
     fn a_stats_reply_without_global_counters_serves_no_rule_series() {
         let response: Response =
             serde_json::from_str(r#"{"ok":true,"stats":[]}"#).expect("a response");
-        let text = render(&one("default", Some(&response), true), Duration::ZERO);
+        let text = render(
+            &one("default", Some(&response), VrfState::Up),
+            Duration::ZERO,
+        );
         assert!(!text.contains("flowspec_rule_"), "{text}");
     }
 
@@ -418,6 +564,62 @@ mod tests {
     fn an_empty_inventory_reports_the_agent_down() {
         let text = render(&[], Duration::ZERO);
         assert!(text.contains("flowspec_agent_up 0\n"), "{text}");
+    }
+
+    #[test]
+    fn the_adapter_state_file_parses_into_the_unenforced_set() {
+        let bytes = br#"[{"nlri":"060120c0a86402","reason":"vpn_rd_unmapped"},{"nlri":"060120c0a86403","reason":"vpn_rd_unmapped"}]"#;
+        let rules = parse_unsatisfied(bytes).expect("the state file parses");
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[1].nlri, "060120c0a86403");
+        assert_eq!(rules[0].reason, "vpn_rd_unmapped");
+        assert_eq!(parse_unsatisfied(b""), None);
+        assert_eq!(
+            parse_unsatisfied(br#"{"nlri":"x"}"#),
+            None,
+            "the adapter writes an array, not one object"
+        );
+    }
+
+    #[test]
+    fn unsatisfied_renders_a_total_and_one_series_per_reason() {
+        let rules = vec![
+            UnsatisfiedRule {
+                nlri: "a".to_owned(),
+                reason: "vpn_rd_unmapped".to_owned(),
+            },
+            UnsatisfiedRule {
+                nlri: "b".to_owned(),
+                reason: "vpn_rd_unmapped".to_owned(),
+            },
+            UnsatisfiedRule {
+                nlri: "c".to_owned(),
+                reason: "the rule table is full".to_owned(),
+            },
+        ];
+        let text = render_unsatisfied(&rules);
+        assert!(text.contains("flowspec_unsatisfied_rules 3\n"), "{text}");
+        assert!(
+            text.contains("flowspec_unsatisfied{reason=\"vpn_rd_unmapped\"} 2\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("flowspec_unsatisfied{reason=\"the rule table is full\"} 1\n"),
+            "{text}"
+        );
+        assert_eq!(render_unsatisfied(&[]), "");
+    }
+
+    #[test]
+    fn a_quote_in_a_reason_is_escaped() {
+        let text = render_unsatisfied(&[UnsatisfiedRule {
+            nlri: "a".to_owned(),
+            reason: "cannot \"x\"".to_owned(),
+        }]);
+        assert!(
+            text.contains(r#"flowspec_unsatisfied{reason="cannot \"x\""} 1"#),
+            "{text}"
+        );
     }
 
     #[test]
