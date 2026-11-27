@@ -2265,6 +2265,10 @@ scenario_s39b() {
     injected=0
     "$INJECT" --gobgp 127.0.0.1:50051 --family vpn-v4 add --nlri "$S39_VPN_NLRI" \
         --action '[{"kind":"discard"}]' >/tmp/s39b-inject.log 2>&1 || injected=1
+    # the lab tool's own read path has to see the path the adapter will install
+    "$INJECT" --gobgp 127.0.0.1:50051 --family vpn-v4 list >/tmp/s39b-list.log 2>&1
+    listed=$?
+    listed_paths=$(grep -c "$S39_VPN_NLRI" /tmp/s39b-list.log || true)
     "$ADAPTER" --gobgp 127.0.0.1:50051 --agent "$SOCK" --family vpn-v4 --poll-secs 1 \
         >/tmp/s39b-adapter.log 2>&1 &
     adapter_pid=$!
@@ -2329,6 +2333,9 @@ scenario_s39b() {
 
     reason=""
     [ "$injected" -eq 0 ] || reason="$reason inject-failed:$(tail -1 /tmp/s39b-inject.log)"
+    [ "$listed" -eq 0 ] || reason="$reason vpn-list-failed:$(tail -1 /tmp/s39b-list.log)"
+    [ "${listed_paths:-0}" -ge 1 ] 2>/dev/null ||
+        reason="$reason vpn-list-missing-the-path:[$(cat /tmp/s39b-list.log 2>/dev/null)]"
     [ "$installed" = yes ] ||
         reason="$reason adapter-never-installed:blue-rows=$before-[$(tail -1 /tmp/s39b-adapter.log 2>/dev/null)]"
     [ "$blocked" = ok ] || reason="$reason mapped-rule-not-enforced:$(last_recv /tmp/s39b-blocked.log)"
