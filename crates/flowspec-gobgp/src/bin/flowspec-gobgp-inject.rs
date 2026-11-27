@@ -113,6 +113,11 @@ enum Command {
         /// Framed NLRI hex (outer length included), as `add --nlri` took it.
         #[arg(long, value_name = "HEX")]
         nlri: String,
+        /// JSON array of flowspec actions the path was added with: gobgpd
+        /// resolves the withdrawal through the stored path's attributes, so a
+        /// path deleted without them is refused as an unknown nexthop.
+        #[arg(long, default_value = "[]", value_name = "JSON")]
+        action: String,
     },
     /// Print the global FlowSpec table as NLRI hex and actions JSON.
     List,
@@ -128,7 +133,7 @@ async fn main() -> Result<()> {
             action,
             agent,
         } => add(&args.gobgp, family, nlri, action, agent.as_deref()).await,
-        Command::Del { nlri } => delete(&args.gobgp, family, nlri).await,
+        Command::Del { nlri, action } => delete(&args.gobgp, family, nlri, action).await,
         Command::List => list(&args.gobgp, family).await,
     }
 }
@@ -158,9 +163,21 @@ fn path_of(family: FamilyArg, frame: &[u8]) -> Result<api::Path> {
     })
 }
 
-async fn delete(gobgp: &str, family: FamilyArg, nlri: &str) -> Result<()> {
+/// The path a withdrawal sends: gobgpd looks the path up through its
+/// attributes, not by the NLRI alone, so it carries exactly what the add
+/// installed (ORIGIN, empty AS_PATH, NEXT_HOP and the action communities).
+fn withdrawal_path(family: FamilyArg, frame: &[u8], actions: &[ActionJson]) -> Result<api::Path> {
+    let mut path = path_of(family, frame)?;
+    let communities = communities_from_actions(actions)?;
+    path.pattrs = attributes(family.family(), communities);
+    Ok(path)
+}
+
+async fn delete(gobgp: &str, family: FamilyArg, nlri: &str, action: &str) -> Result<()> {
     let frame = decode_hex(nlri)?;
-    let path = path_of(family, &frame)?;
+    let actions: Vec<ActionJson> =
+        serde_json::from_str(action).context("--action must be a JSON array of actions")?;
+    let path = withdrawal_path(family, &frame, &actions)?;
     let mut client = connect(gobgp).await?;
     client
         .delete_path(api::DeletePathRequest {
@@ -172,12 +189,47 @@ async fn delete(gobgp: &str, family: FamilyArg, nlri: &str) -> Result<()> {
         })
         .await
         .with_context(|| format!("withdrawing the route from gobgpd at {gobgp}"))?;
-    println!(
-        "WITHDRAWN nlri_hex={} family={} gobgp={gobgp}",
-        to_hex(&frame),
-        family.label()
-    );
-    Ok(())
+    let hex = to_hex(&frame);
+    // gobgpd updates its table asynchronously enough that a read right after
+    // the call can still list the path, so the post-condition is polled for a
+    // short budget instead of read once.
+    for attempt in 0..5 {
+        if !holds_nlri(gobgp, family, &hex).await? {
+            println!(
+                "WITHDRAWN nlri_hex={} family={} gobgp={gobgp}",
+                hex,
+                family.label()
+            );
+            return Ok(());
+        }
+        if attempt < 4 {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
+    bail!(
+        "gobgpd still holds {hex} after DeletePath: the withdrawal must carry the attributes the path was added with (--action)"
+    )
+}
+
+/// Whether gobgpd's table still holds `wanted` as a live path. A path gobgpd
+/// marked withdrawn is not held.
+async fn holds_nlri(gobgp: &str, family: FamilyArg, wanted: &str) -> Result<bool> {
+    for path in list_paths(gobgp, family).await? {
+        if path.is_withdraw {
+            continue;
+        }
+        let hex = if family.is_vpn() {
+            convert::vpn_rule_from_path(&path, family.family()).map(|vpn| vpn.nlri_hex)
+        } else {
+            convert::rule_from_path(&path, family.family()).map(|converted| converted.nlri_hex)
+        };
+        match hex {
+            Ok(hex) if hex == wanted => return Ok(true),
+            Ok(_) => {}
+            Err(err) => eprintln!("skipping a non-FlowSpec path: {err}"),
+        }
+    }
+    Ok(false)
 }
 
 async fn add(
@@ -418,5 +470,32 @@ mod tests {
         );
         let path = path_of(FamilyArg::VpnV4, &vpn).expect("the VPN frame parses");
         assert_eq!(path.family, Some(api::Family { afi: 1, safi: 134 }));
+    }
+
+    // gobgpd refuses a withdrawal whose path carries no attributes ("nexthop
+    // not found"), so the delete path has to be the add path: same NLRI, same
+    // NEXT_HOP, same action communities.
+    #[test]
+    fn a_withdraw_path_carries_the_attributes_the_add_installed() {
+        let frame = decode_hex("110000fde8000000010120c0a86402038111").expect("a framed VPN NLRI");
+        let actions: Vec<ActionJson> =
+            serde_json::from_str(r#"[{"kind":"discard"}]"#).expect("a JSON action list");
+        let withdrawal =
+            withdrawal_path(FamilyArg::VpnV4, &frame, &actions).expect("the path builds");
+        let communities = communities_from_actions(&actions).expect("the actions encode");
+        assert_eq!(
+            withdrawal.pattrs,
+            attributes(Family::Ipv4, communities),
+            "a withdrawal must repeat the add's attribute set"
+        );
+        assert!(
+            withdrawal
+                .pattrs
+                .iter()
+                .any(|attribute| matches!(attribute.attr, Some(api::attribute::Attr::NextHop(_)))),
+            "gobgpd resolves the withdrawal through the next hop"
+        );
+        assert_eq!(withdrawal.nlri_binary, frame);
+        assert_eq!(withdrawal.family, Some(api::Family { afi: 1, safi: 134 }));
     }
 }
