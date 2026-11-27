@@ -1,19 +1,26 @@
 //! Prometheus text exporter for the flowspec-agent control socket.
 //!
-//! The exporter polls the agent's NDJSON stats API (`{"op":"stats"}` — the
-//! same protocol [`flowspec_ctl::client`] speaks) on a fixed interval and
-//! serves the last snapshot as Prometheus text over a small hand-rolled HTTP
-//! responder.
+//! The exporter polls the agent's NDJSON stats API (`{"op":"stats","vrf":…}` —
+//! the same protocol [`flowspec_ctl::client`] speaks) on a fixed interval, once
+//! per configured VRF instance, and serves the last snapshot as Prometheus text
+//! over a small hand-rolled HTTP responder.
 //!
 //! The control protocol carries no agent start time, so "agent uptime" is the
-//! time the agent has been continuously reachable from this exporter: the
-//! clock starts on the first successful poll and resets whenever a poll fails
-//! and a later one succeeds. An agent restart that fits between two
-//! successful polls is indistinguishable and keeps the clock running.
+//! time every configured instance has been continuously reachable from this
+//! exporter: the clock starts on the first poll that reached all of them and
+//! resets whenever one fails and a later poll succeeds again. An agent restart
+//! that fits between two successful polls is indistinguishable and keeps the
+//! clock running.
 //!
-//! While the agent is down the last successful per-rule counters are still
-//! served (they are cumulative and cannot move while the agent is away) next
-//! to `flowspec_agent_up 0`, so scrape series do not churn on an outage.
+//! While an instance is down its last successful per-rule counters are still
+//! served (they are cumulative and cannot move while the agent is away) next to
+//! `flowspec_agent_up 0` and `flowspec_vrf_up{vrf="…"} 0` for the instance that
+//! is missing, so a scrape series does not churn on an outage and the
+//! conjunction never hides which instance broke.
+//!
+//! Every rule and containment series carries the `vrf` label: rule ids are
+//! instance-local, so `{rule_id="3"}` alone stops being unique as soon as two
+//! instances exist.
 
 use std::time::Duration;
 
@@ -53,7 +60,7 @@ const COUNTERS: [(&str, &str, RowCounter); 5] = [
     ),
 ];
 
-/// Label value of the agent's aggregate stats row.
+/// Label value of an instance's aggregate stats row.
 const GLOBAL_LABEL: &str = "global";
 
 /// One containment counter reader: the counter a metric family reads out of
@@ -80,89 +87,122 @@ const CONTAIN_COUNTERS: [(&str, &str, ContainCounter); 3] = [
     ),
 ];
 
+/// One VRF instance as the exporter last saw it.
+pub struct VrfStats<'a> {
+    /// The instance the series belong to.
+    pub vrf: &'a str,
+    /// Its last successful stats reply (None before the first one).
+    pub stats: Option<&'a Response>,
+    /// Whether the latest poll of this instance reached the agent.
+    pub up: bool,
+}
+
 /// Render the Prometheus text body for one snapshot.
 ///
-/// `stats` is the last successful stats response (`None` before the first
-/// one), `up` whether the latest poll succeeded and `uptime` how long the
-/// agent has been continuously reachable (0 while down).
-pub fn render(stats: Option<&Response>, up: bool, uptime: Duration) -> String {
+/// `vrfs` holds every configured instance in a fixed order, each with its last
+/// successful stats reply (`None` before the first one) and whether the latest
+/// poll of it succeeded; `uptime` is how long all of them have been
+/// continuously reachable.
+pub fn render(vrfs: &[VrfStats<'_>], uptime: Duration) -> String {
     let mut out = String::new();
+    let up = !vrfs.is_empty() && vrfs.iter().all(|vrf| vrf.up);
     push_gauge(
         &mut out,
         "flowspec_agent_up",
-        "Whether the last poll of the agent's control socket succeeded.",
+        "Whether the last poll of every configured VRF instance succeeded.",
         u64::from(up),
     );
     push_gauge(
         &mut out,
         "flowspec_agent_uptime_seconds",
-        "Seconds the agent has been continuously reachable from this exporter; the control protocol carries no agent start time, so the clock runs from the first successful poll and resets after any failed poll.",
+        "Seconds every configured VRF instance has been continuously reachable from this exporter; the control protocol carries no agent start time, so the clock runs from the first poll that reached all of them and resets after any failed poll.",
         uptime.as_secs(),
     );
-    let Some(stats) = stats else {
-        return out;
-    };
-    let Some(per_rule) = &stats.stats else {
-        return out;
-    };
-    // The global row is optional in the type but mandatory in a successful
-    // stats reply; without it there is nothing honest to expose, so the rule
-    // series are skipped and only up/uptime are served.
-    let Some(global) = &stats.global else {
-        return out;
-    };
-    for (name, help, read) in COUNTERS {
-        out.push_str("# HELP ");
-        out.push_str(name);
-        out.push(' ');
-        out.push_str(help);
-        out.push_str("\n# TYPE ");
-        out.push_str(name);
-        out.push_str(" counter\n");
-        for row in per_rule {
-            push_counter(&mut out, name, &row.rule_id.to_string(), read(row));
-        }
-        push_counter(&mut out, name, GLOBAL_LABEL, read(global));
+    out.push_str(
+        "# HELP flowspec_vrf_up Whether the last poll of this VRF instance's stats succeeded.\n\
+         # TYPE flowspec_vrf_up gauge\n",
+    );
+    for vrf in vrfs {
+        out.push_str(&format!(
+            "flowspec_vrf_up{{vrf=\"{}\"}} {}\n",
+            vrf.vrf,
+            u64::from(vrf.up)
+        ));
     }
-    if let Some(contain) = &stats.contain {
-        for (name, help, read) in CONTAIN_COUNTERS {
-            out.push_str("# HELP ");
-            out.push_str(name);
-            out.push(' ');
-            out.push_str(help);
-            out.push_str("\n# TYPE ");
-            out.push_str(name);
-            out.push_str(" counter\n");
-            out.push_str(name);
-            out.push(' ');
-            out.push_str(&read(contain).to_string());
-            out.push('\n');
+    for (name, help, read) in COUNTERS {
+        let mut family = String::new();
+        for vrf in vrfs {
+            let Some(stats) = vrf.stats else {
+                continue;
+            };
+            // The global row is optional in the type but mandatory in a
+            // successful stats reply; without it there is nothing honest to
+            // expose, so this instance's rule series are skipped.
+            let (Some(per_rule), Some(global)) = (&stats.stats, &stats.global) else {
+                continue;
+            };
+            for row in per_rule {
+                push_counter(
+                    &mut family,
+                    name,
+                    vrf.vrf,
+                    &row.rule_id.to_string(),
+                    read(row),
+                );
+            }
+            push_counter(&mut family, name, vrf.vrf, GLOBAL_LABEL, read(global));
+        }
+        // A family nobody has a sample for is not served at all: a scrape of
+        // an agent that answered nothing stays as small as the answer.
+        if !family.is_empty() {
+            push_family(&mut out, name, help, "counter");
+            out.push_str(&family);
+        }
+    }
+    for (name, help, read) in CONTAIN_COUNTERS {
+        let mut family = String::new();
+        for vrf in vrfs {
+            let Some(contain) = vrf.stats.and_then(|stats| stats.contain.as_ref()) else {
+                continue;
+            };
+            family.push_str(&format!(
+                "{name}{{vrf=\"{}\"}} {}\n",
+                vrf.vrf,
+                read(contain)
+            ));
+        }
+        if !family.is_empty() {
+            push_family(&mut out, name, help, "counter");
+            out.push_str(&family);
         }
     }
     out
 }
 
-fn push_gauge(out: &mut String, name: &str, help: &str, value: u64) {
+fn push_family(out: &mut String, name: &str, help: &str, kind: &str) {
     out.push_str("# HELP ");
     out.push_str(name);
     out.push(' ');
     out.push_str(help);
     out.push_str("\n# TYPE ");
     out.push_str(name);
-    out.push_str(" gauge\n");
+    out.push(' ');
+    out.push_str(kind);
+    out.push('\n');
+}
+
+fn push_gauge(out: &mut String, name: &str, help: &str, value: u64) {
+    push_family(out, name, help, "gauge");
     out.push_str(name);
     out.push(' ');
     out.push_str(&value.to_string());
     out.push('\n');
 }
 
-fn push_counter(out: &mut String, name: &str, rule_id: &str, value: u64) {
-    out.push_str(name);
-    out.push_str("{rule_id=\"");
-    out.push_str(rule_id);
-    out.push_str("\"} ");
-    out.push_str(&value.to_string());
-    out.push('\n');
+fn push_counter(out: &mut String, name: &str, vrf: &str, rule_id: &str, value: u64) {
+    out.push_str(&format!(
+        "{name}{{vrf=\"{vrf}\",rule_id=\"{rule_id}\"}} {value}\n"
+    ));
 }
 
 /// Build the HTTP/1.1 response bytes for one scrape request.
@@ -218,51 +258,122 @@ mod tests {
         .expect("a response")
     }
 
+    fn one<'a>(vrf: &'a str, stats: Option<&'a Response>, up: bool) -> Vec<VrfStats<'a>> {
+        vec![VrfStats { vrf, stats, up }]
+    }
+
     #[test]
-    fn a_stats_response_renders_per_rule_and_global_counters() {
-        let text = render(Some(&fixture_response()), true, Duration::from_secs(42));
+    fn a_stats_response_renders_per_rule_and_global_counters_under_its_vrf() {
+        let stats = fixture_response();
+        let text = render(&one("default", Some(&stats), true), Duration::from_secs(42));
         assert_eq!(
             text,
-            "# HELP flowspec_agent_up Whether the last poll of the agent's control socket succeeded.\n\
+            "# HELP flowspec_agent_up Whether the last poll of every configured VRF instance succeeded.\n\
              # TYPE flowspec_agent_up gauge\n\
              flowspec_agent_up 1\n\
-             # HELP flowspec_agent_uptime_seconds Seconds the agent has been continuously reachable from this exporter; the control protocol carries no agent start time, so the clock runs from the first successful poll and resets after any failed poll.\n\
+             # HELP flowspec_agent_uptime_seconds Seconds every configured VRF instance has been continuously reachable from this exporter; the control protocol carries no agent start time, so the clock runs from the first poll that reached all of them and resets after any failed poll.\n\
              # TYPE flowspec_agent_uptime_seconds gauge\n\
              flowspec_agent_uptime_seconds 42\n\
+             # HELP flowspec_vrf_up Whether the last poll of this VRF instance's stats succeeded.\n\
+             # TYPE flowspec_vrf_up gauge\n\
+             flowspec_vrf_up{vrf=\"default\"} 1\n\
              # HELP flowspec_rule_matched_packets Packets that matched the rule (RFC 8955 section 9 counting).\n\
              # TYPE flowspec_rule_matched_packets counter\n\
-             flowspec_rule_matched_packets{rule_id=\"1\"} 10\n\
-             flowspec_rule_matched_packets{rule_id=\"12\"} 0\n\
-             flowspec_rule_matched_packets{rule_id=\"global\"} 10\n\
+             flowspec_rule_matched_packets{vrf=\"default\",rule_id=\"1\"} 10\n\
+             flowspec_rule_matched_packets{vrf=\"default\",rule_id=\"12\"} 0\n\
+             flowspec_rule_matched_packets{vrf=\"default\",rule_id=\"global\"} 10\n\
              # HELP flowspec_rule_passed_packets Packets that were passed by the rule.\n\
              # TYPE flowspec_rule_passed_packets counter\n\
-             flowspec_rule_passed_packets{rule_id=\"1\"} 8\n\
-             flowspec_rule_passed_packets{rule_id=\"12\"} 0\n\
-             flowspec_rule_passed_packets{rule_id=\"global\"} 8\n\
+             flowspec_rule_passed_packets{vrf=\"default\",rule_id=\"1\"} 8\n\
+             flowspec_rule_passed_packets{vrf=\"default\",rule_id=\"12\"} 0\n\
+             flowspec_rule_passed_packets{vrf=\"default\",rule_id=\"global\"} 8\n\
              # HELP flowspec_rule_sampled_packets Packets selected by a traffic-action Sample bit.\n\
              # TYPE flowspec_rule_sampled_packets counter\n\
-             flowspec_rule_sampled_packets{rule_id=\"1\"} 2\n\
-             flowspec_rule_sampled_packets{rule_id=\"12\"} 0\n\
-             flowspec_rule_sampled_packets{rule_id=\"global\"} 2\n\
+             flowspec_rule_sampled_packets{vrf=\"default\",rule_id=\"1\"} 2\n\
+             flowspec_rule_sampled_packets{vrf=\"default\",rule_id=\"12\"} 0\n\
+             flowspec_rule_sampled_packets{vrf=\"default\",rule_id=\"global\"} 2\n\
              # HELP flowspec_rule_dropped_packets Packets dropped by the rule.\n\
              # TYPE flowspec_rule_dropped_packets counter\n\
-             flowspec_rule_dropped_packets{rule_id=\"1\"} 1\n\
-             flowspec_rule_dropped_packets{rule_id=\"12\"} 0\n\
-             flowspec_rule_dropped_packets{rule_id=\"global\"} 1\n\
+             flowspec_rule_dropped_packets{vrf=\"default\",rule_id=\"1\"} 1\n\
+             flowspec_rule_dropped_packets{vrf=\"default\",rule_id=\"12\"} 0\n\
+             flowspec_rule_dropped_packets{vrf=\"default\",rule_id=\"global\"} 1\n\
              # HELP flowspec_rule_marked_packets Packets whose DSCP was rewritten by the rule.\n\
              # TYPE flowspec_rule_marked_packets counter\n\
-             flowspec_rule_marked_packets{rule_id=\"1\"} 0\n\
-             flowspec_rule_marked_packets{rule_id=\"12\"} 0\n\
-             flowspec_rule_marked_packets{rule_id=\"global\"} 0\n\
+             flowspec_rule_marked_packets{vrf=\"default\",rule_id=\"1\"} 0\n\
+             flowspec_rule_marked_packets{vrf=\"default\",rule_id=\"12\"} 0\n\
+             flowspec_rule_marked_packets{vrf=\"default\",rule_id=\"global\"} 0\n\
              # HELP flowspec_contain_capped_packets Packets the containment walk covered within the candidate cap.\n\
              # TYPE flowspec_contain_capped_packets counter\n\
-             flowspec_contain_capped_packets 9\n\
+             flowspec_contain_capped_packets{vrf=\"default\"} 9\n\
              # HELP flowspec_contain_fallback_packets Packets whose candidate set overflowed the cap and were walked by the shipped tier chain.\n\
              # TYPE flowspec_contain_fallback_packets counter\n\
-             flowspec_contain_fallback_packets 1\n\
+             flowspec_contain_fallback_packets{vrf=\"default\"} 1\n\
              # HELP flowspec_contain_candidate_total Sum of the candidate counts the capped containment walks evaluated.\n\
              # TYPE flowspec_contain_candidate_total counter\n\
-             flowspec_contain_candidate_total 120\n"
+             flowspec_contain_candidate_total{vrf=\"default\"} 120\n"
+        );
+    }
+
+    // One family header serves every instance, and the label keeps the same
+    // instance-local rule id apart.
+    #[test]
+    fn two_instances_render_their_own_series_under_one_family_header() {
+        let blue = fixture_response();
+        let default = fixture_response();
+        let vrfs = vec![
+            VrfStats {
+                vrf: "blue",
+                stats: Some(&blue),
+                up: true,
+            },
+            VrfStats {
+                vrf: "default",
+                stats: Some(&default),
+                up: true,
+            },
+        ];
+        let text = render(&vrfs, Duration::ZERO);
+        assert_eq!(
+            text.matches("# HELP flowspec_rule_matched_packets").count(),
+            1,
+            "the family is described once: {text}"
+        );
+        assert!(text.contains("flowspec_rule_matched_packets{vrf=\"blue\",rule_id=\"1\"} 10\n"));
+        assert!(text.contains("flowspec_rule_matched_packets{vrf=\"default\",rule_id=\"1\"} 10\n"));
+        assert!(text.contains("flowspec_vrf_up{vrf=\"blue\"} 1\n"));
+        assert!(text.contains("flowspec_vrf_up{vrf=\"default\"} 1\n"));
+        assert!(text.contains("flowspec_contain_fallback_packets{vrf=\"blue\"} 1\n"));
+        assert!(text.contains("flowspec_contain_fallback_packets{vrf=\"default\"} 1\n"));
+    }
+
+    // The conjunction says whether the plane is enforcing, and the per-VRF
+    // gauge says which instance broke.
+    #[test]
+    fn agent_up_is_the_conjunction_and_vrf_up_names_the_missing_instance() {
+        let blue = fixture_response();
+        let default = fixture_response();
+        let vrfs = vec![
+            VrfStats {
+                vrf: "blue",
+                stats: Some(&blue),
+                up: true,
+            },
+            VrfStats {
+                vrf: "default",
+                stats: Some(&default),
+                up: false,
+            },
+        ];
+        let text = render(&vrfs, Duration::ZERO);
+        assert!(text.contains("flowspec_agent_up 0\n"), "{text}");
+        assert!(text.contains("flowspec_vrf_up{vrf=\"blue\"} 1\n"), "{text}");
+        assert!(
+            text.contains("flowspec_vrf_up{vrf=\"default\"} 0\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("flowspec_rule_matched_packets{vrf=\"default\",rule_id=\"1\"} 10\n"),
+            "the last counters of a down instance stay served: {text}"
         );
     }
 
@@ -272,31 +383,41 @@ mod tests {
             r#"{"ok":true,"stats":[],"global":{"rule_id":0,"matched":0,"passed":0,"sampled":0,"dropped":0,"marked":0}}"#,
         )
         .expect("a response");
-        let text = render(Some(&response), true, Duration::ZERO);
+        let text = render(&one("default", Some(&response), true), Duration::ZERO);
         assert!(!text.contains("flowspec_contain_"), "{text}");
     }
 
     #[test]
     fn before_the_first_poll_only_up_and_uptime_are_served() {
-        let text = render(None, false, Duration::ZERO);
+        let text = render(&one("default", None, false), Duration::ZERO);
         assert!(text.contains("flowspec_agent_up 0\n"));
         assert!(text.contains("flowspec_agent_uptime_seconds 0\n"));
+        assert!(text.contains("flowspec_vrf_up{vrf=\"default\"} 0\n"));
         assert!(!text.contains("flowspec_rule_"), "{text}");
     }
 
     #[test]
     fn a_failed_poll_keeps_the_last_counters_next_to_up_zero() {
-        let text = render(Some(&fixture_response()), false, Duration::ZERO);
+        let stats = fixture_response();
+        let text = render(&one("default", Some(&stats), false), Duration::ZERO);
         assert!(text.contains("flowspec_agent_up 0\n"));
-        assert!(text.contains("flowspec_rule_matched_packets{rule_id=\"global\"} 10\n"));
+        assert!(
+            text.contains("flowspec_rule_matched_packets{vrf=\"default\",rule_id=\"global\"} 10\n")
+        );
     }
 
     #[test]
     fn a_stats_reply_without_global_counters_serves_no_rule_series() {
         let response: Response =
             serde_json::from_str(r#"{"ok":true,"stats":[]}"#).expect("a response");
-        let text = render(Some(&response), true, Duration::ZERO);
+        let text = render(&one("default", Some(&response), true), Duration::ZERO);
         assert!(!text.contains("flowspec_rule_"), "{text}");
+    }
+
+    #[test]
+    fn an_empty_inventory_reports_the_agent_down() {
+        let text = render(&[], Duration::ZERO);
+        assert!(text.contains("flowspec_agent_up 0\n"), "{text}");
     }
 
     #[test]
