@@ -77,7 +77,8 @@ Start the agent on the interface whose traffic you want policed.
 flowspec-agent --iface eth0 --xdp-mode native --socket /tmp/flowspec.sock
 ```
 
-`--iface` is required.
+`--iface` may repeat: one agent process attaches XDP ingress and TC egress on every named interface.
+`--vrf-table <FILE>` assigns each interface to a VRF and maps route distinguishers to VRFs (see the VPN FlowSpec boundary under Capacity and Boundaries); without it every interface belongs to the VRF named `default`.
 `--xdp-mode` takes `native` (driver XDP) or `generic` (SKB XDP, the default).
 `--socket` defaults to `/run/flowspec/agent.sock`, and `--log-level` takes a tracing filter (default `info`; `RUST_LOG` wins).
 `--redirect-table <FILE>` loads the operator's route-target redirect table (a JSON array of `{target-as2 | target-ipv4 | target-as4, ifindex}` entries; see the redirect boundary under Capacity and Boundaries), and a redirect action that names only its `redirect_id` resolves through it at commit.
@@ -111,6 +112,8 @@ flowspecctl --socket /tmp/flowspec.sock stats     # per-rule and global counters
 `del` and `flush` publish to the data plane right away; pass `--stage` to defer them to a later `commit`.
 `add-nlri` infers the family when only one decodes; a byte string that decodes under both families is rejected, so pass `--family` for numeric-only NLRIs.
 Within one component, `"and": true` on a pair ANDs it with the previous pair (RFC 8955 §4.2.1 ranges), and bitmask components accept `"any": true` for the any-of match.
+With more than one VRF instance every request names its target: `flowspecctl --vrf blue add ...` scopes the operation to that instance, `dump` and `stats` print a `vrf: <name>` header, and rule ids are per instance.
+A request that names an instance the agent does not serve is refused with `unknown_vrf` before any store is touched.
 
 ### With GoBGP
 
@@ -122,7 +125,7 @@ flowspec-gobgp-inject --gobgp 127.0.0.1:50051 --family v4 add \
 ```
 
 The adapter polls gobgpd's FlowSpec global table every `--poll-secs` (default 5) and reconciles the agent's rule set; pass `--neighbor <NAME>` to read one neighbor's ADJ-RIB-In instead (gobgpd v4 cannot list AdjIn without a neighbor name).
-`--family` takes `v4` or `v6`.
+`--family` takes `v4`, `v6`, `vpn-v4` or `vpn-v6`; the `vpn-*` families poll the RD-scoped table and install SAFI 134 rules into the VRF their route distinguisher maps to (see the VPN FlowSpec boundary under Capacity and Boundaries).
 A learned action the adapter cannot represent (for example `traffic-rate-packets`, 0x800c) refuses the rule with an error instead of installing it actionless.
 
 > [!IMPORTANT]
@@ -140,10 +143,12 @@ A learned action the adapter cannot represent (for example `traffic-rate-packets
 flowspec-metrics --listen 127.0.0.1:9105 --socket /run/flowspec/agent.sock --poll-secs 10
 ```
 
-The endpoint exposes `flowspec_rule_matched_packets`, `flowspec_rule_passed_packets`, `flowspec_rule_sampled_packets`, `flowspec_rule_dropped_packets` and `flowspec_rule_marked_packets` with a `rule_id` label per rule, plus the agent's aggregate row as `rule_id="global"`.
-The containment walk's routing counters are `flowspec_contain_capped_packets`, `flowspec_contain_fallback_packets` and `flowspec_contain_candidate_total`, so a rule set that starts overflowing the candidate cap shows up as a rising fallback counter instead of as unexplained work.
-`flowspec_agent_up` is 1 while the last poll succeeded and 0 otherwise, and `flowspec_agent_uptime_seconds` counts the time the agent has been continuously reachable: the control protocol carries no agent start time, so the clock runs from the first successful poll and resets after any failed poll.
+The endpoint exposes `flowspec_rule_matched_packets`, `flowspec_rule_passed_packets`, `flowspec_rule_sampled_packets`, `flowspec_rule_dropped_packets` and `flowspec_rule_marked_packets` with `vrf` and `rule_id` labels per rule, plus the agent's aggregate row as `rule_id="global"` in its own VRF.
+The `vrf` label is always emitted, including single-VRF deployments — a rename from 0.5.0's `rule_id`-only series, announced here because a conditional label would silently change series identity when a deployment gained its first VRF.
+The containment walk's routing counters are `flowspec_contain_capped_packets`, `flowspec_contain_fallback_packets` and `flowspec_contain_candidate_total`, also labelled per VRF, so a rule set that starts overflowing the candidate cap shows up as a rising fallback counter instead of as unexplained work.
+`flowspec_agent_up` is 1 while the last poll succeeded and 0 otherwise, `flowspec_vrf_up{vrf=...}` names which instance an outage is in, and `flowspec_agent_uptime_seconds` counts the time the agent has been continuously reachable: the control protocol carries no agent start time, so the clock runs from the first successful poll and resets after any failed poll.
 While the agent is down the exporter keeps serving the counters from the last successful poll next to `flowspec_agent_up 0`, so scrape series do not churn on an outage.
+The exporter takes the same `--vrf-table <FILE>` the agent does and polls every VRF the table's interfaces name (without it, the single `default` instance).
 For systemd deployments [`systemd/`](systemd) ships unit files for the agent, the gobgpd adapter and the exporter, and [`pkg/PKGBUILD`](pkg/PKGBUILD) packages the binaries and units for Arch Linux.
 
 ## Capacity and Boundaries
@@ -152,7 +157,7 @@ The rule table holds 16,384 rule slots.
 A packet is evaluated against the rules its destination can reach: the entry looks the destination up in that generation's longest-prefix trie, walks the containing prefixes' buckets deepest first and then the family's always suffix, and evaluates at most 64 candidate rules — so the per-packet walk follows the rules a packet can match, not the size of the populated table.
 A packet whose candidates exceed that cap, or whose containing-prefix chain is deeper than 8, evaluates nothing and tail-calls the full table walk instead.
 That fallback is the 16-tier interpreter walk: the table splits into 16 precedence-contiguous tiers of 1,024 slots, each tier its own eBPF program walked by one `bpf_loop` with every scan value carried in map scratch, and the tiers chain by tail calls with the entry pinned to one generation — each tier verifies independently, so the rule count scales with the tier count and the tail-call budget allows up to 32 tiers.
-Both shapes fit the kernel's 1M-instruction verifier budget on kernel 7.2.11: the containment entry measured 772,794 processed verifier instructions (77% of the budget) and the walk-only fallback tier 667,609, and the numbers are re-measured on every data-plane change with the load-only probe because they drift with the ELF layout even when the walk itself is untouched.
+Both shapes fit the kernel's 1M-instruction verifier budget on kernel 7.2.11: the containment entry measured 773,487 processed verifier instructions (77% of the budget) and the walk-only fallback tier 667,609, and the numbers are re-measured on every data-plane change with the load-only probe because they drift with the ELF layout even when the walk itself is untouched.
 The kernel's check_btf hardening requires tail-calling functions to declare an `int` BTF return, which the `#[xdp]` wrapper's `unsigned int` violates, so the tail-calling entries are declared manually.
 At 16,384 rules scenario S34 counted 500,000 packets walked and matched at the table's last slot over its 5 s window (a ≥100,000 pps lower bound — the paced offer was fully absorbed with zero drops, so the walk was never the limiter and its ceiling above this rate is unmeasured): the table is a policy-capacity boundary, not a line-rate claim — 10 Gbps small-frame line rate would need ~14.9 Mpps.
 A rule may use up to 4 flattened match slots (component types plus their {op, value} pairs) and 4 actions; a rule needing more fails at install time with an error instead of silently matching less.
@@ -172,7 +177,11 @@ Further boundaries, each rooted in the bounds above or in the BGP-speaker split 
 
 - **Sampling increments a counter** per matching packet (RFC 8955 §9 counting); packet mirroring or flow export is not implemented.
 - **`traffic-rate-packets` (0x800c)** works through the JSON API; gobgpd's gRPC API has no variant for it, so BGP-learned 0x800c actions are refused by the adapter with an error instead of installing a rule without its intended action.
-- **VPN FlowSpec (SAFI 134) stops at the codec and the gobgpd tooling**: the RD-framed NLRI (RFC 8955 §8, RD types 0/1/2) decodes and encodes in `flowspec-common`, and `flowspec-gobgp-inject --family vpn-v4|vpn-v6 list|add` lists and injects SAFI 134 paths (gobgpd v4 `ListPath`/`AddPath` both carry `VPNFlowSpecNLRI`), but `flowspec-gobgpd` still installs SAFI 133 only because the data plane has one global rule table with no RD/VRF dimension, so an installed VPN rule would apply to every matching packet regardless of VPN.
+- **VPN FlowSpec (SAFI 134) is enforced through per-VRF instances**: the RD-framed NLRI (RFC 8955 §8, RD types 0/1/2) decodes and encodes in `flowspec-common`, `flowspec-gobgp-inject --family vpn-v4|vpn-v6 list|add` lists and injects SAFI 134 paths (gobgpd v4 `ListPath`/`AddPath` both carry `VPNFlowSpecNLRI`), and `flowspec-gobgpd --family vpn-v4|vpn-v6` installs a learned VPN rule into the VRF its route distinguisher maps to.
+  The interface-to-VRF assignment and the RD-to-VRF mapping live in the agent's `--vrf-table <FILE>`: a JSON object with `ifaces` (`{"iface", "vrf"}` entries) and `rds` (one `rd-as2 {asn, assigned}` / `rd-ipv4 {addr, assigned}` / `rd-as4 {asn, assigned}` spelling per entry, RFC 4364 §4.2), re-read when a VPN rule is staged so an out-of-band edit takes effect at the next such rule.
+  Each VRF instance is one full eBPF object load — programs, maps and pins under `/sys/fs/bpf/flowspec/<vrf>`, with `default` keeping the flat base directory — and the VRF count is capped at 8 per agent, with a ninth refused at attach before anything loads.
+  A VPN rule whose RD the table does not map is refused with `vpn_rd_unmapped`, a rule installed in a VRF never applies to another VRF's traffic, and a global (SAFI 133) rule is never merged into named VRFs: install it per VRF with `--vrf` when that is the intent.
+  Withdrawing a published VPN rule is a named residual: the control `del` routes by rule id into the request's own instance and the adapter cannot name the mapped one, so a withdrawn VPN rule stays enforced until a del that routes by RD exists.
 - **RFC 8955 §6 validation** (originator / more-specific checks) is the BGP speaker's job; the adapter consumes already-validated Adj-RIB-In.
   Enable flowspec validation in gobgpd.
 - **Staging is shared between control clients**: a `commit` publishes whatever is staged, whoever staged it.
@@ -186,11 +195,13 @@ Further boundaries, each rooted in the bounds above or in the BGP-speaker split 
 - **Redirect to distinct VRFs per route target** is available through the agent's `--redirect-table <FILE>`: a JSON array of `{target-as2 | target-ipv4 | target-as4, ifindex}` entries mapping one route target (RFC 8955 §7.4) to one egress interface, keyed for the REDIR map by the target's local-administrator value.
   A redirect action submitted without an `ifindex` resolves through this table at commit; a target with no entry leaves the rule unpublished (skipped with a warning) until the table covers it, while explicit (`redirect_id`, `ifindex`) pairs stay authoritative and never consult the table.
   The agent re-reads the file at every commit, so an out-of-band edit takes effect without a restart, and a malformed file keeps the previous table.
+  The `REDIR` map is per VRF instance but an ifindex is global, so an entry pointing at another VRF's interface redirects into it: keep the table's targets VRF-local by policy, the plane does not prevent the crossing.
   The adapter's single `--redirect-ifindex` remains the simple default and still governs BGP-learned redirect rules: the adapter fills the ifindex before the rule reaches the agent (or skips the rule when it is unset), so per-target egress through the table applies to rules submitted over the JSON API.
 - **TC egress filters survive an agent crash on kernels without TCX** (< 6.6): TC attachments made via netlink are not file-backed.
   On TCX kernels (≥ 6.6) and for XDP the attachment dies with the process.
   The next agent start replaces the stale filter; see the Availability subsection.
-- **DSCP marking defers to the end of the packet's walk** (a `bpf_loop` callback cannot reach the packet context): when several marking rules match one packet, the last mark in evaluation order wins and only that rule's Marked counter advances (RFC 8955 §7.3 leaves interfering marks to the implementation); a dropped packet applies no mark, and a later dscp-match rule in the same table sees the packet's original TOS.
+- **DSCP marking defers to the end of the packet's walk** (a `bpf_loop` callback cannot reach the packet context): when several marking rules match one packet, the last mark in evaluation order wins and only that rule's Marked counter advances (RFC 8955 §7.3 leaves interfering marks to the implementation); a dropped packet applies no mark.
+  A later dscp-match rule in the same walk sees the marked value — what the packet will carry — when the marking rule pairs its mark with the terminal action (RFC 8955 §7.3: T set evaluates the subsequent Flow Specifications, T unset stops there), and a packet no marking action has touched matches on its parse-time TOS exactly as before.
 - **Redirect ids cap at 16,384** (the REDIR map matches the rule table): the 16,385th distinct redirect target fails its commit while rule slots remain.
 
 ### Availability
@@ -200,6 +211,7 @@ The XDP hook and the TCX attachment (kernels ≥ 6.6) die with the process, so t
 On kernels without TCX, the TC egress filter survives the crash as a netlink attachment (see the boundary above); the next agent start detects it by its `flowspec_tc` name and replaces it before attaching.
 The detection cannot tell that filter's owner from a filter a second, still-running agent attached, cannot see filters attached under any other name, and cannot tell whether the stale filter carries a different program build.
 The FS-FIB maps (`RULES0`, `RULES1`, `ACTIVE`, `STATS`, `TOKENS`, `REDIR`, `LPM4A`, `LPM4B`, `LPM6A`, `LPM6B`, `BUCKETSA`, `BUCKETSB`, `CONTAIN_CFG`, `CONTAIN_STATS`) are pinned under `/sys/fs/bpf/flowspec`, so a restart reuses them and the previously published rule set keeps running unchanged until the next commit replaces it.
+Named VRF instances pin their own map sets under `/sys/fs/bpf/flowspec/<vrf>`; the `default` instance keeps the flat base directory, so a 0.5.0 deployment upgrades without losing its pins.
 The containment tables are pinned with them because the next commit rewrites a whole generation: the tries are cleaned by reading what the map holds, which is how a restart over reused pins removes a crashed process's keys instead of trusting a memory the new process does not have.
 Counters and token buckets survive the restart with their maps; the store's staged and published views do not, so control clients re-stage at their next poll.
 `/sys/fs/bpf` must be mounted as bpffs and the pin directory is created on start.
@@ -213,7 +225,7 @@ bash qa/vm.sh
 ```
 
 This builds release binaries, packs a custom initramfs, and boots a `qemu-system-aarch64` VM (KVM when available, TCG otherwise; `KERNEL=...` overrides the kernel, `QA_TIMEOUT=...` the timeout).
-The agent runs as root on a veth topology whose peer sits in a separate network namespace, so traffic actually crosses the hooked interface, and the scenario driver exercises every RFC 8955 and RFC 8956 match type and action over the wire — one scenario per behavior, S3 through S41 plus S43 (S32 fills all 16,384 slots and checks per-rule stats isolation across the 16-tier walk, S33 checks that the 16,385th add is refused with `rule_table_full`, S34 derives the sustained walked rate from the sample counter over a fixed 5-second window, S35 pins the cross-tier stop carry, S40 drives the QinQ/MPLS/PPPoE parser coverage with forged L2 frames, S41 pins the counter and token-bucket migration across a slot shift, S43 the reduced one-frame burst floor).
+The agent runs as root on a veth topology with three hooked interfaces (one in the default VRF, two in the blue VRF) whose peers sit in separate network namespaces, so traffic actually crosses the hooked interfaces, and the scenario driver exercises every RFC 8955 and RFC 8956 match type and action over the wire — one scenario per behavior, S3 through S52 (S32 fills all 16,384 slots and checks per-rule stats isolation across the 16-tier walk, S33 checks that the 16,385th add is refused with `rule_table_full`, S34 derives the sustained walked rate from the sample counter over a fixed 5-second window, S35 pins the cross-tier stop carry, S39 enforces a SAFI 134 rule in its mapped VRF and refuses an unmapped one, S40 drives the QinQ/MPLS/PPPoE parser coverage with forged L2 frames, S41 pins the counter and token-bucket migration across a slot shift, S43 the reduced one-frame burst floor, S44 through S47 the containment walk's equivalence, stale-key, offset and overflow obligations, S48 and S49 the per-VRF independent tables and the multi-NIC shared policy, S50 the nine-VRF attach failure, S51 the two-CPU policer aggregate, S52 the same-walk DSCP mark-then-match).
 Each scenario's premise and its RFC reference are documented next to its implementation in [`qa/qa-scenarios.sh`](qa/qa-scenarios.sh).
 
 The harness prints one `SCENARIO <name> PASS/FAIL` line per scenario and a final `QA_RESULT pass=N fail=M`; the guest's ELF identity (`FLOWSPEC_ELF_MD5`) must match the host build or the round fails even when every scenario passes.
