@@ -17,7 +17,7 @@
 
 use std::time::Duration;
 
-use flowspec_common::proto::{Response, RuleStatsJson};
+use flowspec_common::proto::{ContainStatsJson, Response, RuleStatsJson};
 
 /// One stats row reader: the counter a metric family reads out of a
 /// [`RuleStatsJson`] row.
@@ -55,6 +55,30 @@ const COUNTERS: [(&str, &str, RowCounter); 5] = [
 
 /// Label value of the agent's aggregate stats row.
 const GLOBAL_LABEL: &str = "global";
+
+/// One containment counter reader: the counter a metric family reads out of
+/// the stats reply's containment block.
+type ContainCounter = fn(&ContainStatsJson) -> u64;
+
+/// One containment counter family: the metric name, its help line and the
+/// counter it reads out of the stats reply's containment block.
+const CONTAIN_COUNTERS: [(&str, &str, ContainCounter); 3] = [
+    (
+        "flowspec_contain_capped_packets",
+        "Packets the containment walk covered within the candidate cap.",
+        |c| c.capped,
+    ),
+    (
+        "flowspec_contain_fallback_packets",
+        "Packets whose candidate set overflowed the cap and were walked by the shipped tier chain.",
+        |c| c.fallbacks,
+    ),
+    (
+        "flowspec_contain_candidate_total",
+        "Sum of the candidate counts the capped containment walks evaluated.",
+        |c| c.candidates,
+    ),
+];
 
 /// Render the Prometheus text body for one snapshot.
 ///
@@ -99,6 +123,21 @@ pub fn render(stats: Option<&Response>, up: bool, uptime: Duration) -> String {
             push_counter(&mut out, name, &row.rule_id.to_string(), read(row));
         }
         push_counter(&mut out, name, GLOBAL_LABEL, read(global));
+    }
+    if let Some(contain) = &stats.contain {
+        for (name, help, read) in CONTAIN_COUNTERS {
+            out.push_str("# HELP ");
+            out.push_str(name);
+            out.push(' ');
+            out.push_str(help);
+            out.push_str("\n# TYPE ");
+            out.push_str(name);
+            out.push_str(" counter\n");
+            out.push_str(name);
+            out.push(' ');
+            out.push_str(&read(contain).to_string());
+            out.push('\n');
+        }
     }
     out
 }
@@ -174,7 +213,7 @@ mod tests {
         // The fixture stats reply of the flowspecctl client tests, parsed the
         // same way the exporter parses it off the socket.
         serde_json::from_str(
-            r#"{"ok":true,"stats":[{"rule_id":1,"matched":10,"passed":8,"sampled":2,"dropped":1,"marked":0},{"rule_id":12,"matched":0,"passed":0,"sampled":0,"dropped":0,"marked":0}],"global":{"rule_id":0,"matched":10,"passed":8,"sampled":2,"dropped":1,"marked":0}}"#,
+            r#"{"ok":true,"stats":[{"rule_id":1,"matched":10,"passed":8,"sampled":2,"dropped":1,"marked":0},{"rule_id":12,"matched":0,"passed":0,"sampled":0,"dropped":0,"marked":0}],"global":{"rule_id":0,"matched":10,"passed":8,"sampled":2,"dropped":1,"marked":0},"contain":{"capped":9,"fallbacks":1,"candidates":120}}"#,
         )
         .expect("a response")
     }
@@ -214,8 +253,27 @@ mod tests {
              # TYPE flowspec_rule_marked_packets counter\n\
              flowspec_rule_marked_packets{rule_id=\"1\"} 0\n\
              flowspec_rule_marked_packets{rule_id=\"12\"} 0\n\
-             flowspec_rule_marked_packets{rule_id=\"global\"} 0\n"
+             flowspec_rule_marked_packets{rule_id=\"global\"} 0\n\
+             # HELP flowspec_contain_capped_packets Packets the containment walk covered within the candidate cap.\n\
+             # TYPE flowspec_contain_capped_packets counter\n\
+             flowspec_contain_capped_packets 9\n\
+             # HELP flowspec_contain_fallback_packets Packets whose candidate set overflowed the cap and were walked by the shipped tier chain.\n\
+             # TYPE flowspec_contain_fallback_packets counter\n\
+             flowspec_contain_fallback_packets 1\n\
+             # HELP flowspec_contain_candidate_total Sum of the candidate counts the capped containment walks evaluated.\n\
+             # TYPE flowspec_contain_candidate_total counter\n\
+             flowspec_contain_candidate_total 120\n"
         );
+    }
+
+    #[test]
+    fn a_stats_reply_without_the_containment_counters_serves_no_containment_series() {
+        let response: Response = serde_json::from_str(
+            r#"{"ok":true,"stats":[],"global":{"rule_id":0,"matched":0,"passed":0,"sampled":0,"dropped":0,"marked":0}}"#,
+        )
+        .expect("a response");
+        let text = render(Some(&response), true, Duration::ZERO);
+        assert!(!text.contains("flowspec_contain_"), "{text}");
     }
 
     #[test]
