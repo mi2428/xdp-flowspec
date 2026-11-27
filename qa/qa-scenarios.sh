@@ -1216,11 +1216,13 @@ scenario_s24f() {
     # cannot decode its protocol: the header it names lives in the first
     # fragment alone. RFC 8956 §7 leaves the type-3 component unenforced for
     # such a packet, so the group is satisfied and the prefix decides - the tail
-    # fragment IS policed by a rule naming TCP. The sample rule with the same
-    # match proves the walk saw the packet, so a zero Dropped cannot pass for
-    # "the frame never arrived".
+    # fragment IS policed by a rule naming TCP. The sample rule pairs sample
+    # with the terminal action (RFC 8955 §7.3: T set evaluates the subsequent
+    # Flow Specifications, T unset stops at this rule) so the walk reaches the
+    # drop rule, and its presence proves a zero Dropped cannot pass for "the
+    # frame never arrived".
     match='[{"type":"dst-prefix","addr":"'"$B_IP6"'","prefix_len":128},{"type":"ip-protocol","op":"eq","value":6}]'
-    id_seen=$(add_rule6 "$match" '[{"kind":"traffic-action","sample":true}]') || id_seen=""
+    id_seen=$(add_rule6 "$match" '[{"kind":"traffic-action","sample":true,"terminal":true}]') || id_seen=""
     id_drop=$(add_rule6 "$match" '[{"kind":"discard"}]') || id_drop=""
     if [ -z "$id_seen" ] || [ -z "$id_drop" ]; then
         fail "$name" "the agent rejected the tail-fragment pair (seen=${id_seen:-none} drop=${id_drop:-none})"
@@ -3729,12 +3731,15 @@ scenario_s53() {
     # rule then drops the policed packets. A dropped packet never reaches the
     # wire, so it must not charge Marked: marked == offered - dropped, the whole
     # of that number is accounted for by the two counters, and the packets that
-    # did reach the receiver carry DSCP 46.
+    # did reach the receiver carry DSCP 46. Both rules pair their primary
+    # action with the terminal action (RFC 8955 §7.3: T set evaluates the
+    # subsequent Flow Specifications, T unset stops at this rule) - without it
+    # the mark rule ends the walk and the rate rule never evaluates.
     ctl flush >/dev/null 2>&1
     ctl commit >/dev/null 2>&1
     match='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":7521},{"type":"ip-protocol","op":"eq","value":17}]'
-    id_mark=$(add_rule "$match" '[{"kind":"mark","dscp":46}]') || id_mark=""
-    id_rate=$(add_rule "$match" '[{"kind":"rate-limit","bytes_per_sec":2000.0}]') || id_rate=""
+    id_mark=$(add_rule "$match" '[{"kind":"mark","dscp":46},{"kind":"traffic-action","terminal":true}]') || id_mark=""
+    id_rate=$(add_rule "$match" '[{"kind":"rate-limit","bytes_per_sec":2000.0},{"kind":"traffic-action","terminal":true}]') || id_rate=""
     if [ -z "$id_mark" ] || [ -z "$id_rate" ]; then
         fail "$name" "the agent rejected a co-match rule (mark=${id_mark:-none} rate=${id_rate:-none})"
         return
@@ -3776,15 +3781,15 @@ scenario_s53() {
 scenario_s54() {
     name="S54 co-match rate-then-mark"
     # The same policy as S53 with the two rules the other way round: the rate
-    # rule keeps the lower id, so a dropped packet stops the walk before the
-    # mark rule ever matches it. Both orders must report the same Marked - what
-    # reached the wire - and here that also means the mark rule's Matched is the
-    # delivered count rather than the offered one.
+    # rule keeps the lower id and both rules carry the terminal action (RFC
+    # 8955 §7.3), so the walk reaches the mark rule for every packet the
+    # policer passes: mark.matched == delivered, and a dropped packet charges
+    # no Marked - the F3 honesty holds in either rule order.
     ctl flush >/dev/null 2>&1
     ctl commit >/dev/null 2>&1
     match='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":7522},{"type":"ip-protocol","op":"eq","value":17}]'
-    id_rate=$(add_rule "$match" '[{"kind":"rate-limit","bytes_per_sec":2000.0}]') || id_rate=""
-    id_mark=$(add_rule "$match" '[{"kind":"mark","dscp":46}]') || id_mark=""
+    id_rate=$(add_rule "$match" '[{"kind":"rate-limit","bytes_per_sec":2000.0},{"kind":"traffic-action","terminal":true}]') || id_rate=""
+    id_mark=$(add_rule "$match" '[{"kind":"mark","dscp":46},{"kind":"traffic-action","terminal":true}]') || id_mark=""
     if [ -z "$id_mark" ] || [ -z "$id_rate" ]; then
         fail "$name" "the agent rejected a co-match rule (rate=${id_rate:-none} mark=${id_mark:-none})"
         return
