@@ -387,7 +387,7 @@ checksum = "5905ec755cc8386d7928353e4d356d2be3e89e81e5ca01fe630a1ca4d08dc175"
 
 [[package]]
 name = "flowspec-agent"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "aya",
@@ -405,7 +405,7 @@ dependencies = [
 
 [[package]]
 name = "flowspec-common"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -413,7 +413,7 @@ dependencies = [
 
 [[package]]
 name = "flowspec-ctl"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -423,7 +423,7 @@ dependencies = [
 
 [[package]]
 name = "flowspec-ebpf"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "aya-ebpf",
  "flowspec-common",
@@ -431,7 +431,7 @@ dependencies = [
 
 [[package]]
 name = "flowspec-gobgp"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -448,7 +448,7 @@ dependencies = [
 
 [[package]]
 name = "flowspec-metrics"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -462,7 +462,7 @@ dependencies = [
 
 [[package]]
 name = "flowspec-qa"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "clap",

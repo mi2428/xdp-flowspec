@@ -1,6 +1,6 @@
 [package]
 name = "flowspec-qa"
-version = "0.5.0"
+version = "0.6.0"
 authors = ["mi2428"]
 edition = "2021"
 description = "Traffic generator for the flowspec data-plane QA VM"
