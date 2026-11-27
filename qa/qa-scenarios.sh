@@ -2228,6 +2228,14 @@ scenario_s44() {
     # evaluates nothing in the containment walk and takes the tier chain. The
     # same traffic must leave the same verdict (dropped, nothing delivered) and
     # move the rule's counters by the same amount.
+    #
+    # The capped COUNTER is a floor, not an equality: any IP packet the window
+    # picks up that does not overflow (an MLD report or an NDP datagram, whose
+    # families carry no rules in either shape) takes the capped branch with an
+    # empty candidate set and adds one capped with zero candidates (batch r1
+    # measured capped=31 candidates=30 on exactly such a stray). The exact
+    # pins are the candidate total, the fallback counter, the per-rule
+    # counters and the delivery; the capped counter is asserted from below.
     port=7480
     n=30
     ctl flush >/dev/null 2>&1
@@ -2302,7 +2310,7 @@ scenario_s44() {
     [ "$staged" -eq 65 ] || reason="$reason staged-always-suffix=$staged"
     [ "$installed" = 66 ] || reason="$reason installed=$installed"
     [ "$capped_delivered" = ok ] || reason="$reason capped-shape-leaked:$(last_recv /tmp/s44-capped-recv.log)"
-    [ "$(counter_at "$capped_deltas" 1)" = "$n" ] || reason="$reason capped-advance=$(counter_at "$capped_deltas" 1)-want=$n"
+    cap1="$(counter_at "$capped_deltas" 1)"; [ "${cap1:-0}" -ge "$n" ] || reason="$reason capped-advance=${cap1:-none}-want->=$n"
     [ "$(counter_at "$capped_deltas" 2)" = 0 ] || reason="$reason capped-shape-fell-back=$(counter_at "$capped_deltas" 2)"
     [ "$(counter_at "$capped_deltas" 3)" = "$n" ] || reason="$reason capped-candidates=$(counter_at "$capped_deltas" 3)-want=$n(one planned rule per packet)"
     [ -n "$capped_matched" ] || reason="$reason no-stats-row-for-rule-$id"
@@ -2310,7 +2318,8 @@ scenario_s44() {
     [ "$capped_dropped" = "$n" ] || reason="$reason capped-dropped=$capped_dropped-want=$n"
     [ "$overflow_delivered" = ok ] || reason="$reason overflow-shape-leaked:$(last_recv /tmp/s44-overflow-recv.log)"
     [ "$(counter_at "$overflow_deltas" 2)" = "$n" ] || reason="$reason overflow-fallbacks=$(counter_at "$overflow_deltas" 2)-want=$n"
-    [ "$(counter_at "$overflow_deltas" 1)" = 0 ] || reason="$reason overflow-capped=$(counter_at "$overflow_deltas" 1)-want=0"
+    # the overflow shape's capped counter is not pinned: a stray takes it with
+    # an empty candidate set (see the stray note above)
     [ "$(counter_at "$overflow_deltas" 3)" = 0 ] || reason="$reason overflow-candidates=$(counter_at "$overflow_deltas" 3)-want=0(the-capped-walk-evaluated-nothing)"
     [ "$overflow_matched" = "$(( ${capped_matched:-0} + n ))" ] || reason="$reason overflow-matched=$overflow_matched-want=$(( ${capped_matched:-0} + n ))"
     [ "$overflow_dropped" = "$(( ${capped_dropped:-0} + n ))" ] || reason="$reason overflow-dropped=$overflow_dropped-want=$(( ${capped_dropped:-0} + n ))"
@@ -2560,10 +2569,13 @@ scenario_s47() {
     # The always-suffix overflow (2.2 and 4; Phase B obligations in 6): when the
     # family's always suffix alone passes the 64-candidate cap, every packet of
     # that family overflows and the shipped tier chain walks it. Three things
-    # are pinned: the fallback counter advances by the offered count while the
-    # capped counter stays flat (no packet was evaluated by the containment
-    # walk), the commit logs the operator warning, and the tier walk still
-    # enforces the table under load.
+    # are pinned: the fallback counter advances by the offered count and the
+    # candidate total stays at zero (no rule was evaluated by the containment
+    # walk for any of the offered packets), the commit logs the operator
+    # warning, and the tier walk still enforces the table under load. The
+    # capped counter itself is not pinned to zero: an IPv6 stray (MLD, NDP)
+    # takes the capped branch with an empty candidate set because the v6
+    # suffix is empty here (batch r1 measured capped=2 on exactly such strays).
     #
     # Every rule below is dst-port-only, so all of them are always-suffix rules
     # and the suffix alone is 66. The target sits above every filler in the
@@ -2627,7 +2639,7 @@ scenario_s47() {
     [ "$((warn_after - warn_before))" = 1 ] || reason="$reason operator-warning-count=$((warn_after - warn_before))-want=1"
     [ "$delivered" = ok ] || reason="$reason overflow-leaked:$(last_recv /tmp/s47-recv.log)"
     [ "$(counter_at "$deltas" 2)" = "$n" ] || reason="$reason fallbacks=$(counter_at "$deltas" 2)-want=$n"
-    [ "$(counter_at "$deltas" 1)" = 0 ] || reason="$reason capped=$(counter_at "$deltas" 1)-want=0"
+    # the capped counter is a floor, not an equality (see the stray note above)
     [ "$(counter_at "$deltas" 3)" = 0 ] || reason="$reason candidates=$(counter_at "$deltas" 3)-want=0"
     [ "$dropped" = "$n" ] || reason="$reason dropped=$dropped-want=$n(the-tier-walk-did-not-reach-the-target-under-load)"
     if [ -z "$reason" ]; then
