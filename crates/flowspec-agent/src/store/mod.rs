@@ -32,10 +32,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use flowspec_common::fib::{rule_precedence, FsRuleEntry, StatsKind, MAX_RULES};
-use flowspec_common::proto::{DumpedRule, RuleJson, RuleStatsJson};
+use flowspec_common::fib::{
+    FsRuleEntry, StatsKind, CONTAIN_ROW_CANDIDATES, CONTAIN_ROW_CAPPED, CONTAIN_ROW_FALLBACKS,
+    CONTAIN_STATS_ROWS, MAX_CONTAIN_CANDIDATES, MAX_RULES,
+};
+use flowspec_common::proto::{ContainStatsJson, DumpedRule, RuleJson, RuleStatsJson};
 
-use crate::convert::{invalid, prepare_rule, InvalidRule};
+use crate::contain::{publish_order, ContainPlan, SlotKey};
+use crate::convert::{family_name, invalid, prepare_rule, InvalidRule};
 use crate::dump::rule_json;
 use crate::redirect_table::RedirectTable;
 
@@ -65,6 +69,14 @@ pub(crate) trait FibBackend: Send {
     /// Program the REDIR entries the published rule set resolves to
     /// (REDIR map key = redirect id, value = egress ifindex).
     fn write_redirects(&mut self, entries: &[(u32, u32)]) -> Result<()>;
+    /// Write the containment tables of `buffer`'s generation: each family's
+    /// prefix trie (the keys the trie holds and this plan lacks are removed
+    /// first), the bucket rows, and the boundaries row. The store calls this
+    /// while `buffer` is still retired, next to the rule write it belongs to.
+    fn write_containment(&mut self, buffer: u32, plan: &ContainPlan) -> Result<()>;
+    /// The containment walk's counters, summed over CPUs: rows
+    /// [`CONTAIN_ROW_CAPPED`] and neighbours.
+    fn read_contain_stats(&mut self) -> Result<[u64; CONTAIN_STATS_ROWS as usize]>;
     /// Drop REDIR entries that no published rule references anymore.
     fn remove_redirects(&mut self, ids: &[u32]) -> Result<()>;
     /// Move each rule's per-CPU STATS/TOKENS rows to the slot it takes in
@@ -186,6 +198,14 @@ impl From<anyhow::Error> for StoreError {
     fn from(err: anyhow::Error) -> Self {
         Self::Backend(err)
     }
+}
+
+/// One stats reply: the per-rule rows, the data plane's no-match row, and the
+/// containment walk's routing counters.
+pub(crate) struct StatsSnapshot {
+    pub(crate) per_rule: Vec<RuleStatsJson>,
+    pub(crate) global: RuleStatsJson,
+    pub(crate) contain: ContainStatsJson,
 }
 
 #[derive(Clone, Debug)]
@@ -440,7 +460,16 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
             });
         }
         published.sort_by(|left, right| {
-            rule_precedence(&left.entry, &right.entry).then(left.id.cmp(&right.id))
+            publish_order(
+                SlotKey {
+                    entry: &left.entry,
+                    id: left.id,
+                },
+                SlotKey {
+                    entry: &right.entry,
+                    id: right.id,
+                },
+            )
         });
         let entries: Vec<FsRuleEntry> = published.iter().map(|rule| rule.entry).collect();
         let redirects = published_redirects(&published)?;
@@ -500,6 +529,20 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
         // publishing re-granted its token bucket and wiped counters that the
         // outgoing set was still updating (E6).
         self.backend.write_rules(buffer, &entries)?;
+        // The containment tables belong to the same retired generation, so the
+        // first packet that pins `buffer` finds the tries, the bucket rows and
+        // the family boundaries that match the slots it walks. The backend
+        // removes the keys this plan no longer names before it inserts (C2).
+        let plan = ContainPlan::from_slots(&entries);
+        self.backend.write_containment(buffer, &plan)?;
+        if let Some((family, candidates)) = plan.suffix_overflow() {
+            tracing::warn!(
+                family = family_name(family),
+                candidates,
+                cap = MAX_CONTAIN_CANDIDATES,
+                "the containment always suffix alone exceeds the candidate cap: every packet of this family takes the full tier walk until the set shrinks"
+            );
+        }
         // The new slot's counters and bucket must be the rule's own the
         // instant a packet can first match there, so the rows move before
         // the flip. A packet counted during the swap still lands in the old
@@ -616,7 +659,7 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
         (rules, self.committed)
     }
 
-    pub(crate) fn stats(&mut self) -> Result<(Vec<RuleStatsJson>, RuleStatsJson), StoreError> {
+    pub(crate) fn stats(&mut self) -> Result<StatsSnapshot, StoreError> {
         let mut per_rule = Vec::with_capacity(self.active.len());
         let mut global = RuleStatsJson::default();
         for (slot, rule) in self.active.iter().enumerate() {
@@ -625,7 +668,16 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
             per_rule.push(rule_stats(rule.id, counts));
         }
         add_counts(&mut global, self.backend.read_global_stats()?);
-        Ok((per_rule, global))
+        let contain = self.backend.read_contain_stats()?;
+        Ok(StatsSnapshot {
+            per_rule,
+            global,
+            contain: ContainStatsJson {
+                capped: contain[CONTAIN_ROW_CAPPED as usize],
+                fallbacks: contain[CONTAIN_ROW_FALLBACKS as usize],
+                candidates: contain[CONTAIN_ROW_CANDIDATES as usize],
+            },
+        })
     }
 
     /// The id of a staged rule with this exact entry and redirect resolution,

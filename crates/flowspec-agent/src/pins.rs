@@ -18,7 +18,10 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use flowspec_common::fib::{MAP_ACTIVE, MAP_REDIR, MAP_RULES0, MAP_RULES1, MAP_STATS, MAP_TOKENS};
+use flowspec_common::fib::{
+    MAP_ACTIVE, MAP_BUCKETSA, MAP_BUCKETSB, MAP_CONTAIN_CFG, MAP_CONTAIN_STATS, MAP_LPM4A,
+    MAP_LPM4B, MAP_LPM6A, MAP_LPM6B, MAP_REDIR, MAP_RULES0, MAP_RULES1, MAP_STATS, MAP_TOKENS,
+};
 
 /// Default bpffs directory the FS-FIB maps are pinned under.
 pub(crate) const DEFAULT_PIN_DIR: &str = "/sys/fs/bpf/flowspec";
@@ -26,9 +29,26 @@ pub(crate) const DEFAULT_PIN_DIR: &str = "/sys/fs/bpf/flowspec";
 /// The FS-FIB maps whose contents must survive an agent restart.
 ///
 /// TIERS_XDP/TIERS_TC are rewired from freshly loaded programs at every
-/// start and STATE/AYA_LOGS are per-process, so none of them belongs here.
+/// start, STATE/AYA_LOGS are per-process, and RUNS/PLANNED are the containment
+/// walk's per-packet scratch, so none of them belongs here. The containment
+/// tries, bucket tables, boundaries and counters do: a restart republishes a
+/// generation whose previous content it never saw, and both the trie clean-up
+/// and the counter continuity depend on the maps holding that content.
 pub(crate) const PINNED_MAPS: &[&str] = &[
-    MAP_RULES0, MAP_RULES1, MAP_ACTIVE, MAP_STATS, MAP_TOKENS, MAP_REDIR,
+    MAP_RULES0,
+    MAP_RULES1,
+    MAP_ACTIVE,
+    MAP_STATS,
+    MAP_TOKENS,
+    MAP_REDIR,
+    MAP_LPM4A,
+    MAP_LPM4B,
+    MAP_LPM6A,
+    MAP_LPM6B,
+    MAP_BUCKETSA,
+    MAP_BUCKETSB,
+    MAP_CONTAIN_CFG,
+    MAP_CONTAIN_STATS,
 ];
 
 /// The (map, absolute pin path) pairs handed to `EbpfLoader::map_pin_path`.
@@ -103,7 +123,7 @@ mod tests {
     }
 
     #[test]
-    fn the_pin_plan_covers_exactly_the_six_fib_maps() {
+    fn the_pin_plan_covers_exactly_the_fib_and_containment_maps() {
         let dir = Path::new("/sys/fs/bpf/flowspec");
         let paths: Vec<_> = pin_paths(dir).collect();
         assert_eq!(paths.len(), PINNED_MAPS.len());
@@ -119,6 +139,21 @@ mod tests {
         assert!(
             named.contains(MAP_STATS) && named.contains(MAP_TOKENS) && named.contains(MAP_REDIR)
         );
+        // A containment map left out of the plan is emptied on restart while
+        // ACTIVE still names a generation whose trie is gone: the rule table
+        // would look empty and every packet would pass.
+        for map in [
+            MAP_LPM4A,
+            MAP_LPM4B,
+            MAP_LPM6A,
+            MAP_LPM6B,
+            MAP_BUCKETSA,
+            MAP_BUCKETSB,
+            MAP_CONTAIN_CFG,
+            MAP_CONTAIN_STATS,
+        ] {
+            assert!(named.contains(map), "{map} must be pinned");
+        }
     }
 
     #[test]

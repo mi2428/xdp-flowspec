@@ -4,10 +4,12 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
-use flowspec_common::fib::{FsRuleEntry, StatsKind};
+use flowspec_common::fib::{Bucket, ContainCfg, FsRuleEntry, StatsKind, CONTAIN_STATS_ROWS};
 use flowspec_common::proto::{ActionJson, ComponentJson, Op, PairJson, RuleJson};
+use flowspec_common::wire::Family;
 
 use crate::backend::MapTokenBucket;
+use crate::contain::{ContainPlan, PrefixKey};
 use crate::store::{Clock, FibBackend, SlotMove};
 
 pub(crate) fn prefix(typ: &str, addr: &str, prefix_len: u8) -> ComponentJson {
@@ -176,6 +178,18 @@ fn injected(flag: &std::sync::atomic::AtomicBool) -> Result<()> {
 /// assertion; the real maps hold the host's CPU count.
 pub(crate) const FAKE_CPUS: usize = 3;
 
+/// The containment tables one commit wrote into one buffer, as the store
+/// computed them.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FakeContain {
+    pub(crate) cfg: ContainCfg,
+    pub(crate) rows: Vec<Bucket>,
+    /// The IPv4 trie's entries, key to bucket id, in insert order.
+    pub(crate) v4_keys: Vec<(PrefixKey, u32)>,
+    /// The IPv6 trie's entries, key to bucket id, in insert order.
+    pub(crate) v6_keys: Vec<(PrefixKey, u32)>,
+}
+
 #[derive(Default)]
 pub(crate) struct FakeFib {
     pub(crate) faults: std::sync::Arc<Faults>,
@@ -184,6 +198,9 @@ pub(crate) struct FakeFib {
     pub(crate) flips: Vec<u32>,
     pub(crate) redirects: Vec<(u32, u32)>,
     pub(crate) removed_redirects: Vec<u32>,
+    /// The containment tables per buffer, `None` until a commit wrote them.
+    pub(crate) contain: [Option<FakeContain>; 2],
+    pub(crate) contain_stats: [u64; CONTAIN_STATS_ROWS as usize],
     /// STATS rows, `[slot][cpu][kind]`: the per-CPU shape of the real map.
     pub(crate) stats: Vec<Vec<[u64; StatsKind::COUNT]>>,
     /// TOKENS rows, `[slot][cpu]`: one bucket per CPU.
@@ -329,6 +346,32 @@ impl FibBackend for FakeFib {
 
     fn read_global_stats(&mut self) -> Result<[u64; StatsKind::COUNT]> {
         Ok(self.global_stats)
+    }
+
+    fn write_containment(&mut self, buffer: u32, plan: &ContainPlan) -> Result<()> {
+        self.calls.push("write_containment");
+        let mut record = FakeContain {
+            cfg: plan.cfg(),
+            rows: plan.bucket_rows(),
+            ..FakeContain::default()
+        };
+        for (family, family_plan) in plan.families() {
+            let keys = family_plan
+                .buckets
+                .iter()
+                .enumerate()
+                .map(|(index, bucket)| (bucket.key, family_plan.bucket_id(index)));
+            match family {
+                Family::Ipv4 => record.v4_keys.extend(keys),
+                Family::Ipv6 => record.v6_keys.extend(keys),
+            }
+        }
+        self.contain[usize::try_from(buffer).expect("a buffer index fits usize")] = Some(record);
+        Ok(())
+    }
+
+    fn read_contain_stats(&mut self) -> Result<[u64; CONTAIN_STATS_ROWS as usize]> {
+        Ok(self.contain_stats)
     }
 }
 

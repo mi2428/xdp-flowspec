@@ -416,10 +416,11 @@ where
             }
         }
         Request::Stats => match store.stats() {
-            Ok((stats, global)) => Response {
+            Ok(snapshot) => Response {
                 ok: true,
-                stats: Some(stats),
-                global: Some(global),
+                stats: Some(snapshot.per_rule),
+                global: Some(snapshot.global),
+                contain: Some(snapshot.contain),
                 ..Default::default()
             },
             Err(err) => Response::err(err.code(), err.to_string()),
