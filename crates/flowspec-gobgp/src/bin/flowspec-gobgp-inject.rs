@@ -41,6 +41,27 @@ impl FamilyArg {
         }
     }
 
+    /// The family name as the operator spells it on the command line.
+    fn label(self) -> &'static str {
+        match self {
+            Self::V4 => "v4",
+            Self::V6 => "v6",
+            Self::VpnV4 => "vpn-v4",
+            Self::VpnV6 => "vpn-v6",
+        }
+    }
+
+    /// The other SAFI of the same address family: the table an operator most
+    /// likely meant when the requested one is empty.
+    fn sibling(self) -> Self {
+        match self {
+            Self::V4 => Self::VpnV4,
+            Self::VpnV4 => Self::V4,
+            Self::V6 => Self::VpnV6,
+            Self::VpnV6 => Self::V6,
+        }
+    }
+
     /// SAFI 134 frames the components behind a route distinguisher.
     fn is_vpn(self) -> bool {
         matches!(self, Self::VpnV4 | Self::VpnV6)
@@ -87,6 +108,12 @@ enum Command {
         #[arg(long, value_name = "PATH")]
         agent: Option<PathBuf>,
     },
+    /// Withdraw one FlowSpec route from gobgpd's table.
+    Del {
+        /// Framed NLRI hex (outer length included), as `add --nlri` took it.
+        #[arg(long, value_name = "HEX")]
+        nlri: String,
+    },
     /// Print the global FlowSpec table as NLRI hex and actions JSON.
     List,
 }
@@ -101,8 +128,56 @@ async fn main() -> Result<()> {
             action,
             agent,
         } => add(&args.gobgp, family, nlri, action, agent.as_deref()).await,
+        Command::Del { nlri } => delete(&args.gobgp, family, nlri).await,
         Command::List => list(&args.gobgp, family).await,
     }
+}
+
+/// The path one framed NLRI hex describes in `family`'s table: the shape both
+/// `AddPath` and `DeletePath` take.
+fn path_of(family: FamilyArg, frame: &[u8]) -> Result<api::Path> {
+    let consumed = if family.is_vpn() {
+        parse_vpn_nlri_frame(frame, family.family())
+            .context("the NLRI hex is not a framed VPN FlowSpec NLRI (RFC 8955 §8)")?
+            .1
+    } else {
+        parse_nlri_frame(frame, family.family())
+            .context("the NLRI hex is not a framed FlowSpec NLRI")?
+            .1
+    };
+    if consumed != frame.len() {
+        bail!(
+            "{} octets follow the framed NLRI; the hex must hold exactly one rule",
+            frame.len() - consumed
+        );
+    }
+    Ok(api::Path {
+        family: Some(family.api_family()),
+        nlri_binary: frame.to_vec(),
+        ..api::Path::default()
+    })
+}
+
+async fn delete(gobgp: &str, family: FamilyArg, nlri: &str) -> Result<()> {
+    let frame = decode_hex(nlri)?;
+    let path = path_of(family, &frame)?;
+    let mut client = connect(gobgp).await?;
+    client
+        .delete_path(api::DeletePathRequest {
+            table_type: i32::from(api::TableType::Global),
+            vrf_id: String::new(),
+            family: Some(family.api_family()),
+            path: Some(path),
+            uuid: Vec::new(),
+        })
+        .await
+        .with_context(|| format!("withdrawing the route from gobgpd at {gobgp}"))?;
+    println!(
+        "WITHDRAWN nlri_hex={} family={} gobgp={gobgp}",
+        to_hex(&frame),
+        family.label()
+    );
+    Ok(())
 }
 
 async fn add(
@@ -200,6 +275,23 @@ async fn list(gobgp: &str, family: FamilyArg) -> Result<()> {
         }
     }
     eprintln!("{shown} FlowSpec path(s) in the gobgpd global table");
+    if shown == 0 {
+        // An empty table for the requested family is not the same as an empty
+        // feed: a VPN-only gobgpd answers `list --family v4` with nothing, and
+        // a pre-flight check that reads that as "no routes" is wrong.
+        let sibling = family.sibling();
+        if let Ok(other) = list_paths(gobgp, sibling).await {
+            if !other.is_empty() {
+                eprintln!(
+                    "warning: the {} table is empty but the {} table holds {} path(s); pass --family {} to read it",
+                    family.label(),
+                    sibling.label(),
+                    other.len(),
+                    sibling.label()
+                );
+            }
+        }
+    }
     Ok(())
 }
 
@@ -294,5 +386,37 @@ mod tests {
         );
         assert!(!FamilyArg::V4.is_vpn());
         assert!(!FamilyArg::V6.is_vpn());
+    }
+
+    // An empty table for the requested family is not an empty feed: the other
+    // SAFI of the same family is what `list` warns about.
+    #[test]
+    fn each_family_names_its_other_safi() {
+        for (family, sibling, label) in [
+            (FamilyArg::V4, FamilyArg::VpnV4, "v4"),
+            (FamilyArg::VpnV4, FamilyArg::V4, "vpn-v4"),
+            (FamilyArg::V6, FamilyArg::VpnV6, "v6"),
+            (FamilyArg::VpnV6, FamilyArg::V6, "vpn-v6"),
+        ] {
+            assert_eq!(family.sibling(), sibling);
+            assert_eq!(family.label(), label);
+            assert_eq!(family.family(), sibling.family());
+        }
+    }
+
+    #[test]
+    fn a_withdraw_path_carries_the_family_and_the_nlri_bytes() {
+        let frame = decode_hex("060120c0a86402").expect("a framed NLRI");
+        let path = path_of(FamilyArg::V4, &frame).expect("the frame parses");
+        assert_eq!(path.family, Some(api::Family { afi: 1, safi: 133 }));
+        assert_eq!(path.nlri_binary, frame);
+
+        let vpn = decode_hex("110000fde8000000010120c0a86402038111").expect("a framed VPN NLRI");
+        assert!(
+            path_of(FamilyArg::V4, &vpn).is_err(),
+            "a VPN frame is not a SAFI-133 one"
+        );
+        let path = path_of(FamilyArg::VpnV4, &vpn).expect("the VPN frame parses");
+        assert_eq!(path.family, Some(api::Family { afi: 1, safi: 134 }));
     }
 }

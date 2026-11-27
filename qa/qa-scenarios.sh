@@ -2248,6 +2248,220 @@ EOF
     fi
 }
 
+scenario_s39b() {
+    name="S39b safi-134-withdraw"
+    # The lifecycle half of SAFI 134 (adapter F1/F2): withdrawing the advertised
+    # path must remove the rule from the VRF that enforced it, the VRF's dump
+    # must shrink by that rule, and the flow must be delivered again. Rule id 1
+    # is also the id a `default` rule would hold, so the scenario pins that the
+    # withdrawal names `blue` and leaves `default` alone.
+    if ! start_gobgpd_vpn; then
+        kill "$gobgpd_pid" 2>/dev/null
+        wait "$gobgpd_pid" 2>/dev/null
+        fail "$name" "the gobgpd SAFI-134 table never answered: $(tail -1 /tmp/s39-gobgpd.log 2>/dev/null)"
+        return
+    fi
+    warm_blue
+    injected=0
+    "$INJECT" --gobgp 127.0.0.1:50051 --family vpn-v4 add --nlri "$S39_VPN_NLRI" \
+        --action '[{"kind":"discard"}]' >/tmp/s39b-inject.log 2>&1 || injected=1
+    "$ADAPTER" --gobgp 127.0.0.1:50051 --agent "$SOCK" --family vpn-v4 --poll-secs 1 \
+        >/tmp/s39b-adapter.log 2>&1 &
+    adapter_pid=$!
+    installed=no
+    tries=0
+    while [ "$tries" -lt 15 ]; do
+        ctl --vrf blue dump >/tmp/s39b-blue.txt 2>/dev/null
+        if grep -q "$S39_VPN_NLRI" /tmp/s39b-blue.txt; then
+            installed=yes
+            break
+        fi
+        kill -0 "$adapter_pid" 2>/dev/null || break
+        tries=$((tries + 1))
+        sleep 1
+    done
+    before=$(grep -c '"rule_id"' /tmp/s39b-blue.txt || true)
+    ctl --vrf default dump >/tmp/s39b-default-before.txt 2>/dev/null
+    default_before=$(grep -c '"rule_id"' /tmp/s39b-default-before.txt || true)
+
+    # the enforced half: while the route is advertised the blue path is dropped
+    recv_in_fsb2 --bind "$B_IP" --port 7461 --timeout 3 --expect 0 >/tmp/s39b-blocked.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow_blue --port 7461 --count 20 >/tmp/s39b-blocked-send.log 2>&1
+    if wait "$recv_pid"; then blocked=ok; else blocked=bad; fi
+
+    "$INJECT" --gobgp 127.0.0.1:50051 --family vpn-v4 del --nlri "$S39_VPN_NLRI" \
+        >/tmp/s39b-del.log 2>&1
+    withdrawn=$?
+    shrunk=no
+    tries=0
+    while [ "$tries" -lt 15 ]; do
+        ctl --vrf blue dump >/tmp/s39b-blue-after.txt 2>/dev/null
+        if ! grep -q "$S39_VPN_NLRI" /tmp/s39b-blue-after.txt; then
+            shrunk=yes
+            break
+        fi
+        kill -0 "$adapter_pid" 2>/dev/null || break
+        tries=$((tries + 1))
+        sleep 1
+    done
+    after=$(grep -c '"rule_id"' /tmp/s39b-blue-after.txt || true)
+
+    # and the traffic is delivered again, which is what the withdrawal is for
+    recv_in_fsb2 --bind "$B_IP" --port 7462 --timeout 3 --expect 20 >/tmp/s39b-delivered.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow_blue --port 7462 --count 20 >/tmp/s39b-delivered-send.log 2>&1
+    if wait "$recv_pid"; then delivered=ok; else delivered=bad; fi
+    ctl --vrf default dump >/tmp/s39b-default-after.txt 2>/dev/null
+    default_after=$(grep -c '"rule_id"' /tmp/s39b-default-after.txt || true)
+    scoped_log=$(grep -c 'withdrawn from the instance that enforced it' /tmp/s39b-adapter.log 2>/dev/null || true)
+
+    kill "$adapter_pid" 2>/dev/null
+    wait "$adapter_pid" 2>/dev/null
+    kill "$gobgpd_pid" 2>/dev/null
+    wait "$gobgpd_pid" 2>/dev/null
+    ctl --vrf blue flush >/dev/null 2>&1
+    ctl --vrf blue commit >/dev/null 2>&1
+    ctl --vrf default flush >/dev/null 2>&1
+    ctl --vrf default commit >/dev/null 2>&1
+
+    reason=""
+    [ "$injected" -eq 0 ] || reason="$reason inject-failed:$(tail -1 /tmp/s39b-inject.log)"
+    [ "$installed" = yes ] ||
+        reason="$reason adapter-never-installed:blue-rows=$before-[$(tail -1 /tmp/s39b-adapter.log 2>/dev/null)]"
+    [ "$blocked" = ok ] || reason="$reason mapped-rule-not-enforced:$(last_recv /tmp/s39b-blocked.log)"
+    [ "$withdrawn" -eq 0 ] || reason="$reason inject-del-failed:$(tail -1 /tmp/s39b-del.log)"
+    [ "$shrunk" = yes ] || reason="$reason blue-dump-did-not-shrink:$before->$after"
+    [ "$after" -lt "$before" ] 2>/dev/null || reason="$reason blue-dump-count=$after-want-lt-$before"
+    [ "$delivered" = ok ] || reason="$reason withdrawal-not-effective:$(last_recv /tmp/s39b-delivered.log)"
+    [ "$default_before" = "$default_after" ] ||
+        reason="$reason default-instance-changed:$default_before->$default_after"
+    [ "${scoped_log:-0}" -ge 1 ] 2>/dev/null ||
+        reason="$reason withdrawal-not-logged-with-its-instance"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s39c() {
+    name="S39c safi-134-remap"
+    # A remap is the operator moving a tenant (adapter F3): after the RD points
+    # at `default`, exactly one instance enforces the rule and the flows follow
+    # the enforcement — the blue path is delivered again and the default path
+    # is dropped.
+    if ! start_gobgpd_vpn; then
+        kill "$gobgpd_pid" 2>/dev/null
+        wait "$gobgpd_pid" 2>/dev/null
+        fail "$name" "the gobgpd SAFI-134 table never answered: $(tail -1 /tmp/s39-gobgpd.log 2>/dev/null)"
+        return
+    fi
+    warm_blue
+    injected=0
+    "$INJECT" --gobgp 127.0.0.1:50051 --family vpn-v4 add --nlri "$S39_VPN_NLRI" \
+        --action '[{"kind":"discard"}]' >/tmp/s39c-inject.log 2>&1 || injected=1
+    "$ADAPTER" --gobgp 127.0.0.1:50051 --agent "$SOCK" --family vpn-v4 --poll-secs 1 \
+        >/tmp/s39c-adapter.log 2>&1 &
+    adapter_pid=$!
+    installed=no
+    tries=0
+    while [ "$tries" -lt 15 ]; do
+        ctl --vrf blue dump >/tmp/s39c-blue-before.txt 2>/dev/null
+        if grep -q "$S39_VPN_NLRI" /tmp/s39c-blue-before.txt; then
+            installed=yes
+            break
+        fi
+        kill -0 "$adapter_pid" 2>/dev/null || break
+        tries=$((tries + 1))
+        sleep 1
+    done
+
+    # the operator moves RD 65000:1 from blue to default
+    cat >/tmp/qa-vrf.json <<'EOF'
+{
+  "ifaces": [
+    {"iface": "fs-a", "vrf": "default"},
+    {"iface": "fs-e", "vrf": "blue"},
+    {"iface": "fs-g", "vrf": "blue"}
+  ],
+  "rds": [
+    {"rd-as2": {"asn": 65000, "assigned": 1}, "vrf": "default"}
+  ]
+}
+EOF
+    moved=no
+    tries=0
+    while [ "$tries" -lt 15 ]; do
+        ctl --vrf default dump >/tmp/s39c-default-after.txt 2>/dev/null
+        ctl --vrf blue dump >/tmp/s39c-blue-after.txt 2>/dev/null
+        if grep -q "$S39_VPN_NLRI" /tmp/s39c-default-after.txt &&
+            ! grep -q "$S39_VPN_NLRI" /tmp/s39c-blue-after.txt; then
+            moved=yes
+            break
+        fi
+        kill -0 "$adapter_pid" 2>/dev/null || break
+        tries=$((tries + 1))
+        sleep 1
+    done
+    blue_rows=$(grep -c "$S39_VPN_NLRI" /tmp/s39c-blue-after.txt 2>/dev/null || true)
+    default_rows=$(grep -c "$S39_VPN_NLRI" /tmp/s39c-default-after.txt 2>/dev/null || true)
+
+    # the blue path (fs-e) is delivered again; the default path (fs-a) is dropped
+    recv_in_fsb2 --bind "$B_IP" --port 7463 --timeout 3 --expect 20 >/tmp/s39c-blue-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow_blue --port 7463 --count 20 >/tmp/s39c-blue-send.log 2>&1
+    if wait "$recv_pid"; then blue_delivered=ok; else blue_delivered=bad; fi
+
+    recv_in_netns --bind "$B_IP" --port 7464 --timeout 3 --expect 0 >/tmp/s39c-default-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 7464 --count 20 >/tmp/s39c-default-send.log 2>&1
+    if wait "$recv_pid"; then default_blocked=ok; else default_blocked=bad; fi
+
+    kill "$adapter_pid" 2>/dev/null
+    wait "$adapter_pid" 2>/dev/null
+    kill "$gobgpd_pid" 2>/dev/null
+    wait "$gobgpd_pid" 2>/dev/null
+    # put the shared table back for the rest of the batch, then empty both
+    # instances of anything a failure left behind
+    cat >/tmp/qa-vrf.json <<'EOF'
+{
+  "ifaces": [
+    {"iface": "fs-a", "vrf": "default"},
+    {"iface": "fs-e", "vrf": "blue"},
+    {"iface": "fs-g", "vrf": "blue"}
+  ],
+  "rds": [
+    {"rd-as2": {"asn": 65000, "assigned": 1}, "vrf": "blue"}
+  ]
+}
+EOF
+    ctl --vrf default flush >/dev/null 2>&1
+    ctl --vrf default commit >/dev/null 2>&1
+    ctl --vrf blue flush >/dev/null 2>&1
+    ctl --vrf blue commit >/dev/null 2>&1
+
+    reason=""
+    [ "$injected" -eq 0 ] || reason="$reason inject-failed:$(tail -1 /tmp/s39c-inject.log)"
+    [ "$installed" = yes ] ||
+        reason="$reason adapter-never-installed:$(tail -1 /tmp/s39c-adapter.log 2>/dev/null)"
+    [ "$moved" = yes ] ||
+        reason="$reason remap-not-reconciled:default=$default_rows-blue=$blue_rows-[$(grep -c 'withdrawing it from the instance' /tmp/s39c-adapter.log 2>/dev/null || true)]"
+    [ "$blue_rows" = 0 ] || reason="$reason old-instance-still-enforces:$blue_rows"
+    [ "$default_rows" = 1 ] || reason="$reason new-instance-rows=$default_rows-want=1"
+    [ "$blue_delivered" = ok ] || reason="$reason blue-path-still-dropped:$(last_recv /tmp/s39c-blue-recv.log)"
+    [ "$default_blocked" = ok ] || reason="$reason default-path-not-dropped:$(last_recv /tmp/s39c-default-recv.log)"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
 # --- S40/S41/S43: the Phase 1 data-plane changes that shipped (parser
 # coverage, counter migration, rate refinement). S42 is intentionally absent:
 # the dp-dscp change was rejected at the verifier wall and reverted, so DSCP

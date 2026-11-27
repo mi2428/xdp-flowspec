@@ -286,6 +286,8 @@ scenario_s36
 scenario_s37
 scenario_s38
 scenario_s39
+scenario_s39b
+scenario_s39c
 scenario_s40
 scenario_s41
 scenario_s43
