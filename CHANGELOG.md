@@ -23,10 +23,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A packet that a rule DROPS no longer charges the mark rule's Marked counter: `finish` checks the stop state before the packet write, so Marked counts what reaches the wire (pinned by the S53/S54 co-match pairs in both rule orders).
 - The ELF identity gate compares the digest the agent itself reports: build.rs embeds a profile-specific copy of the eBPF object, so the old gate (comparing a `target/` file the agent never loads) verified the wrong bytes; the agent now logs its embedded copy's md5 at startup and `qa/vm.sh` compares that.
 - `qa/probe.sh` exits non-zero when a program's `verified_insns` exceeds the 800,000 guard, and a CI job runs both shipped probes when `crates/flowspec-ebpf` changes — the budget is enforced, not just recorded.
+- A `flush --stage` now discards only the staging connection's own staged rules: every staged rule records the connection that staged it (and the dump's `staged:` rows carry that attribution), `flush --stage --all-staged` spans every connection's staged rules, and `commit` keeps its spanning publish-by-design semantics — the established staged-adds-then-one-commit pattern is unchanged, while the cross-client discard that could silently erase another client's pending work is gone.
 - Every scenario starts from a flushed table and the driver kills the daemons a scenario spawned (plus an exit trap), so a failed scenario no longer leaks its rules into the next one.
 - The redirect-table read moved onto the blocking pool off the tokio async path.
 - `FsRuleEntry` lost its dead `priority` field (the slot shrinks 168 to 160 bytes, both sides compile the same crate, and the verifier budget improved: the shipped XDP entry measures 769,734 processed instructions and the TC entry 720,222 — both below the 800,000 guard, with the headroom up from the 0.6.0 numbers).
-- The verifier budget is enforced by CI: `qa/probe.sh` fails above 800,000 and the probe job runs on `crates/flowspec-ebpf` changes.
 
 ### Fixed
 
