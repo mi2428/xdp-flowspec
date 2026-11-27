@@ -93,7 +93,12 @@ restart_agent() {
 METRICS_PID=""
 
 start_metrics() {
-    "$METRICS" --listen 127.0.0.1:9106 --socket "$SOCK" --poll-secs 1 >/tmp/contain-metrics.log 2>&1 &
+    # The batch-wide VRF table, the same one the agent runs with: the exporter
+    # polls every instance the table names, and the `default`-only shape this
+    # used to start with could not tell a regression that dropped named VRFs
+    # from an intentional single-instance deployment (0.7.0 test F5).
+    "$METRICS" --listen 127.0.0.1:9106 --socket "$SOCK" --poll-secs 1 \
+        --vrf-table /tmp/qa-vrf.json >/tmp/contain-metrics.log 2>&1 &
     METRICS_PID=$!
     tries=0
     while [ "$tries" -lt 15 ]; do
@@ -131,6 +136,14 @@ metric_default() { # <scrape> <metric>
 metric_rule_default() { # <scrape> <metric> <rule-id>
     awk -v name="$2" -v id="$3" '
         index($1, name "{") == 1 && index($1, "vrf=\"default\"") &&
+            index($1, "rule_id=\"" id "\"") { print $2; exit }
+    ' "$1"
+}
+
+# The value of one per-rule series for one VRF, in either label order.
+metric_rule_vrf() { # <scrape> <metric> <vrf> <rule-id>
+    awk -v name="$2" -v vrf="$3" -v id="$4" '
+        index($1, name "{") == 1 && index($1, "vrf=\"" vrf "\"") &&
             index($1, "rule_id=\"" id "\"") { print $2; exit }
     ' "$1"
 }
@@ -2171,7 +2184,8 @@ scenario_s38() {
     # metric_rule_default reads exactly the `default` instance's row. The
     # sample action passes traffic (RFC 8955 7.3), which keeps the receiver as
     # a delivery check on top of the counter comparison.
-    "$METRICS" --listen 127.0.0.1:9106 --socket "$SOCK" --poll-secs 1 >/tmp/s38-metrics.log 2>&1 &
+    "$METRICS" --listen 127.0.0.1:9106 --socket "$SOCK" --poll-secs 1 \
+        --vrf-table /tmp/qa-vrf.json >/tmp/s38-metrics.log 2>&1 &
     metrics_pid=$!
     up=no
     tries=0
@@ -2233,6 +2247,8 @@ scenario_s38() {
     ctl del "$id" >/dev/null 2>&1
     ctl commit >/dev/null 2>&1
 
+    blue_up=$(grep -c '^flowspec_vrf_up{vrf="blue"} 1$' /tmp/s38-metrics.txt 2>/dev/null || true)
+
     reason=""
     [ "$delivered" = ok ] || reason="$reason delivery-gap:$(last_recv /tmp/s38-recv.log)"
     case "$matched" in
@@ -2241,6 +2257,7 @@ scenario_s38() {
     [ "$sampled" = "$matched" ] || reason="$reason ctl-sampled=$sampled ctl-matched=$matched"
     [ "$metric_matched" = "$matched" ] || reason="$reason metric-matched=${metric_matched:-missing} ctl-matched=$matched"
     [ "$metric_sampled" = "$sampled" ] || reason="$reason metric-sampled=${metric_sampled:-missing} ctl-sampled=$sampled"
+    [ "$blue_up" = 1 ] || reason="$reason exporter-did-not-poll-blue (flowspec_vrf_up{vrf=blue} 1 missing)"
     if [ -z "$reason" ]; then
         pass "$name"
     else
@@ -3943,6 +3960,719 @@ scenario_s56() {
     [ "$tos" = "0x28" ] || reason="$reason tos_first=$tos-want=0x28 (the last mark in evaluation order must win)"
     [ "$last_marked" = 20 ] || reason="$reason last-marked=$last_marked-want=20"
     [ "$first_marked" = 0 ] || reason="$reason first-marked=$first_marked-want=0 (a superseded mark charged Marked)"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+# --- S57-S64: the 0.7.0 QA-hardening wave (test F1/F3/F5/F10) ---
+
+scenario_s57() {
+    name="S57 ingress-discard"
+    # test F1: the receive direction's verdict mapping (map_xdp_i32) is its own
+    # code path, and every egress scenario is blind to it - a Verdict::Drop read
+    # as XDP_PASS leaves 52 of them green while inbound traffic flows. A
+    # src-prefix rule on $B_IP must starve the local receiver and charge the
+    # rule, and the same flow must arrive again once the rule is gone.
+    port=7420
+    id=$(add_rule '[{"type":"src-prefix","addr":"'"$B_IP"'","prefix_len":32}]' '[{"kind":"discard"}]') || {
+        fail "$name" "the agent rejected the ingress discard rule"
+        return
+    }
+    if [ -z "$id" ]; then
+        fail "$name" "the agent returned no rule id"
+        return
+    fi
+    recv_local --bind "$A_IP" --port "$port" --timeout 3 --expect 0 >/tmp/s57-drop.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow_inbound --port "$port" --count 20 --pps 100 >/tmp/s57-send.log 2>&1
+    if wait "$recv_pid"; then leaked=ok; else leaked=bad; fi
+    dropped=$(rule_stat "$id" 5)
+    ctl del "$id" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    recv_local --bind "$A_IP" --port "$port" --timeout 3 --expect 20 >/tmp/s57-pass.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow_inbound --port "$port" --count 20 --pps 100 >/dev/null 2>&1
+    if wait "$recv_pid"; then passed=ok; else passed=bad; fi
+
+    reason=""
+    [ "$leaked" = ok ] || reason="$reason inbound-discard-leaked:$(last_recv /tmp/s57-drop.log)"
+    [ "$dropped" = 20 ] || reason="$reason dropped=$dropped-want=20 (a verdict mapped to pass never reaches the rule)"
+    [ "$passed" = ok ] || reason="$reason control-path-lost:$(last_recv /tmp/s57-pass.log)"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+# S58's redirect target pair lives in the root namespace: an XDP redirect
+# carries the original L2 header, so the target's peer accepts a frame
+# addressed to another port's MAC (promiscuous), and the local receiver then
+# proves the packet arrived through the redirect target instead of its own
+# ingress.
+S58_SRC=fs-t
+S58_DST=fs-u
+s58_cleanup() {
+    "$IP" link del "$S58_SRC" 2>/dev/null
+}
+
+scenario_s58() {
+    name="S58 ingress-redirect"
+    # test F1's other half: XDP redirect (bpf_redirect, L2 carried) is a data
+    # path no scenario ran. The packet enters fs-a, leaves the redirect target
+    # and is delivered locally with that target's ifindex; the control leg
+    # arrives on fs-a itself.
+    port=7421
+    s58_cleanup
+    if ! "$IP" link add "$S58_SRC" type veth peer name "$S58_DST"; then
+        fail "$name" "cannot create the $S58_SRC/$S58_DST pair"
+        return
+    fi
+    if ! "$IP" link set "$S58_SRC" up || ! "$IP" link set "$S58_DST" up; then
+        s58_cleanup
+        fail "$name" "cannot bring the $S58_SRC/$S58_DST pair up"
+        return
+    fi
+    "$IP" link set "$S58_DST" promisc on 2>/dev/null || true
+    t_ifindex=$(cat /sys/class/net/$S58_SRC/ifindex 2>/dev/null)
+    u_ifindex=$(cat /sys/class/net/$S58_DST/ifindex 2>/dev/null)
+    a_ifindex=$(cat /sys/class/net/fs-a/ifindex 2>/dev/null)
+    if [ -z "$t_ifindex" ] || [ -z "$u_ifindex" ] || [ -z "$a_ifindex" ]; then
+        s58_cleanup
+        fail "$name" "ifindex unavailable ($S58_SRC=[$t_ifindex] $S58_DST=[$u_ifindex] fs-a=[$a_ifindex])"
+        return
+    fi
+    id=$(add_rule '[{"type":"src-prefix","addr":"'"$B_IP"'","prefix_len":32}]' \
+        "[{\"kind\":\"redirect\",\"redirect_id\":7,\"ifindex\":$t_ifindex}]") || {
+        s58_cleanup
+        fail "$name" "the agent rejected the ingress redirect rule"
+        return
+    }
+    if [ -z "$id" ]; then
+        s58_cleanup
+        fail "$name" "the agent returned no rule id"
+        return
+    fi
+
+    recv_local --bind "$A_IP" --port "$port" --timeout 3 --expect 20 >/tmp/s58-redirected.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow_inbound --port "$port" --count 20 --pps 100 >/tmp/s58-send.log 2>&1
+    if wait "$recv_pid"; then delivered=ok; else delivered=bad; fi
+    arrived_on=$(sed -n 's/^RECV count=[0-9][0-9]* tos_first=[^ ]* tos_set=[^ ]* in_ifindex=\([0-9]*\).*/\1/p' /tmp/s58-redirected.log)
+    ctl del "$id" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    recv_local --bind "$A_IP" --port "$port" --timeout 3 --expect 20 >/tmp/s58-natural.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow_inbound --port "$port" --count 20 --pps 100 >/dev/null 2>&1
+    if wait "$recv_pid"; then natural=ok; else natural=bad; fi
+    natural_on=$(sed -n 's/^RECV count=[0-9][0-9]* tos_first=[^ ]* tos_set=[^ ]* in_ifindex=\([0-9]*\).*/\1/p' /tmp/s58-natural.log)
+    s58_cleanup
+
+    reason=""
+    [ "$delivered" = ok ] || reason="$reason redirected-lost:$(last_recv /tmp/s58-redirected.log)"
+    [ "$arrived_on" = "$u_ifindex" ] || reason="$reason arrived-on=$arrived_on want=$u_ifindex ($S58_DST): the XDP redirect target never carried it"
+    [ "$natural" = ok ] || reason="$reason control-path-lost:$(last_recv /tmp/s58-natural.log)"
+    [ "$natural_on" = "$a_ifindex" ] || reason="$reason control-arrived-on=$natural_on want=$a_ifindex (fs-a)"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+# Stage $1 discard rules sharing one destination prefix, one per port from
+# 33000: they all land in the same containment bucket, so a packet inside the
+# prefix plans one candidate per rule. The first rule's id goes to cap_target.
+stage_shared_prefix_rules() {
+    cap_want=$1
+    cap_staged=0
+    cap_target=""
+    i=0
+    while [ "$i" -lt "$cap_want" ]; do
+        p=$((33000 + i))
+        rid=$(ctl add --match '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":'"$p"'}]' \
+            --action '[{"kind":"discard"}]' 2>/dev/null |
+            sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p')
+        if [ -z "$rid" ]; then
+            return 1
+        fi
+        if [ "$i" -eq 0 ]; then
+            cap_target=$rid
+        fi
+        cap_staged=$((cap_staged + 1))
+        i=$((i + 1))
+    done
+    return 0
+}
+
+scenario_s59() {
+    name="S59 contain-candidate-cap-64"
+    # test F3: the cap is a ">" in plan_chain, so exactly 64 candidates must
+    # stay on the capped walk. A ">=" would hand these packets to the tier
+    # chain with the same verdict through a different path, so only the routing
+    # counters can tell them apart.
+    port=33000
+    n=10
+    if ! start_metrics; then
+        fail "$name" "the metrics endpoint never reported a successful poll: $(tail -1 /tmp/contain-metrics.log 2>/dev/null)"
+        return
+    fi
+    if ! stage_shared_prefix_rules 64; then
+        stop_metrics
+        fail "$name" "the agent rejected rule $cap_staged of the 64-rule bucket"
+        return
+    fi
+    ctl commit >/dev/null 2>&1
+    installed=$(dump_count)
+    base=$(contain_counters) || base=""
+    if [ -z "$cap_target" ] || [ -z "$base" ]; then
+        stop_metrics
+        fail "$name" "the bucket target rule or the containment series was missing (target=${cap_target:-none})"
+        return
+    fi
+
+    recv_in_netns --port "$port" --timeout 3 --expect 0 >/tmp/s59-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port "$port" --count "$n" --pps 100 >/tmp/s59-send.log 2>&1
+    if wait "$recv_pid"; then delivered=ok; else delivered=bad; fi
+    triple=$(contain_advance "$n" "$(branch_total "$base")") || triple=""
+    deltas=$(contain_deltas "$base" "$triple") || true
+    dropped=$(rule_stat "$cap_target" 5)
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    stop_metrics
+    hint "S59 deltas (capped fallbacks candidates): $deltas; dropped=$dropped"
+
+    reason=""
+    [ "$cap_staged" -eq 64 ] || reason="$reason staged=$cap_staged-want=64"
+    [ "$installed" = 64 ] || reason="$reason installed=$installed-want=64"
+    [ "$delivered" = ok ] || reason="$reason capped-64-leaked:$(last_recv /tmp/s59-recv.log)"
+    [ "$(counter_at "$deltas" 1)" -ge "$n" ] 2>/dev/null || reason="$reason capped=$(counter_at "$deltas" 1)-want-at-least=$n"
+    [ "$(counter_at "$deltas" 2)" = 0 ] || reason="$reason fallbacks=$(counter_at "$deltas" 2)-want=0 (the cap is inclusive)"
+    [ "$(counter_at "$deltas" 3)" = "$((64 * n))" ] || reason="$reason candidates=$(counter_at "$deltas" 3)-want=$((64 * n))(the whole bucket is planned)"
+    [ "$dropped" = "$n" ] || reason="$reason dropped=$dropped-want=$n"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s60() {
+    name="S60 contain-candidate-cap-65"
+    # The 65th rule in one bucket is one past the cap: every packet of that
+    # prefix evaluates nothing in the containment walk and takes the shipped
+    # tier chain. The verdict is unchanged (the fallback is whole-or-nothing,
+    # not a skip) and the routing counters are what name the branch.
+    port=33000
+    n=10
+    if ! start_metrics; then
+        fail "$name" "the metrics endpoint never reported a successful poll: $(tail -1 /tmp/contain-metrics.log 2>/dev/null)"
+        return
+    fi
+    if ! stage_shared_prefix_rules 65; then
+        stop_metrics
+        fail "$name" "the agent rejected rule $cap_staged of the 65-rule bucket"
+        return
+    fi
+    ctl commit >/dev/null 2>&1
+    installed=$(dump_count)
+    base=$(contain_counters) || base=""
+    if [ -z "$cap_target" ] || [ -z "$base" ]; then
+        stop_metrics
+        fail "$name" "the bucket target rule or the containment series was missing (target=${cap_target:-none})"
+        return
+    fi
+
+    recv_in_netns --port "$port" --timeout 3 --expect 0 >/tmp/s60-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port "$port" --count "$n" --pps 100 >/tmp/s60-send.log 2>&1
+    if wait "$recv_pid"; then delivered=ok; else delivered=bad; fi
+    triple=$(contain_advance "$n" "$(branch_total "$base")") || triple=""
+    deltas=$(contain_deltas "$base" "$triple") || true
+    dropped=$(rule_stat "$cap_target" 5)
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    stop_metrics
+    hint "S60 deltas (capped fallbacks candidates): $deltas; dropped=$dropped"
+
+    reason=""
+    [ "$cap_staged" -eq 65 ] || reason="$reason staged=$cap_staged-want=65"
+    [ "$installed" = 65 ] || reason="$reason installed=$installed-want=65"
+    [ "$delivered" = ok ] || reason="$reason overflow-leaked:$(last_recv /tmp/s60-recv.log)"
+    [ "$(counter_at "$deltas" 2)" = "$n" ] || reason="$reason fallbacks=$(counter_at "$deltas" 2)-want=$n (the 65th rule must overflow)"
+    [ "$(counter_at "$deltas" 3)" = 0 ] || reason="$reason candidates=$(counter_at "$deltas" 3)-want=0 (nothing was evaluated by the capped walk)"
+    [ "$dropped" = "$n" ] || reason="$reason dropped=$dropped-want=$n (the tier chain must still reach the rule)"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+# S61's chain: one network prefix per level, each containing 192.168.100.2, so
+# every level owns one bucket and the chain length is the entry count.
+S61_CHAIN='128.0.0.0:1:34000 192.0.0.0:4:34001 192.0.0.0:8:34002 192.160.0.0:12:34003 192.168.0.0:16:34004 192.168.96.0:20:34005 192.168.100.0:24:34006 192.168.100.0:28:34007'
+
+scenario_s61() {
+    name="S61 contain-depth-cap"
+    # test F3's depth half: the data plane plans at most MAX_CONTAIN_DEPTH (8)
+    # containing buckets and a deeper packet falls back whole-or-nothing. Eight
+    # nested prefixes must stay on the capped walk with one candidate per
+    # level; the ninth level must flip the same packet to the tier chain and
+    # the commit must warn the operator, because the only other trace is a
+    # fallback counter nobody is watching.
+    port=34007
+    n=10
+    if ! start_metrics; then
+        fail "$name" "the metrics endpoint never reported a successful poll: $(tail -1 /tmp/contain-metrics.log 2>/dev/null)"
+        return
+    fi
+    warn_before=$(log_count 'the containment nesting is deeper than the depth cap' "$AGENT_LOG")
+    staged=0
+    deepest=""
+    for spec in $S61_CHAIN; do
+        addr=${spec%%:*}
+        rest=${spec#*:}
+        len=${rest%%:*}
+        lport=${rest#*:}
+        rid=$(ctl add --match '[{"type":"dst-prefix","addr":"'"$addr"'","prefix_len":'"$len"'},{"type":"dst-port","op":"eq","value":'"$lport"'}]' \
+            --action '[{"kind":"discard"}]' 2>/dev/null |
+            sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p')
+        if [ -z "$rid" ]; then
+            stop_metrics
+            fail "$name" "the agent rejected the level $staged rule ($addr/$len)"
+            return
+        fi
+        staged=$((staged + 1))
+        deepest=$rid
+    done
+    ctl commit >/dev/null 2>&1
+    installed=$(dump_count)
+    warn_eight=$(log_count 'the containment nesting is deeper than the depth cap' "$AGENT_LOG")
+    base=$(contain_counters) || base=""
+    if [ -z "$base" ]; then
+        stop_metrics
+        fail "$name" "the metrics endpoint served no containment series"
+        return
+    fi
+
+    recv_in_netns --port "$port" --timeout 3 --expect 0 >/tmp/s61-eight.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port "$port" --count "$n" --pps 100 >/tmp/s61-eight-send.log 2>&1
+    if wait "$recv_pid"; then eight_delivered=ok; else eight_delivered=bad; fi
+    triple=$(contain_advance "$n" "$(branch_total "$base")") || triple=""
+    eight_deltas=$(contain_deltas "$base" "$triple") || true
+    eight_dropped=$(rule_stat "$deepest" 5)
+
+    # the ninth level: the same measured port under the /32, one prefix deeper
+    ninth=$(ctl add --match '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":'"$port"'}]' \
+        --action '[{"kind":"discard"}]' 2>/dev/null |
+        sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p')
+    ctl commit >/dev/null 2>&1
+    installed_nine=$(dump_count)
+    warn_after=$(log_count 'the containment nesting is deeper than the depth cap' "$AGENT_LOG")
+    base=$(contain_counters) || base=""
+    if [ -z "$base" ]; then
+        stop_metrics
+        fail "$name" "the metrics endpoint stopped serving the containment series before the ninth level"
+        return
+    fi
+    recv_in_netns --port "$port" --timeout 3 --expect 0 >/tmp/s61-nine.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port "$port" --count "$n" --pps 100 >/tmp/s61-nine-send.log 2>&1
+    if wait "$recv_pid"; then nine_delivered=ok; else nine_delivered=bad; fi
+    triple=$(contain_advance "$n" "$(branch_total "$base")") || triple=""
+    nine_deltas=$(contain_deltas "$base" "$triple") || true
+    nine_dropped=$(rule_stat "$ninth" 5)
+
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    stop_metrics
+    hint "S61 deltas (capped fallbacks candidates): eight=$eight_deltas nine=$nine_deltas; warnings=$((warn_after - warn_before))"
+
+    reason=""
+    [ -n "$ninth" ] || reason="$reason ninth-level-rule-rejected"
+    [ "$staged" -eq 8 ] || reason="$reason staged=$staged-want=8"
+    [ "$installed" = 8 ] || reason="$reason installed-eight=$installed-want=8"
+    [ "$warn_eight" = "$warn_before" ] || reason="$reason eight-levels-warned=$((warn_eight - warn_before))-want=0"
+    [ "$eight_delivered" = ok ] || reason="$reason eight-level-leaked:$(last_recv /tmp/s61-eight.log)"
+    [ "$(counter_at "$eight_deltas" 2)" = 0 ] || reason="$reason eight-level-fallbacks=$(counter_at "$eight_deltas" 2)-want=0 (the eighth prefix is the cap)"
+    [ "$(counter_at "$eight_deltas" 3)" = "$((8 * n))" ] || reason="$reason eight-level-candidates=$(counter_at "$eight_deltas" 3)-want=$((8 * n))(one per level)"
+    [ "$eight_dropped" = "$n" ] || reason="$reason eight-level-dropped=$eight_dropped-want=$n"
+    [ "$installed_nine" = 9 ] || reason="$reason installed-nine=$installed_nine-want=9"
+    [ "$((warn_after - warn_before))" = 1 ] || reason="$reason depth-warning-count=$((warn_after - warn_before))-want=1"
+    [ "$nine_delivered" = ok ] || reason="$reason nine-level-leaked:$(last_recv /tmp/s61-nine.log)"
+    [ "$(counter_at "$nine_deltas" 2)" = "$n" ] || reason="$reason nine-level-fallbacks=$(counter_at "$nine_deltas" 2)-want=$n (the ninth prefix must overflow)"
+    [ "$(counter_at "$nine_deltas" 3)" = 0 ] || reason="$reason nine-level-candidates=$(counter_at "$nine_deltas" 3)-want=0"
+    [ "$nine_dropped" = "$n" ] || reason="$reason nine-level-dropped=$nine_dropped-want=$n (the tier chain must still reach the /32 rule)"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s62() {
+    name="S62 vrf-metrics-and-scoped-del"
+    # test F5: the exporter must poll the named instance the table lists, and
+    # an admin verb must not reach the other instance. Both halves are silent
+    # failures: a table-less exporter serves only `default`, and a del routed
+    # into the wrong instance removes whatever rule holds that id there.
+    port=7530
+    match='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":'"$port"'}]'
+    action='[{"kind":"discard"}]'
+    warm_blue
+    id_default=$(add_rule_vrf default /tmp/s62-default.err "$match" "$action") || {
+        fail "$name" "the agent rejected the discard rule in default: $(cat /tmp/s62-default.err)"
+        return
+    }
+    id_blue=$(add_rule_vrf blue /tmp/s62-blue.err "$match" "$action") || {
+        fail "$name" "the agent rejected the discard rule in blue: $(cat /tmp/s62-blue.err)"
+        return
+    }
+    if [ -z "$id_default" ] || [ -z "$id_blue" ]; then
+        fail "$name" "a rule id was missing (default=${id_default:-none} blue=${id_blue:-none})"
+        return
+    fi
+
+    recv_in_netns --bind "$B_IP" --port "$port" --timeout 3 --expect 0 >/tmp/s62-default-drop.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port "$port" --count 20 >/dev/null 2>&1
+    if wait "$recv_pid"; then default_blocked=ok; else default_blocked=bad; fi
+    recv_in_fsb2 --bind "$B_IP" --port "$port" --timeout 3 --expect 0 >/tmp/s62-blue-drop.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow_blue --port "$port" --count 20 >/dev/null 2>&1
+    if wait "$recv_pid"; then blue_blocked=ok; else blue_blocked=bad; fi
+
+    if ! start_metrics; then
+        fail "$name" "the metrics endpoint never reported a successful poll: $(tail -1 /tmp/contain-metrics.log 2>/dev/null)"
+        return
+    fi
+    blue_seq=""
+    default_seq=""
+    blue_up=""
+    tries=0
+    while [ "$tries" -lt 10 ]; do
+        wget -q -O /tmp/s62-metrics.txt http://127.0.0.1:9106/metrics 2>/dev/null
+        blue_seq=$(metric_rule_vrf /tmp/s62-metrics.txt flowspec_rule_dropped_packets blue "$id_blue")
+        default_seq=$(metric_rule_vrf /tmp/s62-metrics.txt flowspec_rule_dropped_packets default "$id_default")
+        blue_up=$(grep -c '^flowspec_vrf_up{vrf="blue"} 1$' /tmp/s62-metrics.txt 2>/dev/null || true)
+        if [ -n "$blue_seq" ] && [ -n "$default_seq" ]; then
+            break
+        fi
+        tries=$((tries + 1))
+        sleep 1
+    done
+    ctl --vrf blue stats >/tmp/s62-blue-stats.txt 2>/dev/null
+    ctl stats >/tmp/s62-default-stats.txt 2>/dev/null
+    blue_ctl=$(awk -v id="$id_blue" '$1 == id { print $5; exit }' /tmp/s62-blue-stats.txt)
+    default_ctl=$(awk -v id="$id_default" '$1 == id { print $5; exit }' /tmp/s62-default-stats.txt)
+    blue_carries_default=""
+    if [ "$id_blue" != "$id_default" ]; then
+        blue_carries_default=$(metric_rule_vrf /tmp/s62-metrics.txt flowspec_rule_dropped_packets blue "$id_default")
+    fi
+
+    # a del addressed to the wrong instance must be refused and leave blue as it was
+    ctl --vrf default del "$id_blue" >/tmp/s62-wrong-del.log 2>&1
+    wrong_del=$?
+    recv_in_fsb2 --bind "$B_IP" --port "$port" --timeout 3 --expect 0 >/tmp/s62-blue-after-del.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow_blue --port "$port" --count 20 >/dev/null 2>&1
+    if wait "$recv_pid"; then blue_after_del=ok; else blue_after_del=bad; fi
+    # a named flush empties only its instance
+    ctl --vrf blue flush >/dev/null 2>&1
+    ctl --vrf blue commit >/dev/null 2>&1
+    blue_rows=$(ctl --vrf blue dump 2>/dev/null | grep -c '"rule_id"' || true)
+    default_rows=$(ctl --vrf default dump 2>/dev/null | grep -c '"rule_id"' || true)
+    recv_in_fsb2 --bind "$B_IP" --port "$port" --timeout 3 --expect 20 >/tmp/s62-blue-flushed.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow_blue --port "$port" --count 20 >/dev/null 2>&1
+    if wait "$recv_pid"; then blue_delivered=ok; else blue_delivered=bad; fi
+    recv_in_netns --bind "$B_IP" --port "$port" --timeout 3 --expect 0 >/tmp/s62-default-after.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port "$port" --count 20 >/dev/null 2>&1
+    if wait "$recv_pid"; then default_still_blocked=ok; else default_still_blocked=bad; fi
+    stop_metrics
+    ctl --vrf default flush >/dev/null 2>&1
+    ctl --vrf default commit >/dev/null 2>&1
+
+    reason=""
+    [ "$default_blocked" = ok ] || reason="$reason default-path-leaked:$(last_recv /tmp/s62-default-drop.log)"
+    [ "$blue_blocked" = ok ] || reason="$reason blue-path-leaked:$(last_recv /tmp/s62-blue-drop.log)"
+    [ "$blue_up" = 1 ] || reason="$reason exporter-did-not-poll-blue (flowspec_vrf_up{vrf=blue} 1 missing)"
+    [ -n "$blue_seq" ] || reason="$reason no-blue-rule-series-for-id-$id_blue (the exporter did not read the named instance)"
+    [ "$blue_seq" = "$blue_ctl" ] || reason="$reason blue-metric=$blue_seq blue-ctl=${blue_ctl:-missing}"
+    [ "$default_seq" = "$default_ctl" ] || reason="$reason default-metric=$default_seq default-ctl=${default_ctl:-missing}"
+    [ -z "$blue_carries_default" ] || reason="$reason blue-carries-default-rule-id-$id_default=$blue_carries_default"
+    [ "$wrong_del" -ne 0 ] || reason="$reason a-del-of-blue-id-$id_blue-addressed-to-default-was-accepted"
+    [ "$blue_after_del" = ok ] || reason="$reason refused-del-still-removed-blue:$(last_recv /tmp/s62-blue-after-del.log)"
+    [ "$blue_rows" = 0 ] || reason="$reason blue-dump-after-its-flush=$blue_rows-want=0"
+    [ "$default_rows" = 1 ] || reason="$reason default-dump-after-blue-flush=$default_rows-want=1 (a named flush reached the other instance)"
+    [ "$blue_delivered" = ok ] || reason="$reason blue-path-still-dropped-after-flush:$(last_recv /tmp/s62-blue-flushed.log)"
+    [ "$default_still_blocked" = ok ] || reason="$reason default-stopped-enforcing-after-blue-flush:$(last_recv /tmp/s62-default-after.log)"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s63() {
+    name="S63 stage-kill-discards-staged"
+    # test F10: a SIGKILL between staging and publishing must leave the staged
+    # set gone (it lives in the process) and the published set enforcing (it
+    # lives in the pinned maps, which the 0.7.0 reconcile re-reads). Nothing in
+    # the suite killed the agent before this; the only fault injection was a
+    # FakeFib error in a unit test.
+    port=7540
+    id=$(add_rule '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":'"$port"'}]' '[{"kind":"discard"}]') || {
+        fail "$name" "the agent rejected the published discard rule"
+        return
+    }
+    if [ -z "$id" ]; then
+        fail "$name" "the agent returned no rule id"
+        return
+    fi
+    recv_in_netns --bind "$B_IP" --port "$port" --timeout 3 --expect 0 >/tmp/s63-pre.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port "$port" --count 20 >/dev/null 2>&1
+    if wait "$recv_pid"; then pre=ok; else pre=bad; fi
+
+    # Stage a thousand rules and kill the agent mid-fill: staging is process
+    # memory, so none of them may survive the restart.
+    (
+        i=0
+        while [ "$i" -lt 1000 ]; do
+            ctl add --match '[{"type":"dst-port","op":"eq","value":'"$((36000 + i))"'}]' \
+                --action '[{"kind":"discard"}]' >/dev/null 2>&1 || exit 0
+            i=$((i + 1))
+        done
+    ) &
+    fill_pid=$!
+    sleep 1
+    kill -9 "$AGENT_PID" 2>/dev/null
+    wait "$AGENT_PID" 2>/dev/null
+    kill "$fill_pid" 2>/dev/null
+    wait "$fill_pid" 2>/dev/null
+    rm -f "$SOCK"
+    if ! start_agent; then
+        fail "$name" "the agent did not come back after SIGKILL: $(tail -2 "$AGENT_LOG")"
+        return
+    fi
+    pins=$(log_count 'restart: reusing the pinned FS-FIB maps' "$AGENT_LOG")
+    rebuilt=$(log_count 'rebuilt the containment walk from the pinned rule buffers' "$AGENT_LOG")
+    rules=$(dump_count)
+    staged_rows=$(ctl dump 2>/dev/null | sed -n '/^staged:$/,$p' | grep -c '"rule_id"' || true)
+
+    recv_in_netns --bind "$B_IP" --port "$port" --timeout 3 --expect 0 >/tmp/s63-post.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port "$port" --count 20 >/tmp/s63-post-send.log 2>&1
+    if wait "$recv_pid"; then post=ok; else post=bad; fi
+    second=$(ctl add --match '[{"type":"dst-port","op":"eq","value":36099}]' \
+        --action '[{"kind":"discard"}]' --commit 2>/dev/null |
+        sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p')
+    rules_after=$(dump_count)
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    reason=""
+    [ "$pre" = ok ] || reason="$reason pre-kill-discard-leaked:$(last_recv /tmp/s63-pre.log)"
+    [ -n "$pins" ] && [ "$pins" -ge 1 ] 2>/dev/null || reason="$reason pin-reuse-not-logged=${pins:-unreadable}"
+    [ -n "$rebuilt" ] && [ "$rebuilt" -ge 1 ] 2>/dev/null || reason="$reason walk-not-rebuilt=${rebuilt:-unreadable}"
+    [ "$rules" = 1 ] || reason="$reason published-after-restart=$rules-want=1 (the staged fill must not survive)"
+    [ "$staged_rows" = 0 ] || reason="$reason staged-after-restart=$staged_rows-want=0"
+    [ "$post" = ok ] || reason="$reason post-restart-discard-leaked:$(last_recv /tmp/s63-post.log)"
+    [ -n "$second" ] || reason="$reason a-commit-after-the-kill-was-rejected"
+    [ "$rules_after" = 2 ] || reason="$reason dump-after-the-recovery-add=$rules_after-want=2"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s64() {
+    name="S64 publish-kill-atomic"
+    # test F10's other half: the commit writes the retired buffer and flips
+    # ACTIVE last, so a SIGKILL inside it must leave exactly one generation
+    # serving - the old set or the complete new one, never a partial publish and
+    # never a store that disagrees with the maps. The kill is aimed at the
+    # "writing the retired rule buffer" log line; whether it lands before or
+    # after the flip is the scheduler's call, and both documented outcomes are
+    # asserted.
+    port=7550
+    id=$(add_rule '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":'"$port"'}]' '[{"kind":"discard"}]') || {
+        fail "$name" "the agent rejected the published discard rule"
+        return
+    }
+    if [ -z "$id" ]; then
+        fail "$name" "the agent returned no rule id"
+        return
+    fi
+    recv_in_netns --bind "$B_IP" --port "$port" --timeout 3 --expect 0 >/tmp/s64-pre.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port "$port" --count 20 >/dev/null 2>&1
+    if wait "$recv_pid"; then pre=ok; else pre=bad; fi
+
+    # Stage a set large enough that the retired-buffer write has a measurable
+    # window, plus one rule whose enforcement tells the two generations apart.
+    i=0
+    while [ "$i" -lt 4000 ]; do
+        ctl add --match '[{"type":"dst-port","op":"eq","value":'"$((37000 + i))"'}]' \
+            --action '[{"kind":"traffic-action","sample":true}]' >/dev/null 2>&1 || break
+        i=$((i + 1))
+    done
+    staged=$i
+    second=$(ctl add --match '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":7551}]' \
+        --action '[{"kind":"discard"}]' 2>/dev/null |
+        sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p')
+
+    before=$(log_count 'commit: writing the retired rule buffer' "$AGENT_LOG")
+    ctl commit >/tmp/s64-commit.log 2>&1 &
+    commit_pid=$!
+    caught=no
+    tries=0
+    while [ "$tries" -lt 300 ]; do
+        if [ "$(log_count 'commit: writing the retired rule buffer' "$AGENT_LOG")" -gt "$before" ]; then
+            caught=yes
+            break
+        fi
+        tries=$((tries + 1))
+        sleep 0.1
+    done
+    kill -9 "$AGENT_PID" 2>/dev/null
+    wait "$AGENT_PID" 2>/dev/null
+    wait "$commit_pid" 2>/dev/null
+    commit_rc=$?
+    rm -f "$SOCK"
+    if ! start_agent; then
+        fail "$name" "the agent did not come back after SIGKILL: $(tail -2 "$AGENT_LOG")"
+        return
+    fi
+    rebuilt=$(log_count 'rebuilt the containment walk from the pinned rule buffers' "$AGENT_LOG")
+    rules=$(dump_count)
+    staged_rows=$(ctl dump 2>/dev/null | sed -n '/^staged:$/,$p' | grep -c '"rule_id"' || true)
+
+    recv_in_netns --bind "$B_IP" --port "$port" --timeout 3 --expect 0 >/tmp/s64-post.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port "$port" --count 20 >/dev/null 2>&1
+    if wait "$recv_pid"; then post=ok; else post=bad; fi
+    recv_in_netns --bind "$B_IP" --port 7551 --timeout 3 --expect 20 >/tmp/s64-second.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 7551 --count 20 >/dev/null 2>&1
+    if wait "$recv_pid"; then second_delivered=ok; else second_delivered=bad; fi
+
+    recovery=$(ctl add --match '[{"type":"dst-port","op":"eq","value":37200}]' \
+        --action '[{"kind":"discard"}]' --commit 2>/dev/null |
+        sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p')
+    recovery_rules=$(dump_count)
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    hint "S64: caught=$caught commit_rc=$commit_rc staged=$staged published-after-restart=$rules second=$second_delivered log=[$(tail -1 /tmp/s64-commit.log 2>/dev/null)]"
+
+    reason=""
+    [ "$pre" = ok ] || reason="$reason pre-kill-discard-leaked:$(last_recv /tmp/s64-pre.log)"
+    [ -n "$rebuilt" ] && [ "$rebuilt" -ge 1 ] 2>/dev/null || reason="$reason walk-not-rebuilt=${rebuilt:-unreadable}"
+    [ -n "$second" ] || reason="$reason the-second-generation-rule-was-rejected"
+    [ "$staged_rows" = 0 ] || reason="$reason staged-after-restart=$staged_rows-want=0"
+    [ "$post" = ok ] || reason="$reason the-published-set-stopped-enforcing:$(last_recv /tmp/s64-post.log)"
+    if [ "$rules" = 1 ]; then
+        [ "$second_delivered" = ok ] ||
+            reason="$reason a-one-rule-generation-holds-a-rule-it-does-not-publish (dump=$rules second=$second_delivered)"
+    elif [ "$rules" = "$((staged + 2))" ]; then
+        [ "$second_delivered" = bad ] ||
+            reason="$reason the-complete-new-generation-was-published-but-its-rule-did-not-enforce"
+    else
+        reason="$reason partial-publication: dump=$rules want=1-or-$((staged + 2))"
+    fi
+    [ -n "$recovery" ] || reason="$reason a-commit-after-the-kill-was-rejected"
+    [ "$recovery_rules" = "$((rules + 1))" ] || reason="$reason dump-after-the-recovery-commit=$recovery_rules-want=$((rules + 1))"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s65() {
+    name="S65 ambiguous-rule"
+    # test F5's guard half: rule ids are instance-local, so an unscoped del that
+    # names an id two instances answer to must refuse instead of picking one.
+    # The guard only shows up on a fresh id space, which is why this scenario
+    # starts over the pins: removing them makes both stores begin at 1 again.
+    match='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":7560}]'
+    action='[{"kind":"discard"}]'
+    warm_blue
+    kill "$AGENT_PID" 2>/dev/null
+    wait "$AGENT_PID" 2>/dev/null
+    rm -rf /sys/fs/bpf/flowspec
+    if ! start_agent; then
+        fail "$name" "the agent did not restart over a cleared pin directory: $(tail -2 "$AGENT_LOG")"
+        return
+    fi
+    id_default=$(add_rule_vrf default /tmp/s65-default.err "$match" "$action") || {
+        fail "$name" "the agent rejected the discard rule in default: $(cat /tmp/s65-default.err)"
+        return
+    }
+    id_blue=$(add_rule_vrf blue /tmp/s65-blue.err "$match" "$action") || {
+        fail "$name" "the agent rejected the discard rule in blue: $(cat /tmp/s65-blue.err)"
+        return
+    }
+    if [ -z "$id_default" ] || [ -z "$id_blue" ]; then
+        fail "$name" "a rule id was missing (default=${id_default:-none} blue=${id_blue:-none})"
+        return
+    fi
+    ctl del "$id_default" >/tmp/s65-del.log 2>&1
+    unscoped=$?
+    default_rows=$(ctl --vrf default dump 2>/dev/null | grep -c '"rule_id"' || true)
+    blue_rows=$(ctl --vrf blue dump 2>/dev/null | grep -c '"rule_id"' || true)
+    ctl --vrf blue del "$id_blue" >/dev/null 2>&1
+    ctl --vrf blue commit >/dev/null 2>&1
+    recv_in_netns --bind "$B_IP" --port 7560 --timeout 3 --expect 0 >/tmp/s65-default.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 7560 --count 20 >/dev/null 2>&1
+    if wait "$recv_pid"; then default_blocked=ok; else default_blocked=bad; fi
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    ctl --vrf blue flush >/dev/null 2>&1
+    ctl --vrf blue commit >/dev/null 2>&1
+
+    reason=""
+    [ "$id_default" = "$id_blue" ] ||
+        reason="$reason fresh-instances-assigned-$id_default-and-$id_blue-want-equal-ids"
+    [ "$unscoped" -ne 0 ] || reason="$reason an-unscoped-del-of-a-two-instance-id-was-accepted"
+    case "$(cat /tmp/s65-del.log 2>/dev/null)" in
+    *"error: ambiguous_rule"*) ;;
+    *) reason="$reason unscoped-del-not-refused-as-ambiguous_rule:[$(cat /tmp/s65-del.log 2>/dev/null)]" ;;
+    esac
+    [ "$default_rows" = 1 ] || reason="$reason default-dump=$default_rows-want=1 (the refused del removed the rule)"
+    [ "$blue_rows" = 1 ] || reason="$reason blue-dump=$blue_rows-want=1 (the refused del removed the other instance's rule)"
+    [ "$default_blocked" = ok ] || reason="$reason default-path-leaked-after-the-scoped-del:$(last_recv /tmp/s65-default.log)"
     if [ -z "$reason" ]; then
         pass "$name"
     else

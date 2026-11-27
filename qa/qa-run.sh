@@ -51,6 +51,9 @@ hint() { printf '# %s\n' "$*"; }
 ctl() { "$CTL" --socket "$SOCK" "$@"; }
 recv_in_netns() { "$IP" netns exec "$NETNS" "$QA" recv "$@"; }
 send_flow() { "$QA" send --dst "$B_IP" --bind "$A_IP" "$@"; }
+# The receive direction: the packet enters fs-a on the XDP hook, so a rule that
+# matches its source decides whether the local stack ever sees it.
+send_flow_inbound() { "$IP" netns exec "$NETNS" "$QA" send --dst "$A_IP" --bind "$B_IP" "$@"; }
 # The two blue paths of the Phase C topology (design 7.3): the same inner
 # destination ($B_IP) reached through fs-e, and $B3_IP reached through fs-g,
 # each from its own source address so the source-based rule picks the pair.
@@ -345,5 +348,14 @@ run_scenario scenario_s53
 run_scenario scenario_s54
 run_scenario scenario_s55
 run_scenario scenario_s56
+run_scenario scenario_s57
+run_scenario scenario_s58
+run_scenario scenario_s59
+run_scenario scenario_s60
+run_scenario scenario_s61
+run_scenario scenario_s62
+run_scenario scenario_s63
+run_scenario scenario_s64
+run_scenario scenario_s65
 
 finish
