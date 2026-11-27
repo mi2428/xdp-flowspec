@@ -3,6 +3,23 @@
 All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- The control protocol carries the instance dimension end to end: an add reply names the instance the rule landed in (`rule <id> added in <vrf>`), `del_rule`/`commit`/`dump` accept an `rd` selector that resolves through the VRF table, `dump --all` and `stats --all` cover every instance the agent serves, and a dump lists the rules still staged under `staged:` so a pending add is visible where its published sibling would be.
+  A `commit` that could not publish a staged rule names it in the reply's `skipped` list, and a committed add whose redirect cannot resolve answers `rule_redirect_unresolved` instead of `ok`.
+  A `del` that names neither an instance nor an RD resolves the single instance holding the id and refuses an id two instances answer to (`ambiguous_rule`).
+- A SAFI-134 rule records every route distinguisher that resolves to it and a dump prints them (`rds`), so two RDs mapped to one instance state one policy the inventory can see; a `del --rd` drops one RD's coverage and leaves the rule enforcing for the rest, while a `del` by id refuses (`rd_in_use`) to take down an RD the table still maps unless it carries `--force`.
+
+### Fixed
+
+- The BGP adapter reconciles a VPN rule in the instance that enforces it: `Installed` records `(vrf, rule_id, rd)`, the withdraw path deletes through the recorded instance and RD, the comparison reads that instance's dump, a changed action set really replaces the rule, a remapped RD is withdrawn from the old instance before the new install, and an unmapped RD withdraws with a log line that names the instance it left.
+  Previously a VPN withdrawal deleted an unrelated rule holding the same numeric id in `default`, an action change kept the old policy enforcing, and an RD remap left the old VRF enforcing with a log that said the opposite.
+- The first poll of a restarted adapter withdraws every SAFI-134 rule the snapshot no longer advertises, attributing only rules that name SAFI 134 and its own family, so a route withdrawn while the adapter was down does not stay enforced; a SAFI-133 rule an operator installed is never swept.
+- The orphan-recovery commit names the instance it publishes, instead of publishing `default`'s staging set and another client's half-finished work with it.
+- `flowspec-gobgp-inject` gains `del --nlri`, so a lab run can withdraw a path, and `list` warns when the requested family's table is empty while the other SAFI of the same family holds paths.
+
 ## [0.6.0] - 2026-11-27
 
 ### Added
