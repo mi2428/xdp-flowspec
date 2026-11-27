@@ -80,9 +80,14 @@ pub enum Command {
     },
     /// Remove every rule from the data plane right away.
     Flush {
-        /// Stage the removal and leave publishing to a later commit.
+        /// Stage the removal and leave publishing to a later commit; the
+        /// staged form discards only the rules this connection staged.
         #[arg(long)]
         stage: bool,
+        /// Discard every connection's staged rules instead of only this
+        /// connection's (the spanning form of a staged flush).
+        #[arg(long, requires = "stage")]
+        all_staged: bool,
     },
     /// Commit pending rules to the data plane.
     Commit {
@@ -195,9 +200,10 @@ impl Args {
                 force: *force,
                 commit: !*stage,
             }),
-            Command::Flush { stage } => Ok(Request::Flush {
+            Command::Flush { stage, all_staged } => Ok(Request::Flush {
                 vrf,
                 commit: !*stage,
+                all_staged: *all_staged,
             }),
             Command::Commit { .. } => Ok(Request::Commit { vrf, rd }),
             Command::Dump { all, .. } => Ok(Request::Dump { vrf, rd, all: *all }),
@@ -362,12 +368,25 @@ mod tests {
             ),
             (vec!["flush"], r#"{"op":"flush","commit":true}"#),
             (vec!["flush", "--stage"], r#"{"op":"flush","commit":false}"#),
+            (
+                vec!["flush", "--stage", "--all-staged"],
+                r#"{"op":"flush","commit":false,"all_staged":true}"#,
+            ),
             (vec!["commit"], r#"{"op":"commit"}"#),
             (vec!["dump"], r#"{"op":"dump"}"#),
             (vec!["stats"], r#"{"op":"stats"}"#),
         ] {
             assert_eq!(request_json(&argv), want, "{argv:?}");
         }
+    }
+
+    #[test]
+    fn the_spanning_staged_flush_has_to_be_asked_for() {
+        // A committing flush already spans every client's staging, so the flag
+        // only means something with `--stage`; clap refuses it alone instead of
+        // letting the operator believe a publish was scoped.
+        let err = Args::try_parse_from(["flowspecctl", "flush", "--all-staged"]).unwrap_err();
+        assert!(err.to_string().contains("--stage"), "{err}");
     }
 
     #[test]

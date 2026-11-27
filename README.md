@@ -109,7 +109,7 @@ flowspecctl --socket /tmp/flowspec.sock stats     # per-rule and global counters
 ```
 
 `add` and `add-nlri` stage rules; without `--commit` nothing reaches the data plane until you run `commit`.
-`del` and `flush` publish to the data plane right away; pass `--stage` to defer them to a later `commit`.
+`del` and `flush` publish to the data plane right away; pass `--stage` to defer them to a later `commit` (a staged flush discards only the rules the same connection staged unless `--all-staged` is given).
 `add-nlri` infers the family when only one decodes; a byte string that decodes under both families is rejected, so pass `--family` for numeric-only NLRIs.
 Within one component, `"and": true` on a pair ANDs it with the previous pair (RFC 8955 §4.2.1 ranges), and bitmask components accept `"any": true` for the any-of match.
 With more than one VRF instance every request names its target: `flowspecctl --vrf blue add ...` scopes the operation to that instance, `dump` and `stats` print a `vrf: <name>` header, and rule ids are per instance.
@@ -189,10 +189,14 @@ Further boundaries, each rooted in the bounds above or in the BGP-speaker split 
   One adapter per (agent, family, SAFI-134 table) is the deployment shape: the sweep cannot tell two adapters' VPN rules apart.
 - **RFC 8955 §6 validation** (originator / more-specific checks) is the BGP speaker's job; the adapter consumes already-validated Adj-RIB-In.
   Enable flowspec validation in gobgpd.
-- **Staging is shared between control clients**: a `commit` publishes the staging set of the instance it names, whoever staged it, and `dump` prints the rules still staged under `staged:` so a pending add is visible where its published sibling would be.
+- **Staging is shared between control clients, and only the discard is scoped**: the agent numbers every accepted connection, records on each staged rule the connection that staged it, and a staged flush (`flush --stage`) discards only the rules that connection staged.
+  `flush --stage --all-staged` is the spanning form: it discards every connection's staged rules, which is what an operator abandoning an earlier ctl's staged add uses, because each `flowspecctl` invocation is its own connection (and the adapter opens one per request too).
+  A plain `flush` still empties and publishes the whole staged set of the instance it names, so a reset of a live instance is unchanged.
+  A `commit` keeps that spanning meaning on purpose: it publishes every staged rule of the instance it names, whoever staged it, because the staged set is the operator's desired table and publishing is constructive.
+  The asymmetry is the remaining boundary: one client's commit can still land another client's staged work, so point one adapter per family at one agent and let it own that instance's staging.
+  `dump` prints the rules still staged under `staged:`, each row naming the `staged_by` connection that staged it, so a pending add is visible where its published sibling would be and whose work it is.
   A `commit` that could not publish a staged rule (a redirect with no table entry) names it in the reply's `skipped` list, and an add that asked for its own commit answers `rule_redirect_unresolved` instead of `ok`.
   The adapter reconciles in batched cycles — it stages every change of a poll and lands them with one commit at the cycle's end, and a failed commit leaves the set staged for the next poll's retry.
-  Point one adapter per family at one agent and let it own the staging; another client's commit can publish the adapter's staged work mid-cycle or after a failed cycle.
 - **Rule ids are u32 and never reused**; a slot's per-rule stats reset only when a rule is replaced there (a new rule id starts from zero), and the global row is cumulative since the maps were pinned, so it survives an agent restart.
   A rule that shifts slots because a higher-precedence rule was installed keeps its counters and token bucket: the commit copies the per-CPU STATS/TOKENS rows into the rule's new slot before ACTIVE flips, so the summed counters the API serves do not change.
 - **A rule with an empty action list** (match-and-count) stops the evaluation scan for matching traffic, hiding lower-precedence rules; exact duplicates of a staged or published rule are rejected.

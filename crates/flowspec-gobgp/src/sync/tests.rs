@@ -95,6 +95,7 @@ impl Instance {
                 rule: rule.clone(),
                 vrf: vrf.to_owned(),
                 rds: self.active_rds.get(rule_id).cloned().unwrap_or_default(),
+                staged_by: None,
             })
             .collect()
     }

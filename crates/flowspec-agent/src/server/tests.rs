@@ -54,6 +54,30 @@ fn add(rule: RuleJson, commit: bool) -> Request {
     }
 }
 
+fn flush_staged() -> Request {
+    Request::Flush {
+        vrf: None,
+        commit: false,
+        all_staged: false,
+    }
+}
+
+fn flush_all_staged() -> Request {
+    Request::Flush {
+        vrf: None,
+        commit: false,
+        all_staged: true,
+    }
+}
+
+fn flush_committed() -> Request {
+    Request::Flush {
+        vrf: None,
+        commit: true,
+        all_staged: false,
+    }
+}
+
 fn router<C: Clock + 'static>(
     stores: Vec<(&str, RuleStore<FakeFib, C>)>,
     table: Option<VrfTable>,
@@ -417,12 +441,7 @@ async fn a_failed_flush_commit_keeps_the_staged_rules() {
     }
 
     faults.fail_flip_active();
-    let failed = client
-        .send(&Request::Flush {
-            vrf: None,
-            commit: true,
-        })
-        .await;
+    let failed = client.send(&flush_committed()).await;
     assert!(!failed.ok);
     assert_eq!(failed.error.as_deref(), Some("commit_failed"));
 
@@ -550,6 +569,7 @@ async fn two_instances_keep_independent_tables() {
         .send(&Request::Flush {
             vrf: Some("blue".to_owned()),
             commit: true,
+            all_staged: false,
         })
         .await;
     assert!(flushed.ok, "{flushed:?}");
@@ -1229,6 +1249,133 @@ async fn a_dump_shows_a_staged_rule_where_its_published_sibling_would_be() {
     assert!(client.send(&commit()).await.ok);
     let dumped = client.send(&dump()).await;
     assert_eq!(dumped.rules.as_ref().map(Vec::len), Some(1));
+    assert_eq!(dumped.staged.as_ref().map(Vec::len), Some(0));
+
+    control.abort();
+    std::fs::remove_file(&path).ok();
+}
+
+// Control F6: the staged set is shared between clients, but its destructive
+// half is scoped. One connection discarding its own staging must not take a
+// pending batch another connection staged with it.
+#[tokio::test]
+async fn a_staged_flush_discards_only_the_asking_connections_staging() {
+    let (path, control) = start().await;
+    let mut adapter = Client::connect(&path).await;
+    let mut operator = Client::connect(&path).await;
+
+    let batch = adapter
+        .send(&add(prefix_rule("192.0.2.0", 24, 25), false))
+        .await;
+    let batch = batch.rule_id.expect("the adapter's staged rule id");
+    let own = operator
+        .send(&add(prefix_rule("198.51.100.0", 24, 443), false))
+        .await;
+    let own = own.rule_id.expect("the operator's staged rule id");
+
+    // every staged row names the connection that staged it, so an operator
+    // reading `staged:` can tell whose pending work is whose
+    let attribution: Vec<(u32, Option<u64>)> = operator
+        .send(&dump())
+        .await
+        .staged
+        .expect("the staged set")
+        .iter()
+        .map(|row| (row.rule_id, row.staged_by))
+        .collect();
+    assert_eq!(attribution.len(), 2);
+    assert!(
+        attribution.iter().all(|(_, client)| client.is_some()),
+        "a staged rule names its client: {attribution:?}"
+    );
+    assert_ne!(
+        attribution[0].1, attribution[1].1,
+        "two connections stage under two ids: {attribution:?}"
+    );
+
+    let flushed = operator.send(&flush_staged()).await;
+    assert!(flushed.ok, "{flushed:?}");
+    let staged = operator.send(&dump()).await;
+    assert_eq!(
+        staged
+            .staged
+            .as_ref()
+            .map(|rows| rows.iter().map(|row| row.rule_id).collect::<Vec<_>>()),
+        Some(vec![batch]),
+        "the batch staged by the other connection survives the scoped discard"
+    );
+    assert!(
+        !staged
+            .staged
+            .as_ref()
+            .is_some_and(|rows| rows.iter().any(|row| row.rule_id == own)),
+        "the asking connection's own staging is gone"
+    );
+
+    // and the commit still spans the set: the surviving batch is published
+    assert!(operator.send(&commit()).await.ok);
+    assert_eq!(
+        operator
+            .send(&dump())
+            .await
+            .rules
+            .as_ref()
+            .map(|rules| rules.iter().map(|rule| rule.rule_id).collect::<Vec<_>>()),
+        Some(vec![batch]),
+        "the surviving staged batch is what the instance now serves"
+    );
+
+    control.abort();
+    std::fs::remove_file(&path).ok();
+}
+
+// `--all-staged` is the spanning form of the staged discard, and a committing
+// flush keeps spanning the whole staged set by its own meaning.
+#[tokio::test]
+async fn the_spanning_flags_reach_every_connections_staging() {
+    let (path, control) = start().await;
+    let mut first = Client::connect(&path).await;
+    let mut second = Client::connect(&path).await;
+
+    for (client, addr, port) in [(0, "192.0.2.0", 25u64), (1, "198.51.100.0", 443)] {
+        let request = add(prefix_rule(addr, 24, port), false);
+        let response = if client == 0 {
+            first.send(&request).await
+        } else {
+            second.send(&request).await
+        };
+        assert!(response.ok, "{response:?}");
+    }
+    assert_eq!(
+        first.send(&dump()).await.staged.as_ref().map(Vec::len),
+        Some(2)
+    );
+
+    assert!(second.send(&flush_all_staged()).await.ok);
+    assert_eq!(
+        first.send(&dump()).await.staged.as_ref().map(Vec::len),
+        Some(0),
+        "--all-staged discards every connection's staged rules"
+    );
+
+    // stage one from each connection again; a committing flush, which asks for
+    // no scope, still empties and publishes the whole set
+    for (client, addr, port) in [(0, "203.0.113.0", 22u64), (1, "198.18.0.0", 80)] {
+        let request = add(prefix_rule(addr, 24, port), false);
+        let response = if client == 0 {
+            first.send(&request).await
+        } else {
+            second.send(&request).await
+        };
+        assert!(response.ok, "{response:?}");
+    }
+    assert!(first.send(&flush_committed()).await.ok);
+    let dumped = second.send(&dump()).await;
+    assert_eq!(
+        dumped.rules.as_ref().map(Vec::len),
+        Some(0),
+        "a committing flush publishes the empty set the discard left"
+    );
     assert_eq!(dumped.staged.as_ref().map(Vec::len), Some(0));
 
     control.abort();

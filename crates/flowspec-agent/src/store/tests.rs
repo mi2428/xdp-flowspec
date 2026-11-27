@@ -112,12 +112,87 @@ async fn del_rule_rejects_an_unknown_id() {
 async fn flush_empties_the_staged_set() {
     let mut store = store();
     store.add_rule(&prefix_rule("192.0.2.0", 24, 25)).unwrap();
-    store.flush();
+    store.flush(None);
     assert!(store.staged.is_empty());
 
     assert_eq!(store.commit().await.unwrap().published, 0);
     assert!(store.backend.buffers[1].is_empty());
     assert!(store.dump().0.is_empty());
+}
+
+/// A staged rule carries the connection that staged it, which is the scope a
+/// destructive discard defaults to (control F6).
+#[tokio::test]
+async fn a_staged_rule_records_the_connection_that_staged_it() {
+    let mut store = store();
+    let staged = store
+        .stage(
+            prepare_rule(&prefix_rule("192.0.2.0", 24, 25)).unwrap(),
+            Some(7),
+        )
+        .unwrap();
+    let unattributed = store
+        .add_rule(&prefix_rule("198.51.100.0", 24, 443))
+        .unwrap();
+
+    let pending: Vec<(u32, Option<u64>)> = store
+        .pending()
+        .iter()
+        .map(|row| (row.rule_id, row.staged_by))
+        .collect();
+    assert_eq!(pending, vec![(staged, Some(7)), (unattributed, None)]);
+}
+
+#[tokio::test]
+async fn a_scoped_flush_discards_only_that_connections_staging() {
+    let mut store = store();
+    let mine = store
+        .stage(
+            prepare_rule(&prefix_rule("10.0.0.0", 8, 25)).unwrap(),
+            Some(1),
+        )
+        .unwrap();
+    let theirs = store
+        .stage(
+            prepare_rule(&prefix_rule("10.0.2.0", 24, 25)).unwrap(),
+            Some(2),
+        )
+        .unwrap();
+    store
+        .stage(
+            prepare_rule(&prefix_rule("10.0.3.0", 24, 443)).unwrap(),
+            Some(1),
+        )
+        .unwrap();
+
+    store.flush(Some(1));
+    assert_eq!(
+        staged_ids(&store),
+        vec![theirs],
+        "only connection 1's rules go"
+    );
+    assert_eq!(
+        store.commit().await.unwrap().published,
+        1,
+        "the discard cannot take the other connection's staging with it"
+    );
+    assert_eq!(
+        store
+            .dump()
+            .0
+            .iter()
+            .map(|rule| rule.rule_id)
+            .collect::<Vec<_>>(),
+        vec![theirs]
+    );
+    assert!(mine < theirs);
+
+    // a scoped discard with nothing of its own left is a no-op, and the
+    // spanning form is what reaches the rest
+    store.flush(Some(1));
+    assert_eq!(staged_ids(&store), vec![theirs]);
+    store.flush(None);
+    assert!(store.staged.is_empty());
 }
 
 #[tokio::test]
@@ -745,7 +820,7 @@ async fn restore_rewinds_every_staged_mutation_since_the_snapshot() {
     store.add_rule(&prefix_rule("10.0.2.0", 24, 25)).unwrap();
     store.del_rule(kept).unwrap();
     let last = store.add_rule(&prefix_rule("10.0.3.0", 24, 443)).unwrap();
-    store.flush();
+    store.flush(None);
     assert!(store.staged.is_empty());
 
     store.restore(snapshot);
@@ -760,6 +835,38 @@ async fn restore_rewinds_every_staged_mutation_since_the_snapshot() {
         store.add_rule(&prefix_rule("10.0.4.0", 24, 80)).unwrap(),
         last + 1
     );
+}
+
+#[tokio::test]
+async fn a_scoped_flush_rollback_puts_the_discarded_rules_back_in_order() {
+    let mut store = store();
+    let mine = store
+        .stage(
+            prepare_rule(&prefix_rule("10.0.0.0", 8, 25)).unwrap(),
+            Some(1),
+        )
+        .unwrap();
+    let theirs = store
+        .stage(
+            prepare_rule(&prefix_rule("10.0.2.0", 24, 25)).unwrap(),
+            Some(2),
+        )
+        .unwrap();
+    let mine_again = store
+        .stage(
+            prepare_rule(&prefix_rule("10.0.3.0", 24, 443)).unwrap(),
+            Some(1),
+        )
+        .unwrap();
+    let snapshot = store.snapshot();
+
+    store.flush(Some(1));
+    assert_eq!(staged_ids(&store), vec![theirs]);
+
+    // a failed commit must put the discard back where it was, both rules of
+    // the discarded connection in their original positions
+    store.restore(snapshot);
+    assert_eq!(staged_ids(&store), vec![mine, theirs, mine_again]);
 }
 
 #[tokio::test]
@@ -873,7 +980,7 @@ async fn a_failed_flush_commit_puts_the_staged_rules_back() {
         .unwrap();
 
     let before = store.snapshot();
-    store.flush();
+    store.flush(None);
     assert!(store.staged.is_empty());
     faults.fail_flip_active();
     assert_eq!(store.commit().await.unwrap_err().code(), "commit_failed");
@@ -1114,8 +1221,12 @@ fn rd(assigned: u32) -> Rd {
 #[tokio::test]
 async fn a_second_rd_binds_into_the_rule_that_already_states_the_policy() {
     let mut store = store();
-    let first = store.stage(prepare_rule(&vpn_rule(1)).unwrap()).unwrap();
-    let second = store.stage(prepare_rule(&vpn_rule(2)).unwrap()).unwrap();
+    let first = store
+        .stage(prepare_rule(&vpn_rule(1)).unwrap(), None)
+        .unwrap();
+    let second = store
+        .stage(prepare_rule(&vpn_rule(2)).unwrap(), None)
+        .unwrap();
     assert_eq!(first, 1);
     assert_eq!(second, 1, "the policy is already enforced in this instance");
     assert_eq!(store.rule_rds(1), Some(vec![rd(1), rd(2)]));
@@ -1145,11 +1256,15 @@ async fn a_second_rd_binds_into_the_rule_that_already_states_the_policy() {
 #[tokio::test]
 async fn a_rollback_undoes_an_rd_binding() {
     let mut store = store();
-    store.stage(prepare_rule(&vpn_rule(1)).unwrap()).unwrap();
+    store
+        .stage(prepare_rule(&vpn_rule(1)).unwrap(), None)
+        .unwrap();
     store.commit().await.unwrap();
 
     let before = store.snapshot();
-    store.stage(prepare_rule(&vpn_rule(2)).unwrap()).unwrap();
+    store
+        .stage(prepare_rule(&vpn_rule(2)).unwrap(), None)
+        .unwrap();
     assert_eq!(store.rule_rds(1), Some(vec![rd(1), rd(2)]));
     store.restore(before);
     assert_eq!(
@@ -1162,8 +1277,12 @@ async fn a_rollback_undoes_an_rd_binding() {
 #[tokio::test]
 async fn a_rollback_puts_a_dropped_rd_back() {
     let mut store = store();
-    store.stage(prepare_rule(&vpn_rule(1)).unwrap()).unwrap();
-    store.stage(prepare_rule(&vpn_rule(2)).unwrap()).unwrap();
+    store
+        .stage(prepare_rule(&vpn_rule(1)).unwrap(), None)
+        .unwrap();
+    store
+        .stage(prepare_rule(&vpn_rule(2)).unwrap(), None)
+        .unwrap();
     store.commit().await.unwrap();
 
     let before = store.snapshot();
@@ -1175,7 +1294,9 @@ async fn a_rollback_puts_a_dropped_rd_back() {
 #[tokio::test]
 async fn dropping_an_rd_the_rule_does_not_cover_is_unknown() {
     let mut store = store();
-    store.stage(prepare_rule(&vpn_rule(1)).unwrap()).unwrap();
+    store
+        .stage(prepare_rule(&vpn_rule(1)).unwrap(), None)
+        .unwrap();
     let err = store.drop_rd(1, rd(9)).unwrap_err();
     assert_eq!(err.code(), "unknown_rule", "{err}");
     assert_eq!(store.drop_rd(99, rd(1)).unwrap_err().code(), "unknown_rule");

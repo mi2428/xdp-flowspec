@@ -348,6 +348,11 @@ pub enum Request {
         /// publish the emptied rule set to the data plane right away
         #[serde(default)]
         commit: bool,
+        /// Discard every connection's staged rules instead of only the ones
+        /// this connection staged (the staged form's default scope).
+        /// A committing flush spans every connection's staging either way.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        all_staged: bool,
     },
     /// Publish the staged rule set.
     Commit {
@@ -434,6 +439,12 @@ pub struct DumpedRule {
     /// this is the field that says the rule polices all of them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rds: Vec<String>,
+    /// The control connection that staged the rule, as the agent numbered it.
+    /// Present only on a row of the reply's `staged:` set, where it says whose
+    /// pending work the rule is; a published row carries none, and so does a
+    /// rule the startup reconcile adopted from the pinned maps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_by: Option<u64>,
 }
 
 fn default_vrf() -> String {
@@ -637,6 +648,7 @@ mod tests {
                 Request::Flush {
                     vrf: None,
                     commit: false,
+                    all_staged: false,
                 },
             ),
             (
@@ -698,6 +710,7 @@ mod tests {
                 Request::Flush {
                     vrf: Some("blue".to_owned()),
                     commit: true,
+                    all_staged: false,
                 },
             ),
             (
@@ -809,6 +822,35 @@ mod tests {
             .all());
     }
 
+    // A staged discard is scoped to the connection that asks; `all_staged` is
+    // the spanning form an operator has to spell out, and an absent one keeps
+    // the 0.6.0 meaning of every other flush.
+    #[test]
+    fn the_all_staged_span_roundtrips_and_defaults_to_the_asking_connection() {
+        let spanning = r#"{"op":"flush","commit":false,"all_staged":true}"#;
+        let back: Request = serde_json::from_str(spanning).unwrap();
+        assert_eq!(
+            back,
+            Request::Flush {
+                vrf: None,
+                commit: false,
+                all_staged: true,
+            }
+        );
+        assert_eq!(serde_json::to_string(&back).unwrap(), spanning);
+
+        let scoped: Request = serde_json::from_str(r#"{"op":"flush"}"#).unwrap();
+        assert_eq!(
+            scoped,
+            Request::Flush {
+                vrf: None,
+                commit: false,
+                all_staged: false,
+            },
+            "an unqualified flush keeps its 0.5.0 shape and means the narrow scope"
+        );
+    }
+
     // A dump row may cover several RDs (two RDs mapped to one instance state
     // one policy), and a stats row names its instance once the agent fills it.
     #[test]
@@ -824,6 +866,18 @@ mod tests {
             serde_json::from_str(r#"{"rule_id":4,"nlri_hex":"0118c00003"}"#).unwrap();
         assert!(plain.rds.is_empty());
         assert!(!serde_json::to_string(&plain).unwrap().contains("rds"));
+
+        // A staged row names the connection that staged it; a published row
+        // and a 0.6.0 row carry no attribution.
+        let staged: DumpedRule =
+            serde_json::from_str(r#"{"rule_id":5,"nlri_hex":"0118c00004","staged_by":7}"#).unwrap();
+        assert_eq!(staged.staged_by, Some(7));
+        assert_eq!(
+            serde_json::to_string(&staged).unwrap(),
+            r#"{"rule_id":5,"nlri_hex":"0118c00004","vrf":"default","staged_by":7}"#
+        );
+        assert_eq!(plain.staged_by, None);
+        assert!(!serde_json::to_string(&plain).unwrap().contains("staged_by"));
 
         let stats: RuleStatsJson =
             serde_json::from_str(r#"{"rule_id":1,"matched":0,"passed":0,"sampled":0,"dropped":0,"marked":0,"vrf":"blue"}"#)

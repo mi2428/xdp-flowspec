@@ -315,6 +315,7 @@ mod tests {
             Request::Flush {
                 vrf: None,
                 commit: true,
+                all_staged: false,
             },
             Request::Commit {
                 vrf: None,
@@ -464,6 +465,24 @@ active: true
         assert!(output.stdout.contains("\nstaged:\n"), "{}", output.stdout);
         assert!(
             output.stdout.contains("\"rule_id\": 4"),
+            "{}",
+            output.stdout
+        );
+    }
+
+    // The staged section names the connection that staged each rule, so an
+    // operator can tell whose pending work is whose (control F6).
+    #[test]
+    fn a_staged_rule_prints_the_connection_that_staged_it() {
+        let output = render(
+            &dump(),
+            &response(
+                r#"{"ok":true,"rules":[],"staged":[{"rule_id":4,"nlri_hex":"0118c00002","vrf":"default","staged_by":7}],"active":true}"#,
+            ),
+        )
+        .unwrap();
+        assert!(
+            output.stdout.contains("\"staged_by\": 7"),
             "{}",
             output.stdout
         );

@@ -433,6 +433,11 @@ where
     // a bound on concurrent control connections: each connection parks a
     // task and a read buffer, and the socket is local-root-only anyway
     let permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
+    // Each accepted connection is numbered, so the rules it stages carry the
+    // client that staged them: a staged discard then reaches only its own
+    // connection's rules by default, and a dump prints whose pending work a
+    // rule is. A u64 counter cannot be exhausted in a process's lifetime.
+    let mut clients: u64 = 0;
     loop {
         let (stream, _address) = match listener.accept().await {
             Ok(pair) => pair,
@@ -454,9 +459,11 @@ where
         let Ok(permit) = permits.clone().acquire_owned().await else {
             continue;
         };
+        clients += 1;
+        let client = clients;
         let router = Arc::clone(&router);
         tokio::spawn(async move {
-            if let Err(err) = serve_connection(stream, router, timeouts).await {
+            if let Err(err) = serve_connection(stream, router, timeouts, client).await {
                 tracing::debug!(%err, "control connection closed");
             }
             drop(permit);
@@ -479,6 +486,7 @@ async fn serve_connection<B, C>(
     mut stream: UnixStream,
     router: Arc<Router<B, C>>,
     timeouts: Timeouts,
+    client: u64,
 ) -> Result<()>
 where
     B: FibBackend + 'static,
@@ -518,7 +526,7 @@ where
                 write_response(&mut stream, &response).await?;
                 return Ok(());
             }
-            let response = handle_line(&router, &line).await;
+            let response = handle_line(&router, &line, client).await;
             write_response(&mut stream, &response).await?;
         }
         if buffer.len() > MAX_REQUEST_LINE {
@@ -541,7 +549,7 @@ async fn write_response(stream: &mut UnixStream, response: &Response) -> Result<
         .context("writing the response")
 }
 
-async fn handle_line<B, C>(router: &Router<B, C>, line: &[u8]) -> Response
+async fn handle_line<B, C>(router: &Router<B, C>, line: &[u8], client: u64) -> Response
 where
     B: FibBackend,
     C: Clock,
@@ -604,10 +612,10 @@ where
         Err(response) => return *response,
     };
     if op.publishes() {
-        return handle_publication(&store, op, &name, &table).await;
+        return handle_publication(&store, op, &name, &table, client).await;
     }
     let mut store = store.lock().await;
-    handle(&mut store, op, &name, &table).await
+    handle(&mut store, op, &name, &table, client).await
 }
 
 /// The all-instances form: one answer covering every instance the agent
@@ -714,6 +722,7 @@ async fn handle_publication<B, C>(
     op: Op,
     vrf: &str,
     table: &VrfTable,
+    client: u64,
 ) -> Response
 where
     B: FibBackend,
@@ -733,12 +742,12 @@ where
         if store.grace_remaining().is_some() {
             continue;
         }
-        return handle(&mut store, op, vrf, table).await;
+        return handle(&mut store, op, vrf, table, client).await;
     }
     // pathological commit churn: publish anyway; `commit` then waits the
     // residual under the lock (never more than one grace period)
     let mut store = store.lock().await;
-    handle(&mut store, op, vrf, table).await
+    handle(&mut store, op, vrf, table, client).await
 }
 
 async fn commit_response<B, C>(store: &mut RuleStore<B, C>, vrf: &str) -> Response
@@ -834,7 +843,13 @@ where
     store.del_rule(rule_id)
 }
 
-async fn handle<B, C>(store: &mut RuleStore<B, C>, op: Op, vrf: &str, table: &VrfTable) -> Response
+async fn handle<B, C>(
+    store: &mut RuleStore<B, C>,
+    op: Op,
+    vrf: &str,
+    table: &VrfTable,
+    client: u64,
+) -> Response
 where
     B: FibBackend,
     C: Clock,
@@ -842,7 +857,7 @@ where
     let response = match op {
         Op::Add { prepared, commit } => {
             let before = store.snapshot();
-            match store.stage(prepared) {
+            match store.stage(prepared, Some(client)) {
                 Ok(rule_id) if !commit => Response::ok_with_rule_id(rule_id),
                 Ok(rule_id) => match store.commit().await {
                     Ok(outcome) if outcome.skipped.contains(&rule_id) => {
@@ -916,9 +931,20 @@ where
                     Err(err) => Response::err(err.code(), err.to_string()),
                 }
             }
-            Request::Flush { commit, .. } => {
+            Request::Flush {
+                commit, all_staged, ..
+            } => {
                 let before = store.snapshot();
-                store.flush();
+                // A discard is the destructive half of the staging protocol, so
+                // it reaches only the rules this connection staged unless the
+                // request says it spans every client (`--all-staged`). A
+                // committing flush publishes the whole staged set either way,
+                // so it is the spanning form by its own meaning.
+                store.flush(if commit || all_staged {
+                    None
+                } else {
+                    Some(client)
+                });
                 if !commit {
                     ok()
                 } else {

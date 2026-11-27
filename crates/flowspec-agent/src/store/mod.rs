@@ -295,6 +295,10 @@ struct StagedRule {
     /// Redirect ids without an explicit ifindex; each resolves through the
     /// operator's route-target table at commit.
     pending_redirects: Vec<u32>,
+    /// The control connection that staged this rule, so a discard can be
+    /// scoped to the client that staged it. `None` for a rule the startup
+    /// reconcile adopted from the pinned maps (no connection staged it).
+    staged_by: Option<u64>,
 }
 
 /// Rollback point over the staged set, taken before a mutation. The server
@@ -322,7 +326,9 @@ enum StagedUndo {
         position: usize,
         rule: Box<StagedRule>,
     },
-    /// `flush` emptied a set of these rules.
+    /// A spanning `flush` emptied a set of these rules. A scoped flush records
+    /// its removals as [`StagedUndo::Removed`] instead: it leaves the rules of
+    /// other connections in place.
     Flushed { rules: Vec<StagedRule> },
     /// `stage` bound a route distinguisher to a rule that already stated the
     /// policy.
@@ -452,6 +458,7 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
                 rds: Vec::new(),
                 redirects: resolved,
                 pending_redirects: Vec::new(),
+                staged_by: None,
             });
             // the published run is at most MAX_RULES long, so this cannot
             // overflow (MAX_RULES = 16384)
@@ -493,13 +500,23 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
     /// Stage a rule the caller validated from its JSON form.
     #[cfg(test)]
     pub(crate) fn add_rule(&mut self, rule: &RuleJson) -> Result<u32, StoreError> {
-        self.stage(prepare_rule(rule).map_err(StoreError::InvalidRule)?)
+        self.stage(prepare_rule(rule).map_err(StoreError::InvalidRule)?, None)
     }
 
     /// Stage a rule the caller has already validated (the control server
     /// validates once, so it can route a SAFI-134 rule to the instance its
-    /// route distinguisher maps to).
-    pub(crate) fn stage(&mut self, prepared: PreparedRule) -> Result<u32, StoreError> {
+    /// route distinguisher maps to). `staged_by` is the control connection that
+    /// asked, so a later discard can be scoped to it (None: staged on behalf of
+    /// no connection, as the store's own tests do).
+    ///
+    /// A second route distinguisher bound to a rule that already states the
+    /// policy keeps the rule's original attribution: the rule, and the rollback
+    /// that withdraws it, belong to whoever staged it.
+    pub(crate) fn stage(
+        &mut self,
+        prepared: PreparedRule,
+        staged_by: Option<u64>,
+    ) -> Result<u32, StoreError> {
         // An exact duplicate of a rule that is staged, or still published and
         // not staged for removal, can never match traffic the original does
         // not match: it would only burn one of the MAX_RULES slots. The one
@@ -538,6 +555,7 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
             rds: prepared.rd.into_iter().collect(),
             redirects: prepared.redirects,
             pending_redirects: prepared.pending_redirects,
+            staged_by,
         });
         self.undo.push(StagedUndo::Added { id });
         Ok(id)
@@ -596,11 +614,36 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
         Ok(())
     }
 
-    pub(crate) fn flush(&mut self) {
-        // move the set out instead of copying it: a rollback gets the same
-        // rules back, allocation included
-        let rules = std::mem::take(&mut self.staged);
-        self.undo.push(StagedUndo::Flushed { rules });
+    /// Discard staged rules: only the ones `client` staged, or every
+    /// connection's when it is `None`.
+    ///
+    /// This is the destructive half of the staging protocol, and the only half
+    /// that is scoped. A commit only publishes, and publishing is constructive:
+    /// the staged set is the operator's desired table, so a commit spans it
+    /// whoever staged it. A discard is what can take another client's work
+    /// away, so it reaches only its own connection's rules unless the request
+    /// says it spans them all (`flush --all-staged`).
+    pub(crate) fn flush(&mut self, client: Option<u64>) {
+        let Some(client) = client else {
+            // move the set out instead of copying it: a rollback gets the same
+            // rules back, allocation included
+            let rules = std::mem::take(&mut self.staged);
+            self.undo.push(StagedUndo::Flushed { rules });
+            return;
+        };
+        // back to front, so the newest-first replay of these inverses
+        // re-inserts each rule at the position it was taken from
+        let positions: Vec<usize> = self
+            .staged
+            .iter()
+            .enumerate()
+            .filter(|(_, rule)| rule.staged_by == Some(client))
+            .map(|(position, _)| position)
+            .collect();
+        for position in positions.into_iter().rev() {
+            let rule = Box::new(self.staged.remove(position));
+            self.undo.push(StagedUndo::Removed { position, rule });
+        }
     }
 
     /// Open a rollback point on the staged set without copying it. Only the
@@ -712,6 +755,7 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
                 rds: rule.rds.clone(),
                 redirects,
                 pending_redirects: Vec::new(),
+                staged_by: rule.staged_by,
             });
         }
         published.sort_by(|left, right| {
@@ -938,7 +982,7 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
         self.staged
             .iter()
             .filter(|rule| !active.contains(&rule.id))
-            .map(dumped_rule)
+            .map(staged_dump_rule)
             .collect()
     }
 
@@ -1118,6 +1162,17 @@ fn dumped_rule(rule: &StagedRule) -> DumpedRule {
         rule: rule_json(&rule.entry, &rule.redirects, &rule.rds),
         vrf: flowspec_common::vrf::DEFAULT_VRF.to_owned(),
         rds: rule.rds.iter().map(rd_text).collect(),
+        staged_by: None,
+    }
+}
+
+/// A staged rule as a dump row: the published shape plus the connection that
+/// staged it, so an operator reading `staged:` sees whose pending work a rule
+/// is and a scoped discard is predictable.
+fn staged_dump_rule(rule: &StagedRule) -> DumpedRule {
+    DumpedRule {
+        staged_by: rule.staged_by,
+        ..dumped_rule(rule)
     }
 }
 
