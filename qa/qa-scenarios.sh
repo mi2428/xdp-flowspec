@@ -4011,11 +4011,19 @@ scenario_s57() {
     fi
 }
 
-# S58's redirect target pair lives in the root namespace: an XDP redirect
-# carries the original L2 header, so the target's peer accepts a frame
-# addressed to another port's MAC (promiscuous), and the local receiver then
-# proves the packet arrived through the redirect target instead of its own
-# ingress.
+# S58's redirect target is a veth pair in the root namespace, and three kernel
+# facts decide how the packet can be observed. A NATIVE XDP redirect hands the
+# frame to the target's peer through that peer's XDP receive ring
+# (veth_xdp_xmit returns -ENXIO while the peer has no XDP program of its own,
+# and xdp_do_redirect then drops the frame without a trace), so only a GENERIC
+# (SKB) XDP redirect can deliver here: xdp_do_generic_redirect sets skb->dev to
+# the target and calls generic_xdp_tx, a normal transmit that veth forwards to
+# the peer's stack through __dev_forward_skb. That forward re-derives the packet
+# type with eth_type_trans on the peer, and ip_rcv drops PACKET_OTHERHOST
+# whatever the interface's promiscuity says, so the peer must own the MAC the
+# action carried: the scenario gives the peer fs-a's address, which is the
+# header the XDP action sends on. The frame then arrives at the peer of the
+# target, and neither end needs an IP address of its own.
 S58_SRC=fs-t
 S58_DST=fs-u
 s58_cleanup() {
@@ -4024,14 +4032,28 @@ s58_cleanup() {
 
 scenario_s58() {
     name="S58 ingress-redirect"
-    # test F1's other half: XDP redirect (bpf_redirect, L2 carried) is a data
-    # path no scenario ran. The packet enters fs-a, leaves the redirect target
-    # and is delivered locally with that target's ifindex; the control leg
-    # arrives on fs-a itself.
+    # test F1's other half: the XDP ingress redirect is a data path no scenario
+    # ran. The packet enters fs-a, leaves the redirect target, and is delivered
+    # with the target peer's ifindex; the control leg arrives on fs-a itself.
     port=7421
+    delivered=missing
+    arrived_on=""
+    natural=missing
+    natural_on=""
     s58_cleanup
     if ! "$IP" link add "$S58_SRC" type veth peer name "$S58_DST"; then
         fail "$name" "cannot create the $S58_SRC/$S58_DST pair"
+        return
+    fi
+    a_mac=$(cat /sys/class/net/fs-a/address 2>/dev/null)
+    if [ -z "$a_mac" ]; then
+        s58_cleanup
+        fail "$name" "cannot read fs-a's address"
+        return
+    fi
+    if ! "$IP" link set "$S58_DST" address "$a_mac"; then
+        s58_cleanup
+        fail "$name" "cannot give $S58_DST the destination MAC the XDP action carries ($a_mac)"
         return
     fi
     if ! "$IP" link set "$S58_SRC" up || ! "$IP" link set "$S58_DST" up; then
@@ -4039,7 +4061,6 @@ scenario_s58() {
         fail "$name" "cannot bring the $S58_SRC/$S58_DST pair up"
         return
     fi
-    "$IP" link set "$S58_DST" promisc on 2>/dev/null || true
     t_ifindex=$(cat /sys/class/net/$S58_SRC/ifindex 2>/dev/null)
     u_ifindex=$(cat /sys/class/net/$S58_DST/ifindex 2>/dev/null)
     a_ifindex=$(cat /sys/class/net/fs-a/ifindex 2>/dev/null)
@@ -4048,38 +4069,43 @@ scenario_s58() {
         fail "$name" "ifindex unavailable ($S58_SRC=[$t_ifindex] $S58_DST=[$u_ifindex] fs-a=[$a_ifindex])"
         return
     fi
-    id=$(add_rule '[{"type":"src-prefix","addr":"'"$B_IP"'","prefix_len":32}]' \
-        "[{\"kind\":\"redirect\",\"redirect_id\":7,\"ifindex\":$t_ifindex}]") || {
+    if ! restart_agent --xdp-mode generic; then
         s58_cleanup
-        fail "$name" "the agent rejected the ingress redirect rule"
-        return
-    }
-    if [ -z "$id" ]; then
-        s58_cleanup
-        fail "$name" "the agent returned no rule id"
+        fail "$name" "the agent did not restart in generic XDP mode: $(tail -2 "$AGENT_LOG")"
         return
     fi
 
-    recv_local --bind "$A_IP" --port "$port" --timeout 3 --expect 20 >/tmp/s58-redirected.log 2>&1 &
-    recv_pid=$!
-    sleep 1
-    send_flow_inbound --port "$port" --count 20 --pps 100 >/tmp/s58-send.log 2>&1
-    if wait "$recv_pid"; then delivered=ok; else delivered=bad; fi
-    arrived_on=$(sed -n 's/^RECV count=[0-9][0-9]* tos_first=[^ ]* tos_set=[^ ]* in_ifindex=\([0-9]*\).*/\1/p' /tmp/s58-redirected.log)
-    ctl del "$id" >/dev/null 2>&1
-    ctl commit >/dev/null 2>&1
+    reason=""
+    id=$(add_rule '[{"type":"src-prefix","addr":"'"$B_IP"'","prefix_len":32}]' \
+        "[{\"kind\":\"redirect\",\"redirect_id\":7,\"ifindex\":$t_ifindex}]") || id=""
+    if [ -z "$id" ]; then
+        reason="$reason redirect-rule-rejected"
+    else
+        recv_local --bind "$A_IP" --port "$port" --timeout 3 --expect 20 >/tmp/s58-redirected.log 2>&1 &
+        recv_pid=$!
+        sleep 1
+        send_flow_inbound --port "$port" --count 20 --pps 100 >/tmp/s58-send.log 2>&1
+        if wait "$recv_pid"; then delivered=ok; else delivered=bad; fi
+        arrived_on=$(sed -n 's/^RECV count=[0-9][0-9]* tos_first=[^ ]* tos_set=[^ ]* in_ifindex=\([0-9]*\).*/\1/p' /tmp/s58-redirected.log)
+        ctl del "$id" >/dev/null 2>&1
+        ctl commit >/dev/null 2>&1
 
-    recv_local --bind "$A_IP" --port "$port" --timeout 3 --expect 20 >/tmp/s58-natural.log 2>&1 &
-    recv_pid=$!
-    sleep 1
-    send_flow_inbound --port "$port" --count 20 --pps 100 >/dev/null 2>&1
-    if wait "$recv_pid"; then natural=ok; else natural=bad; fi
-    natural_on=$(sed -n 's/^RECV count=[0-9][0-9]* tos_first=[^ ]* tos_set=[^ ]* in_ifindex=\([0-9]*\).*/\1/p' /tmp/s58-natural.log)
+        recv_local --bind "$A_IP" --port "$port" --timeout 3 --expect 20 >/tmp/s58-natural.log 2>&1 &
+        recv_pid=$!
+        sleep 1
+        send_flow_inbound --port "$port" --count 20 --pps 100 >/dev/null 2>&1
+        if wait "$recv_pid"; then natural=ok; else natural=bad; fi
+        natural_on=$(sed -n 's/^RECV count=[0-9][0-9]* tos_first=[^ ]* tos_set=[^ ]* in_ifindex=\([0-9]*\).*/\1/p' /tmp/s58-natural.log)
+    fi
+
+    mode_restored=no
+    if restart_agent; then mode_restored=yes; fi
+    hint "S58 counters: $(grep -E "^ *($S58_SRC|$S58_DST):" /proc/net/dev 2>/dev/null | tr -s ' ' | tr '\n' ' ')"
     s58_cleanup
 
-    reason=""
+    [ "$mode_restored" = yes ] || reason="$reason native-mode-restore-failed:$(tail -2 "$AGENT_LOG")"
     [ "$delivered" = ok ] || reason="$reason redirected-lost:$(last_recv /tmp/s58-redirected.log)"
-    [ "$arrived_on" = "$u_ifindex" ] || reason="$reason arrived-on=$arrived_on want=$u_ifindex ($S58_DST): the XDP redirect target never carried it"
+    [ "$arrived_on" = "$u_ifindex" ] || reason="$reason arrived-on=$arrived_on want=$u_ifindex ($S58_DST, the peer of the redirect target): the XDP redirect target never carried it"
     [ "$natural" = ok ] || reason="$reason control-path-lost:$(last_recv /tmp/s58-natural.log)"
     [ "$natural_on" = "$a_ifindex" ] || reason="$reason control-arrived-on=$natural_on want=$a_ifindex (fs-a)"
     if [ -z "$reason" ]; then
