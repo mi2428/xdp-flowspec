@@ -24,13 +24,21 @@
 //! and injection use the same calls as SAFI 133
 //! ([`convert::vpn_rule_from_path`], `flowspec-gobgp-inject --family
 //! vpn-v4|vpn-v6`).
-//! RFC 8955 §8 scopes such a rule to the VRF that imports its route target, so
-//! the agent resolves the RD through its `--vrf-table` and enforces the rule in
-//! that instance only; the adapter then drives the whole lifecycle in that
-//! instance (install, replace, withdraw, remap) and a VPN path that reaches the
-//! SAFI-133 converter is reported as unenforced with
-//! [`convert::ConvertError::VpnScoped`] instead of being widened into the
-//! global table.
+//!
+//! A VPN rule is enforced in the instance its route distinguisher maps to: the
+//! agent resolves the RD through its `--vrf-table` and refuses an unmapped one
+//! with `vpn_rd_unmapped`, and the adapter records the `(vrf, rule_id)` pair
+//! every add answers with, so install, replace, withdraw and remap all name the
+//! instance that enforces the rule instead of `default`.
+//! The SAFI-133 families keep the flat table: a SAFI 133 rule is never widened
+//! into a named VRF, and a VPN path handed to the SAFI-133 converter is
+//! reported as unenforced with [`convert::ConvertError::VpnScoped`] instead of
+//! being installed actionless.
+//!
+//! What remains is a deployment shape rather than a refusal: one adapter per
+//! (agent, family, SAFI-134 table), because the startup sweep cannot tell two
+//! adapters' VPN rules apart, and a `flowspecctl` VPN rule is only withdrawn by
+//! the RD that names it.
 
 use std::path::PathBuf;
 use std::time::Duration;
