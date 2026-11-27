@@ -76,7 +76,10 @@ rule_stat() {
     ctl stats 2>/dev/null | awk -v id="$1" -v col="$2" '$1 == id { print $col; exit }'
 }
 
-dump_count() { ctl dump 2>/dev/null | grep -c '"rule_id"' || true; }
+# How many rules a dump reports as PUBLISHED. The dump carries the published
+# set under `rules` and the rules a commit has not published yet under
+# `staged:`, so a staged rule is not counted as an installed one.
+dump_count() { ctl dump 2>/dev/null | sed -n '1,/^staged:$/p' | grep -c '"rule_id"' || true; }
 
 log_count() { grep -c "$1" "$2" 2>/dev/null || true; }
 

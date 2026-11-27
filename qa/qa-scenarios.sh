@@ -1910,11 +1910,17 @@ EOF
     id_c=$(ctl add --match "$match_c" --action '[{"kind":"redirect","redirect_id":3}]' 2>/tmp/s37-c.err | sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p')
     ctl commit >/tmp/s37-commit.log 2>&1
     ctl dump >/tmp/s37-dump.txt 2>/dev/null
+    # Split the dump at its sections: the three counts below are about the
+    # published set, and the staged one has to be shown as staged, not published.
+    sed -n '1,/^staged:$/p' /tmp/s37-dump.txt >/tmp/s37-published.txt
+    sed -n '/^staged:$/,$p' /tmp/s37-dump.txt >/tmp/s37-staged.txt
     published=$(dump_count)
-    on_c=$(grep -c "\"ifindex\": $FS_C_IFINDEX" /tmp/s37-dump.txt || true)
-    on_e=$(grep -c "\"ifindex\": $FS_R_IFINDEX" /tmp/s37-dump.txt || true)
-    unlisted=$(grep -c '"redirect_id": 3' /tmp/s37-dump.txt || true)
+    on_c=$(grep -c "\"ifindex\": $FS_C_IFINDEX" /tmp/s37-published.txt || true)
+    on_e=$(grep -c "\"ifindex\": $FS_R_IFINDEX" /tmp/s37-published.txt || true)
+    unlisted=$(grep -c '"redirect_id": 3' /tmp/s37-published.txt || true)
+    unlisted_staged=$(grep -c '"redirect_id": 3' /tmp/s37-staged.txt || true)
     warned=$(log_count 'skipping a staged rule' "$AGENT_LOG")
+    commit_named=$(grep -c "rule $id_c stays staged" /tmp/s37-commit.log || true)
 
     recv_in_netns --port 7361 --timeout 4 --expect 20 >/tmp/s37-a.log 2>&1 &
     recv_a=$!
@@ -1946,7 +1952,10 @@ EOF
     [ "$on_c" = 1 ] || reason="$reason fs-c-ifindex-lines=$on_c want=1"
     [ "$on_e" = 1 ] || reason="$reason fs-r-ifindex-lines=$on_e want=1"
     [ "$unlisted" = 0 ] || reason="$reason unlisted-target-published=$unlisted"
+    [ "$unlisted_staged" = 1 ] || reason="$reason unlisted-target-not-visible-as-staged=$unlisted_staged want=1"
     [ -n "$warned" ] && [ "$warned" -ge 1 ] 2>/dev/null || reason="$reason skip-warning-not-logged=${warned:-unreadable}"
+    [ "${commit_named:-0}" -ge 1 ] 2>/dev/null ||
+        reason="$reason commit-did-not-name-the-skipped-rule:[$(tail -1 /tmp/s37-commit.log 2>/dev/null)]"
     [ "$da" = ok ] || reason="$reason target-1-lost:$(last_recv /tmp/s37-a.log)"
     [ "$arrived_a" = "$FS_D_IFINDEX" ] || reason="$reason target-1-arrived-on=$arrived_a want=$FS_D_IFINDEX"
     [ "$db" = ok ] || reason="$reason target-2-lost:$(last_recv /tmp/s37-b.log)"
@@ -2192,7 +2201,10 @@ EOF
     refused=no
     tries=0
     while [ "$tries" -lt 15 ]; do
-        if grep -q 'is not mapped to a VRF' /tmp/s39-adapter.log 2>/dev/null; then
+        # the adapter names the RD and says what it did with the rule; the
+        # wording is "route distinguisher <rd> maps to no VRF; ...", so the
+        # stable half is the phrase, not the agent's "is not mapped to a VRF".
+        if grep -q 'maps to no VRF' /tmp/s39-adapter.log 2>/dev/null; then
             refused=yes
             break
         fi
@@ -2296,7 +2308,7 @@ scenario_s39b() {
     if wait "$recv_pid"; then blocked=ok; else blocked=bad; fi
 
     "$INJECT" --gobgp 127.0.0.1:50051 --family vpn-v4 del --nlri "$S39_VPN_NLRI" \
-        >/tmp/s39b-del.log 2>&1
+        --action '[{"kind":"discard"}]' >/tmp/s39b-del.log 2>&1
     withdrawn=$?
     shrunk=no
     tries=0
