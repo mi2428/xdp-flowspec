@@ -49,6 +49,95 @@ restart_agent() {
     start_agent "$@"
 }
 
+# --- containment walk observation ------------------------------------------
+# The shipped entry runs the containment walk for every packet, so the Phase B
+# scenarios (S44-S47) have to say which branch a packet took: the capped
+# candidate walk, or the whole-or-nothing fallback into the shipped tier chain.
+# By construction both branches agree on the verdict, so a verdict cannot tell
+# them apart; the counters the entry advances per packet are the observation.
+# flowspecctl's stats table carries only the per-rule rows, so these come from
+# the metrics endpoint S38 already drives. Row order is
+# flowspec-common/src/fib.rs: capped, fallbacks, then the candidate total.
+METRICS_PID=""
+
+start_metrics() {
+    "$METRICS" --listen 127.0.0.1:9106 --socket "$SOCK" --poll-secs 1 >/tmp/contain-metrics.log 2>&1 &
+    METRICS_PID=$!
+    tries=0
+    while [ "$tries" -lt 15 ]; do
+        if wget -q -O /tmp/contain-metrics.txt http://127.0.0.1:9106/metrics 2>/dev/null &&
+            grep -q '^flowspec_agent_up 1$' /tmp/contain-metrics.txt; then
+            return 0
+        fi
+        kill -0 "$METRICS_PID" 2>/dev/null || return 1
+        tries=$((tries + 1))
+        sleep 1
+    done
+    return 1
+}
+
+stop_metrics() {
+    [ -n "$METRICS_PID" ] || return 0
+    kill "$METRICS_PID" 2>/dev/null
+    wait "$METRICS_PID" 2>/dev/null
+    METRICS_PID=""
+}
+
+# one scrape as "<capped> <fallbacks> <candidates>"; nothing until the endpoint
+# has served the containment series
+contain_counters() {
+    wget -q -O /tmp/contain-metrics.txt http://127.0.0.1:9106/metrics 2>/dev/null || return 1
+    awk '
+        $1 == "flowspec_contain_capped_packets" { capped = $2 }
+        $1 == "flowspec_contain_fallback_packets" { fallbacks = $2 }
+        $1 == "flowspec_contain_candidate_total" { candidates = $2 }
+        END {
+            if (capped == "" || fallbacks == "" || candidates == "") exit 1
+            printf "%s %s %s\n", capped, fallbacks, candidates
+        }
+    ' /tmp/contain-metrics.txt
+}
+
+# one field of a "<capped> <fallbacks> <candidates>" triple
+counter_at() { printf '%s\n' "$1" | cut -d' ' -f"$2"; }
+
+# the capped+fallbacks sum of a triple: every counted packet took one branch
+branch_total() { echo $(($(counter_at "$1" 1) + $(counter_at "$1" 2))); }
+
+# The three deltas between two "<capped> <fallbacks> <candidates>" triples, in
+# the same order, or "missing missing missing" when the advance never arrived:
+# one line per shape, so a scenario compares each branch against its own count.
+contain_deltas() {
+    if [ -z "$1" ] || [ -z "$2" ]; then
+        printf 'missing missing missing\n'
+        return 1
+    fi
+    printf '%s %s %s\n' \
+        "$(($(counter_at "$2" 1) - $(counter_at "$1" 1)))" \
+        "$(($(counter_at "$2" 2) - $(counter_at "$1" 2)))" \
+        "$(($(counter_at "$2" 3) - $(counter_at "$1" 3)))"
+}
+
+# Wait until capped+fallbacks has advanced by at least $1 over $2, then print
+# the triple: the metrics poll is one second, so a scrape can trail the traffic.
+contain_advance() {
+    want=$1
+    base=$2
+    tries=0
+    triple=""
+    while [ "$tries" -lt 10 ]; do
+        triple=$(contain_counters) || triple=""
+        if [ -n "$triple" ] && [ "$(branch_total "$triple")" -ge $((base + want)) ]; then
+            printf '%s\n' "$triple"
+            return 0
+        fi
+        tries=$((tries + 1))
+        sleep 1
+    done
+    [ -n "$triple" ] && printf '%s\n' "$triple"
+    return 1
+}
+
 scenario_s3() {
     name="S3 discard"
     discard_match='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32}]'
@@ -2114,5 +2203,436 @@ scenario_s43() {
         pass "$name"
     else
         fail "$name" "received=$received dropped=$dropped want received in [1,10] (the 64 KiB floor would deliver ~65) $(last_recv /tmp/s43-recv.log)"
+    fi
+}
+
+scenario_s44() {
+    name="S44 contain-equivalence"
+    # C8 of the containment design (.omo/study-050/candidate-e-design.md 2.6,
+    # Phase B obligations in 6): the capped candidate walk and the
+    # whole-or-nothing fallback into the shipped tier chain must produce the
+    # same verdict and the same per-rule counters. The two branches are built
+    # to agree (2.5), so a verdict cannot tell them apart: which branch a
+    # packet took is read from the entry's own counters, exposed by the metrics
+    # endpoint (flowspec_contain_capped_packets,
+    # flowspec_contain_fallback_packets, flowspec_contain_candidate_total).
+    #
+    # Shape 1 (capped): one dst-prefix /32 + dst-port rule. Its bucket is the
+    # packet's whole candidate list, so the capped counter advances once per
+    # packet and the candidate total by exactly one per packet (the rule the
+    # walk planned).
+    # Shape 2 (overflow): the same rule plus 65 rules whose first component is
+    # a dst-port pair. A rule without a destination-prefix first component is
+    # never a trie key, so it lives in the family's always suffix (2.1), and 65
+    # of them push that suffix past the 64-candidate cap: every IPv4 packet
+    # evaluates nothing in the containment walk and takes the tier chain. The
+    # same traffic must leave the same verdict (dropped, nothing delivered) and
+    # move the rule's counters by the same amount.
+    port=7480
+    n=30
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    if ! start_metrics; then
+        fail "$name" "the metrics endpoint never reported a successful poll: $(tail -1 /tmp/contain-metrics.log 2>/dev/null)"
+        return
+    fi
+    id=$(add_rule '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":'"$port"'}]' '[{"kind":"discard"}]') || id=""
+    if [ -z "$id" ]; then
+        stop_metrics
+        fail "$name" "the agent rejected the containment target rule"
+        return
+    fi
+    base=$(contain_counters) || base=""
+    if [ -z "$base" ]; then
+        stop_metrics
+        fail "$name" "the metrics endpoint served no containment series: $(tail -1 /tmp/contain-metrics.txt 2>/dev/null)"
+        return
+    fi
+
+    recv_in_netns --port "$port" --timeout 3 --expect 0 >/tmp/s44-capped-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port "$port" --count "$n" >/tmp/s44-capped-send.log 2>&1
+    if wait "$recv_pid"; then capped_delivered=ok; else capped_delivered=bad; fi
+    capped_triple=$(contain_advance "$n" "$(branch_total "$base")") || capped_triple=""
+    capped_deltas=$(contain_deltas "$base" "$capped_triple") || true
+    capped_matched=$(rule_stat "$id" 2)
+    capped_dropped=$(rule_stat "$id" 5)
+
+    # Shape 2: stage the 65 always-suffix rules and publish them in one commit
+    # (65 committing adds would be 65 flips for one table shape).
+    i=0
+    staged=0
+    while [ "$i" -lt 65 ]; do
+        filler=$((31000 + i))
+        fid=$(ctl add --match '[{"type":"dst-port","op":"eq","value":'"$filler"'}]' \
+            --action '[{"kind":"discard"}]' 2>/dev/null |
+            sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+        if [ -z "$fid" ]; then
+            break
+        fi
+        staged=$((staged + 1))
+        i=$((i + 1))
+    done
+    ctl commit >/dev/null 2>&1
+    installed=$(dump_count)
+    base=$(contain_counters) || base=""
+    if [ -z "$base" ]; then
+        stop_metrics
+        fail "$name" "the metrics endpoint stopped serving the containment series before the overflow shape"
+        return
+    fi
+
+    recv_in_netns --port "$port" --timeout 3 --expect 0 >/tmp/s44-overflow-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port "$port" --count "$n" >/tmp/s44-overflow-send.log 2>&1
+    if wait "$recv_pid"; then overflow_delivered=ok; else overflow_delivered=bad; fi
+    overflow_triple=$(contain_advance "$n" "$(branch_total "$base")") || overflow_triple=""
+    overflow_deltas=$(contain_deltas "$base" "$overflow_triple") || true
+    overflow_matched=$(rule_stat "$id" 2)
+    overflow_dropped=$(rule_stat "$id" 5)
+
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    stop_metrics
+    hint "S44 deltas (capped fallbacks candidates): capped=$capped_deltas overflow=$overflow_deltas"
+
+    reason=""
+    [ "$staged" -eq 65 ] || reason="$reason staged-always-suffix=$staged"
+    [ "$installed" = 66 ] || reason="$reason installed=$installed"
+    [ "$capped_delivered" = ok ] || reason="$reason capped-shape-leaked:$(last_recv /tmp/s44-capped-recv.log)"
+    [ "$(counter_at "$capped_deltas" 1)" = "$n" ] || reason="$reason capped-advance=$(counter_at "$capped_deltas" 1)-want=$n"
+    [ "$(counter_at "$capped_deltas" 2)" = 0 ] || reason="$reason capped-shape-fell-back=$(counter_at "$capped_deltas" 2)"
+    [ "$(counter_at "$capped_deltas" 3)" = "$n" ] || reason="$reason capped-candidates=$(counter_at "$capped_deltas" 3)-want=$n(one planned rule per packet)"
+    [ -n "$capped_matched" ] || reason="$reason no-stats-row-for-rule-$id"
+    [ "$capped_matched" = "$n" ] || reason="$reason capped-matched=$capped_matched-want=$n"
+    [ "$capped_dropped" = "$n" ] || reason="$reason capped-dropped=$capped_dropped-want=$n"
+    [ "$overflow_delivered" = ok ] || reason="$reason overflow-shape-leaked:$(last_recv /tmp/s44-overflow-recv.log)"
+    [ "$(counter_at "$overflow_deltas" 2)" = "$n" ] || reason="$reason overflow-fallbacks=$(counter_at "$overflow_deltas" 2)-want=$n"
+    [ "$(counter_at "$overflow_deltas" 1)" = 0 ] || reason="$reason overflow-capped=$(counter_at "$overflow_deltas" 1)-want=0"
+    [ "$(counter_at "$overflow_deltas" 3)" = 0 ] || reason="$reason overflow-candidates=$(counter_at "$overflow_deltas" 3)-want=0(the-capped-walk-evaluated-nothing)"
+    [ "$overflow_matched" = "$(( ${capped_matched:-0} + n ))" ] || reason="$reason overflow-matched=$overflow_matched-want=$(( ${capped_matched:-0} + n ))"
+    [ "$overflow_dropped" = "$(( ${capped_dropped:-0} + n ))" ] || reason="$reason overflow-dropped=$overflow_dropped-want=$(( ${capped_dropped:-0} + n ))"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s45() {
+    name="S45 contain-stale-key"
+    # C2 of the containment design (2.6): each generation's trie maps a prefix
+    # to the bucket holding exactly that prefix's rules, and the keys the
+    # previous content of a buffer carried are deleted before the flip. A key
+    # that survives selects a bucket that now belongs to another prefix, so the
+    # packet walks a foreign bucket and skips the rules that should have
+    # matched it: the skip lemma inverted, an unsoundness.
+    #
+    # The commits alternate the double buffer, so the third generation is where
+    # this is testable: A' writes the buffer A wrote, whose trie still holds A's
+    # /32 key while A' has no /32 rule at all. Bucket ids are assigned in first
+    # appearance over the published order (C1) and the /32 rule sorts first, so
+    # A's /32 key carries bucket id 0; in A' id 0 is the 10.0.0.0/24 bucket. A
+    # stale key therefore makes the $B_IP packet walk the 10/24 rule (which
+    # cannot match it), so nothing matches and the 192.168.100.0/24 rule that
+    # should sample the packet stays flat.
+    #
+    # A->B deletes the /32 rule itself: the traffic on its port then falls to
+    # the surviving /24 rule, so the deleted rule's stats row leaves the table
+    # (the control plane reports only active slots) while the survivor's
+    # Sampled row advances and the verdict flips from drop to pass.
+    #
+    # Candidate counts pin the layout at each step: the /32 packet plans its own
+    # bucket plus its /24 parent (2 candidates) in A, and only the /24 bucket (1)
+    # once the /32 rule is gone.
+    port=7481
+    n=20
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    if ! start_metrics; then
+        fail "$name" "the metrics endpoint never reported a successful poll: $(tail -1 /tmp/contain-metrics.log 2>/dev/null)"
+        return
+    fi
+
+    # Generation A: a /32 rule that sorts first, a foreign /24 bucket whose
+    # rule cannot match $B_IP (it keeps a second bucket id in play), and the
+    # /24 that contains $B_IP.
+    s1=$(ctl add --match '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":'"$port"'}]' \
+        --action '[{"kind":"discard"}]' 2>/dev/null |
+        sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+    s2=$(ctl add --match '[{"type":"dst-prefix","addr":"10.0.0.0","prefix_len":24},{"type":"dst-port","op":"eq","value":'"$port"'}]' \
+        --action '[{"kind":"traffic-action","sample":true}]' 2>/dev/null |
+        sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+    q=$(ctl add --match '[{"type":"dst-prefix","addr":"192.168.100.0","prefix_len":24},{"type":"dst-port","op":"eq","value":'"$port"'}]' \
+        --action '[{"kind":"traffic-action","sample":true}]' 2>/dev/null |
+        sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+    ctl commit >/dev/null 2>&1
+    gen_a=$(dump_count)
+    if [ -z "$s1" ] || [ -z "$s2" ] || [ -z "$q" ]; then
+        stop_metrics
+        fail "$name" "generation A was rejected (s1=${s1:-none} s2=${s2:-none} q=${q:-none})"
+        return
+    fi
+    base=$(contain_counters) || base=""
+    if [ -z "$base" ]; then
+        stop_metrics
+        fail "$name" "the metrics endpoint served no containment series"
+        return
+    fi
+
+    recv_in_netns --port "$port" --timeout 3 --expect 0 >/tmp/s45-a-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port "$port" --count "$n" >/tmp/s45-a-send.log 2>&1
+    if wait "$recv_pid"; then a_delivered=ok; else a_delivered=bad; fi
+    a_triple=$(contain_advance "$n" "$(branch_total "$base")") || a_triple=""
+    a_deltas=$(contain_deltas "$base" "$a_triple") || true
+    a_dropped=$(rule_stat "$s1" 5)
+    a_sampled=$(rule_stat "$q" 4)
+
+    # Generation B: the /32 rule is gone, so the $B_IP packet lands in the /24
+    # bucket and the surviving rule must decide it.
+    ctl del "$s1" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    gen_b=$(dump_count)
+    b_stale_row=$(rule_stat "$s1" 2)
+    base=$(contain_counters) || base=""
+    recv_in_netns --port "$port" --timeout 3 --expect "$n" >/tmp/s45-b-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port "$port" --count "$n" >/tmp/s45-b-send.log 2>&1
+    if wait "$recv_pid"; then b_delivered=ok; else b_delivered=bad; fi
+    b_triple=$(contain_advance "$n" "$(branch_total "$base")") || b_triple=""
+    b_deltas=$(contain_deltas "$base" "$b_triple") || true
+    b_sampled=$(rule_stat "$q" 4)
+
+    # Generation A': a real content change that lands in A's buffer, so A's /32
+    # key must be deleted before the flip. The added rule goes to a prefix that
+    # cannot contain $B_IP, so it changes the bucket list without touching this
+    # packet's candidate count.
+    a3=$(ctl add --match '[{"type":"dst-prefix","addr":"203.0.113.0","prefix_len":24},{"type":"dst-port","op":"eq","value":'"$port"'}]' \
+        --action '[{"kind":"traffic-action","sample":true}]' 2>/dev/null |
+        sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+    ctl commit >/dev/null 2>&1
+    gen_a2=$(dump_count)
+    base=$(contain_counters) || base=""
+    recv_in_netns --port "$port" --timeout 3 --expect "$n" >/tmp/s45-a2-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port "$port" --count "$n" >/tmp/s45-a2-send.log 2>&1
+    if wait "$recv_pid"; then a2_delivered=ok; else a2_delivered=bad; fi
+    a2_triple=$(contain_advance "$n" "$(branch_total "$base")") || a2_triple=""
+    a2_deltas=$(contain_deltas "$base" "$a2_triple") || true
+    a2_sampled=$(rule_stat "$q" 4)
+
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    stop_metrics
+    hint "S45 deltas (capped fallbacks candidates): A=$a_deltas B=$b_deltas A'=$a2_deltas; survivor sampled A=$a_sampled B=$b_sampled A'=$a2_sampled"
+
+    reason=""
+    [ "$gen_a" = 3 ] || reason="$reason gen-a-rules=$gen_a"
+    [ "$a_delivered" = ok ] || reason="$reason gen-a-leaked:$(last_recv /tmp/s45-a-recv.log)"
+    [ "$(counter_at "$a_deltas" 1)" = "$n" ] || reason="$reason gen-a-capped=$(counter_at "$a_deltas" 1)-want=$n"
+    [ "$(counter_at "$a_deltas" 2)" = 0 ] || reason="$reason gen-a-fallbacks=$(counter_at "$a_deltas" 2)"
+    [ "$(counter_at "$a_deltas" 3)" = "$((2 * n))" ] || reason="$reason gen-a-candidates=$(counter_at "$a_deltas" 3)-want=$((2 * n))(the-/32-bucket-and-its-/24-parent)"
+    [ "$a_dropped" = "$n" ] || reason="$reason gen-a-dropped=$a_dropped-want=$n"
+    [ "$a_sampled" = 0 ] || reason="$reason gen-a-sampled=$a_sampled-want=0(the-deeper-rule-stopped-the-walk)"
+    [ "$gen_b" = 2 ] || reason="$reason gen-b-rules=$gen_b"
+    [ -z "$b_stale_row" ] || reason="$reason gen-b-deleted-rule-row-still-listed=$b_stale_row"
+    [ "$b_delivered" = ok ] || reason="$reason gen-b-lost:$(last_recv /tmp/s45-b-recv.log)"
+    [ "$(counter_at "$b_deltas" 2)" = 0 ] || reason="$reason gen-b-fallbacks=$(counter_at "$b_deltas" 2)"
+    [ "$(counter_at "$b_deltas" 3)" = "$n" ] || reason="$reason gen-b-candidates=$(counter_at "$b_deltas" 3)-want=$n(only-the-/24-bucket)"
+    [ "$b_sampled" = "$n" ] || reason="$reason gen-b-survivor-sampled=$b_sampled-want=$n"
+    [ "$gen_a2" = 3 ] || reason="$reason gen-a2-rules=$gen_a2"
+    [ -n "$a3" ] || reason="$reason generation-A-republish-rule-was-rejected"
+    [ "$a2_delivered" = ok ] || reason="$reason gen-a2-lost:$(last_recv /tmp/s45-a2-recv.log)"
+    [ "$(counter_at "$a2_deltas" 2)" = 0 ] || reason="$reason gen-a2-fallbacks=$(counter_at "$a2_deltas" 2)"
+    [ "$(counter_at "$a2_deltas" 3)" = "$n" ] || reason="$reason gen-a2-candidates=$(counter_at "$a2_deltas" 3)-want=$n"
+    [ "$a2_sampled" = "$((2 * n))" ] || reason="$reason gen-a2-survivor-sampled=$a2_sampled-want=$((2 * n))(a-stale-/32-key-walks-the-foreign-bucket)"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s46() {
+    name="S46 contain-offset-rules"
+    # C5 and C6 of the containment design (2.6).
+    #
+    # C5: the trie covers destination prefixes with offset 0 only; an IPv6
+    # windowed prefix (offset > 0) matches bits at that offset, so containment
+    # does not hold for it and it must stay in the family's always suffix. A
+    # misplaced window would be keyed on the window bits placed at the top of
+    # the address (0:0:0:2::/128 for the rule below), which does not contain
+    # fd00:100::2, so the packet would walk no bucket and no suffix and the
+    # rule's Matched row would stay flat while the traffic flows.
+    #
+    # The window below is bits 96..128 of fd00:100::2, i.e. its low 32 bits, so
+    # it matches the destination regardless of its upper bits. The v4 filler
+    # rule keeps the v4 family's always suffix at one rule as well, which makes
+    # "one candidate per packet" the identity under test for either family: a
+    # stray packet cannot turn the check into a false alarm, and the equality
+    # fails exactly when the window is missing from the v6 candidate list.
+    #
+    # C6: the population path pins v4 prefixes to offset 0 by rejecting an
+    # offset outright, because cmp_prefix orders by an offset that
+    # prefix_matches ignores. The scenario pins that contract as implemented,
+    # with the offset-0 form of the same match as the control.
+    port=7483
+    n=20
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    if ! start_metrics; then
+        fail "$name" "the metrics endpoint never reported a successful poll: $(tail -1 /tmp/contain-metrics.log 2>/dev/null)"
+        return
+    fi
+    rid=$(ctl add --family ipv6 \
+        --match '[{"type":"dst-prefix","addr":"'"$B_IP6"'","prefix_len":128,"offset":96}]' \
+        --action '[{"kind":"traffic-action","sample":true}]' --commit 2>/dev/null |
+        sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+    ctl add --match '[{"type":"dst-port","op":"eq","value":'"$port"'}]' \
+        --action '[{"kind":"traffic-action","sample":true}]' --commit >/dev/null 2>&1
+    installed=$(dump_count)
+    ctl dump >/tmp/s46-dump.txt 2>/dev/null
+    window_lines=$(grep -c '"offset": 96' /tmp/s46-dump.txt 2>/dev/null || true)
+    base=$(contain_counters) || base=""
+    if [ -z "$rid" ] || [ -z "$base" ]; then
+        stop_metrics
+        fail "$name" "the windowed IPv6 rule was rejected (id=${rid:-none}) or the containment series was missing"
+        return
+    fi
+
+    recv_in_netns --bind "$B_IP6" --port "$port" --timeout 3 --expect "$n" >/tmp/s46-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    raw6_send --port "$port" --count "$n" --pps 100 >/tmp/s46-send.log 2>&1
+    if wait "$recv_pid"; then delivered=ok; else delivered=bad; fi
+    triple=$(contain_advance "$n" "$(branch_total "$base")") || triple=""
+    deltas=$(contain_deltas "$base" "$triple") || true
+    matched=$(rule_stat "$rid" 2)
+    sampled=$(rule_stat "$rid" 4)
+
+    # C6 as the population path implements it: the offset is refused, the same
+    # match at offset 0 is accepted, and nothing is installed by the refusal.
+    ctl add --match '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32,"offset":8}]' \
+        --action '[{"kind":"discard"}]' --commit >/tmp/s46-v4-offset.log 2>&1
+    v4_status=$?
+    v4_message=$(cat /tmp/s46-v4-offset.log 2>/dev/null)
+    v4_installed=$(dump_count)
+    v4_ok=$(ctl add --match '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32}]' \
+        --action '[{"kind":"discard"}]' 2>/dev/null |
+        sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+    ctl del "${v4_ok:-0}" >/dev/null 2>&1
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    stop_metrics
+    hint "S46 deltas (capped fallbacks candidates): $deltas; matched=$matched sampled=$sampled"
+
+    reason=""
+    [ "$installed" = 2 ] || reason="$reason installed=$installed-want=2"
+    [ "$window_lines" = 1 ] || reason="$reason windowed-offset-96-in-dump=$window_lines(the-window-did-not-survive-the-round-trip)"
+    [ "$delivered" = ok ] || reason="$reason delivery-gap:$(last_recv /tmp/s46-recv.log)"
+    [ "$matched" = "$n" ] || reason="$reason matched=$matched-want=$n"
+    [ "$sampled" = "$n" ] || reason="$reason sampled=$sampled-want=$n"
+    [ "$(counter_at "$deltas" 2)" = 0 ] || reason="$reason fallbacks=$(counter_at "$deltas" 2)-want=0"
+    [ "$(counter_at "$deltas" 1)" -ge "$n" ] 2>/dev/null || reason="$reason capped=$(counter_at "$deltas" 1)-want-at-least=$n"
+    [ "$(counter_at "$deltas" 3)" = "$(counter_at "$deltas" 1)" ] || reason="$reason candidates=$(counter_at "$deltas" 3)-vs-capped=$(counter_at "$deltas" 1)(the-window-is-not-in-every-v6-candidate-list)"
+    [ "$v4_status" -ne 0 ] || reason="$reason a-v4-prefix-with-offset-8-was-accepted"
+    case "$v4_message" in
+    *"dst-prefix: IPv4 prefixes have no offset"*) ;;
+    *) reason="$reason v4-offset-reason-missing:[$v4_message]" ;;
+    esac
+    [ "$v4_installed" = 2 ] || reason="$reason installed-after-v4-refusal=$v4_installed-want=2"
+    [ -n "$v4_ok" ] || reason="$reason the-offset-0-control-rule-was-rejected"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s47() {
+    name="S47 contain-suffix-overflow"
+    # The always-suffix overflow (2.2 and 4; Phase B obligations in 6): when the
+    # family's always suffix alone passes the 64-candidate cap, every packet of
+    # that family overflows and the shipped tier chain walks it. Three things
+    # are pinned: the fallback counter advances by the offered count while the
+    # capped counter stays flat (no packet was evaluated by the containment
+    # walk), the commit logs the operator warning, and the tier walk still
+    # enforces the table under load.
+    #
+    # Every rule below is dst-port-only, so all of them are always-suffix rules
+    # and the suffix alone is 66. The target sits above every filler in the
+    # published order (dst-port 32099 against 32000..32064), so the fallback
+    # walk has to pass 65 non-matching rules before it reaches the one that
+    # drops the traffic: a walk that stopped early, or one over a truncated
+    # table, would deliver the packets instead.
+    port=32099
+    n=2000
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    if ! start_metrics; then
+        fail "$name" "the metrics endpoint never reported a successful poll: $(tail -1 /tmp/contain-metrics.log 2>/dev/null)"
+        return
+    fi
+    warn_before=$(log_count 'the containment always suffix alone exceeds the candidate cap' "$AGENT_LOG")
+
+    i=0
+    staged=0
+    while [ "$i" -lt 65 ]; do
+        filler=$((32000 + i))
+        fid=$(ctl add --match '[{"type":"dst-port","op":"eq","value":'"$filler"'}]' \
+            --action '[{"kind":"discard"}]' 2>/dev/null |
+            sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+        if [ -z "$fid" ]; then
+            break
+        fi
+        staged=$((staged + 1))
+        i=$((i + 1))
+    done
+    id=$(ctl add --match '[{"type":"dst-port","op":"eq","value":'"$port"'}]' \
+        --action '[{"kind":"discard"}]' 2>/dev/null |
+        sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+    ctl commit >/dev/null 2>&1
+    warn_after=$(log_count 'the containment always suffix alone exceeds the candidate cap' "$AGENT_LOG")
+    installed=$(dump_count)
+    base=$(contain_counters) || base=""
+    if [ -z "$id" ] || [ -z "$base" ]; then
+        stop_metrics
+        fail "$name" "the suffix-overflow target rule was rejected (id=${id:-none}) or the containment series was missing"
+        return
+    fi
+
+    recv_in_netns --port "$port" --timeout 4 --expect 0 >/tmp/s47-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port "$port" --count "$n" --pps 4000 >/tmp/s47-send.log 2>&1
+    if wait "$recv_pid"; then delivered=ok; else delivered=bad; fi
+    triple=$(contain_advance "$n" "$(branch_total "$base")") || triple=""
+    deltas=$(contain_deltas "$base" "$triple") || true
+    dropped=$(rule_stat "$id" 5)
+
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    stop_metrics
+    hint "S47 deltas (capped fallbacks candidates): $deltas; dropped=$dropped warned=$((warn_after - warn_before))"
+
+    reason=""
+    [ "$staged" -eq 65 ] || reason="$reason staged-suffix-rules=$staged"
+    [ "$installed" = 66 ] || reason="$reason installed=$installed-want=66"
+    [ "$((warn_after - warn_before))" = 1 ] || reason="$reason operator-warning-count=$((warn_after - warn_before))-want=1"
+    [ "$delivered" = ok ] || reason="$reason overflow-leaked:$(last_recv /tmp/s47-recv.log)"
+    [ "$(counter_at "$deltas" 2)" = "$n" ] || reason="$reason fallbacks=$(counter_at "$deltas" 2)-want=$n"
+    [ "$(counter_at "$deltas" 1)" = 0 ] || reason="$reason capped=$(counter_at "$deltas" 1)-want=0"
+    [ "$(counter_at "$deltas" 3)" = 0 ] || reason="$reason candidates=$(counter_at "$deltas" 3)-want=0"
+    [ "$dropped" = "$n" ] || reason="$reason dropped=$dropped-want=$n(the-tier-walk-did-not-reach-the-target-under-load)"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
     fi
 }
