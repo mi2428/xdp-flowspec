@@ -476,13 +476,26 @@ fn decode_rate(bits: u32) -> Result<f32, NlriError> {
     if !rate.is_finite() {
         return Err(NlriError::BadValue);
     }
-    Ok(if rate < 0.0 { 0.0 } else { rate })
+    if rate < 0.0 {
+        return Ok(0.0);
+    }
+    // A positive rate below one unit per second cannot be expressed in the
+    // data plane's integer token model: `engine::rate_to_u64` decodes it to 0
+    // and 0 means discard-all, so accepting it would turn the slowest limit an
+    // operator can ask for into a blackhole. RFC 8955 §7.1 assigns all-drop to
+    // a rate of 0 alone, and the JSON ingest path rejects the same values
+    // (`bytes_per_sec < 1.0`), so the two paths must agree (0.7.0 dp F6).
+    if rate > 0.0 && rate < 1.0 {
+        return Err(NlriError::RateBelowOne);
+    }
+    Ok(rate)
 }
 
 /// Decode an extended community into a structured action (RFC 8955 §7, and
-/// RFC 8956 §6.1 for the 20-octet rt-redirect-ipv6): negative (and
-/// non-finite) rates decode to 0 (discard-all per §7.1/§7.2); unknown
-/// types and malformed lengths are rejected.
+/// RFC 8956 §6.1 for the 20-octet rt-redirect-ipv6): negative rates decode to 0
+/// (discard-all per §7.1/§7.2), a positive rate below 1 per second is rejected
+/// (the data plane's integer model would turn it into discard-all), and unknown
+/// types and malformed lengths are rejected too.
 pub fn parse_action_ec(bytes: &[u8]) -> Result<FsAction, NlriError> {
     if bytes.len() != 8 && bytes.len() != 20 {
         return Err(NlriError::BadFraming);
@@ -1038,6 +1051,32 @@ mod tests {
         assert_eq!(parse_action_ec(&buf).unwrap_err(), NlriError::BadValue);
         buf[4..8].copy_from_slice(&f32::INFINITY.to_bits().to_be_bytes());
         assert_eq!(parse_action_ec(&buf).unwrap_err(), NlriError::BadValue);
+        // A positive rate below 1 per second is rejected: the data plane's
+        // integer model decodes it to 0, which means discard-all, so accepting
+        // it would turn the slowest advertised limit into a blackhole. Rate 0
+        // itself keeps its RFC 8955 §7.1 discard-all meaning.
+        for sub_rate in [0.5f32, 0.999_999, f32::MIN_POSITIVE] {
+            buf[4..8].copy_from_slice(&sub_rate.to_bits().to_be_bytes());
+            assert_eq!(
+                parse_action_ec(&buf).unwrap_err(),
+                NlriError::RateBelowOne,
+                "the rate {sub_rate} must be rejected, not turned into a discard"
+            );
+        }
+        buf[4..8].copy_from_slice(&1.0f32.to_bits().to_be_bytes());
+        assert_eq!(
+            parse_action_ec(&buf).unwrap(),
+            FsAction::TrafficRate { bytes_per_sec: 1.0 }
+        );
+        buf[4..8].copy_from_slice(&0.0f32.to_bits().to_be_bytes());
+        assert_eq!(
+            parse_action_ec(&buf).unwrap(),
+            FsAction::TrafficRate { bytes_per_sec: 0.0 }
+        );
+        // the packet-rate form shares the same decode, so it shares the bound
+        buf[1] = ACT_TRAFFIC_RATE_PKTS;
+        buf[4..8].copy_from_slice(&0.5f32.to_bits().to_be_bytes());
+        assert_eq!(parse_action_ec(&buf).unwrap_err(), NlriError::RateBelowOne);
     }
 
     // RFC 8955 §4.2.2.11/§4.2.2.12 and RFC 8956 §3.6/§3.7: per-type operand

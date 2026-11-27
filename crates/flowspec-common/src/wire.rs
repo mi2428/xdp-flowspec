@@ -146,6 +146,11 @@ pub enum NlriError {
     ValueTooLong,
     /// A value violates the encoding constraints.
     BadValue,
+    /// A traffic rate above zero but below one per second: the data plane's
+    /// integer rate model cannot express it, and its nearest neighbour is the
+    /// discard-all meaning of rate 0. Rate 0 itself is legal (RFC 8955 §7.1) and
+    /// stays the way to ask for a discard.
+    RateBelowOne,
     /// Bad outer length framing.
     BadFraming,
     /// An empty NLRI (RFC 8955 §4.2 requires one or more components).
@@ -166,6 +171,9 @@ impl NlriError {
             NlriError::TooManyPairs => "too many {op, value} pairs in a component",
             NlriError::ValueTooLong => "operator value longer than 8 octets",
             NlriError::BadValue => "a value violates the encoding constraints",
+            NlriError::RateBelowOne => {
+                "a traffic rate between 0 and 1 per second is not expressible; use rate 0 to discard"
+            }
             NlriError::BadFraming => "bad outer length framing",
             NlriError::Empty => "empty NLRI",
             NlriError::UnknownRdType(_) => "unknown route distinguisher type",
