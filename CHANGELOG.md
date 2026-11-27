@@ -3,14 +3,30 @@
 All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.7.0] - 2026-11-28
 
 ### Added
 
+- The agent reconciles the pinned rule set at startup: when the FS-FIB maps are reused, it reads the ACTIVE buffer, rebuilds both generations' containment plans with the same population path a commit runs, and rehydrates the store image so `dump` lists the live set and the next commit publishes it plus whatever is staged — closing the in-place 0.5.0→0.6.0 upgrade that reported `up` while passing every packet.
+  The reconstruction is strict for the served buffer (an unreadable map aborts startup with the buffer and slot named) and lenient for the retired one (a commit interrupted between removing a redirect id and rewriting that buffer legitimately leaves it naming a removed id); ids continue in published slot order, keeping the per-rule STATS and TOKENS rows continuous, and rehydrated VPN rows keep enforcing with a warning that their route distinguishers are lost.
 - The control protocol carries the instance dimension end to end: an add reply names the instance the rule landed in (`rule <id> added in <vrf>`), `del_rule`/`commit`/`dump` accept an `rd` selector that resolves through the VRF table, `dump --all` and `stats --all` cover every instance the agent serves, and a dump lists the rules still staged under `staged:` so a pending add is visible where its published sibling would be.
   A `commit` that could not publish a staged rule names it in the reply's `skipped` list, and a committed add whose redirect cannot resolve answers `rule_redirect_unresolved` instead of `ok`.
   A `del` that names neither an instance nor an RD resolves the single instance holding the id and refuses an id two instances answer to (`ambiguous_rule`).
 - A SAFI-134 rule records every route distinguisher that resolves to it and a dump prints them (`rds`), so two RDs mapped to one instance state one policy the inventory can see; a `del --rd` drops one RD's coverage and leaves the rule enforcing for the rest, while a `del` by id refuses (`rd_in_use`) to take down an RD the table still maps unless it carries `--force`.
+- `flowspec-metrics` follows the agent's instances: the exporter takes `--vrf-table`, polls every served instance, warns about an instance its table does not list, and exports the adapter's unenforced-rule set (`unsatisfied`, via a state file both daemons already share) next to the per-instance series.
+- `flowspec-gobgp-inject` gains `del --nlri`, so a lab run can withdraw a path, and `list` warns when the requested family's table is empty while the other SAFI of the same family holds paths.
+- The QA suite grows from 53 to 72 scenarios: S36 pins the startup reconcile through a 0.5.0-shaped restart, S39b pins the VPN withdrawal and S39c the RD remap, S24d-S24g pin the IPv6 fragment attribution table and S53-S56 the co-match semantics (the mark/rate/drop/terminal interactions), S57/S58 pin the XDP-ingress verdicts (a discard and a redirect at the hook, the latter measured in generic XDP mode with the peer owning the carried MAC), S59-S61 pin the candidate-cap equality, the 65th candidate's fallback and the depth refusal, S62 pins the named-VRF exporter series next to an instance-scoped `del`, S63/S64 pin the SIGKILL fault injection (the staged set discarded, the published set surviving the restart), and S65 pins the `ambiguous_rule` guard.
+
+### Changed
+
+- A non-first IPv6 fragment whose Fragment header names a transport now attributes that protocol, so a protocol-scoped rule polices the fragments that carry its header; the "cannot attribute ⇒ satisfied" exemption narrows to the packets whose L4 header genuinely cannot exist (an over-budget extension chain, a chain leaving the datagram, a non-first fragment naming an extension header, and an RFC 7112 first fragment missing the header it names), with the attribute-direction table as module docs in `flowspec_common::eval`.
+- A packet that a rule DROPS no longer charges the mark rule's Marked counter: `finish` checks the stop state before the packet write, so Marked counts what reaches the wire (pinned by the S53/S54 co-match pairs in both rule orders).
+- The ELF identity gate compares the digest the agent itself reports: build.rs embeds a profile-specific copy of the eBPF object, so the old gate (comparing a `target/` file the agent never loads) verified the wrong bytes; the agent now logs its embedded copy's md5 at startup and `qa/vm.sh` compares that.
+- `qa/probe.sh` exits non-zero when a program's `verified_insns` exceeds the 800,000 guard, and a CI job runs both shipped probes when `crates/flowspec-ebpf` changes — the budget is enforced, not just recorded.
+- Every scenario starts from a flushed table and the driver kills the daemons a scenario spawned (plus an exit trap), so a failed scenario no longer leaks its rules into the next one.
+- The redirect-table read moved onto the blocking pool off the tokio async path.
+- `FsRuleEntry` lost its dead `priority` field (the slot shrinks 168 to 160 bytes, both sides compile the same crate, and the verifier budget improved: the shipped XDP entry measures 769,734 processed instructions and the TC entry 720,222 — both below the 800,000 guard, with the headroom up from the 0.6.0 numbers).
+- The verifier budget is enforced by CI: `qa/probe.sh` fails above 800,000 and the probe job runs on `crates/flowspec-ebpf` changes.
 
 ### Fixed
 
@@ -18,7 +34,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   Previously a VPN withdrawal deleted an unrelated rule holding the same numeric id in `default`, an action change kept the old policy enforcing, and an RD remap left the old VRF enforcing with a log that said the opposite.
 - The first poll of a restarted adapter withdraws every SAFI-134 rule the snapshot no longer advertises, attributing only rules that name SAFI 134 and its own family, so a route withdrawn while the adapter was down does not stay enforced; a SAFI-133 rule an operator installed is never swept.
 - The orphan-recovery commit names the instance it publishes, instead of publishing `default`'s staging set and another client's half-finished work with it.
-- `flowspec-gobgp-inject` gains `del --nlri`, so a lab run can withdraw a path, and `list` warns when the requested family's table is empty while the other SAFI of the same family holds paths.
+- The packaging builds in a clean chroot (`bpf-linker` and `rust-src` in makedepends) and ships both licenses; the systemd units pass `FLOWSPEC_OPTS` as an argument list (the previous single-argument expansion crashed a unit whose options carried a value), and the agent reads `FLOWSPEC_VRF_TABLE`.
+- A sub-1-byte-per-second rate value is rejected at decode instead of decoding into the discard-all behavior, and `flowspec-gobgp`'s crate docs describe SAFI 134 as enforced rather than refused.
 
 ## [0.6.0] - 2026-11-27
 
