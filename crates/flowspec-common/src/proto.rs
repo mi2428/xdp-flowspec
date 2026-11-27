@@ -8,7 +8,7 @@
 //!   {"op":"flush","commit":true}                          → {"ok":true}
 //!   {"op":"commit"}                                        → {"ok":true}
 //!   {"op":"dump"}                                          → {"ok":true,"rules":[{...}],"active":true}
-//!   {"op":"stats"}                                         → {"ok":true,"stats":[...],"global":{...}}
+//!   {"op":"stats"}                                         → {"ok":true,"stats":[...],"global":{...},"contain":{...}}
 //!   error                                                  → {"ok":false,"error":"...","message":"..."}
 //!
 //! del_rule/flush default to staging-only (commit:false) for backward
@@ -294,6 +294,22 @@ pub struct RuleStatsJson {
     pub marked: u64,
 }
 
+/// The containment walk's counters (`.omo/study-050/candidate-e-design.md`
+/// §3.5): how the data plane routed each packet between the capped candidate
+/// walk and the shipped tier chain it falls back to when the candidates exceed
+/// the cap.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainStatsJson {
+    /// Packets the capped containment walk covered.
+    pub capped: u64,
+    /// Packets whose candidate set overflowed the cap: they were walked by the
+    /// shipped tier chain instead.
+    pub fallbacks: u64,
+    /// Sum of the candidate counts of the capped walks (an always-suffix that
+    /// grows toward the cap shows up here first).
+    pub candidates: u64,
+}
+
 /// One response line; exactly one of the optional payloads is present for a
 /// given request.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -315,6 +331,9 @@ pub struct Response {
     /// `stats`: the aggregate row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub global: Option<RuleStatsJson>,
+    /// `stats`: the containment walk's routing counters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contain: Option<ContainStatsJson>,
     /// Error code for a failed request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
