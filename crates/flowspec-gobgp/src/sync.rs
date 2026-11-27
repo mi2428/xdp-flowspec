@@ -1190,20 +1190,19 @@ fn convert_path(
     }
 }
 
-/// Identity of a path's NLRI for log and unsatisfied bookkeeping. Conversion
-/// can fail before an NLRI hex exists, so fall back to the raw bytes gobgpd
-/// sent or a compact rendering of the structured rule: two different
-/// malformed rules then keep distinct keys instead of sharing one. A VPN path
-/// is keyed by its RD as well, because two unmapped rules that differ only in
-/// their route distinguisher are two different rules.
+/// Identity of a path's NLRI for log and unsatisfied bookkeeping. The
+/// structured NLRI decides whenever gobgpd sent one, so one policy keeps one
+/// log identity whether or not the path also carries the raw bytes — the
+/// `nlri_binary` shortcut that used to win over this form gave a policy whose
+/// rule could not be rendered two different keys depending on which shape
+/// gobgpd filled in (0.7.0 adapter F8). Conversion can fail before an NLRI hex
+/// exists, so two different malformed rules must still keep distinct keys
+/// instead of sharing one: the MAC rules render their own address, and a path
+/// with no structured NLRI at all falls back to its raw bytes under a `raw:`
+/// marker rather than colliding with a structured key. A VPN path is keyed by
+/// its RD as well, because two unmapped rules that differ only in their route
+/// distinguisher are two different rules.
 fn nlri_identity(path: &api::Path) -> String {
-    if !path.nlri_binary.is_empty() {
-        return path
-            .nlri_binary
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-    }
     match path.nlri.as_ref().and_then(|nlri| nlri.nlri.as_ref()) {
         Some(api::nlri::Nlri::FlowSpec(flow_spec)) => {
             format!("flowspec:{}", component_identity(&flow_spec.rules))
@@ -1217,6 +1216,16 @@ fn nlri_identity(path: &api::Path) -> String {
         }
         Some(api::nlri::Nlri::Prefix(prefix)) => {
             format!("prefix:{}/{}", prefix.prefix, prefix.prefix_len)
+        }
+        // A path whose NLRI gobgpd only rendered as bytes: the raw form is
+        // the only identity left, and it is the only case that uses it.
+        None if !path.nlri_binary.is_empty() => {
+            let raw: String = path
+                .nlri_binary
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            format!("raw:{raw}")
         }
         _ => "<no-flowspec-nlri>".to_owned(),
     }
@@ -1237,7 +1246,13 @@ fn component_identity(rules: &[api::FlowSpecRule]) -> String {
                 }
                 identity.push(';');
             }
-            Some(api::flow_spec_rule::Rule::Mac(_)) => identity.push_str("mac;"),
+            // MAC rules carry their whole identity in the address string
+            // (api FlowSpecMAC): rendering a bare "mac;" made two different
+            // MAC rules share one key, so one malformed route could clear the
+            // other's unsatisfied reason.
+            Some(api::flow_spec_rule::Rule::Mac(mac)) => {
+                identity.push_str(&format!("mac:{}:{};", mac.r#type, mac.address))
+            }
             None => identity.push_str("empty-rule;"),
         }
     }

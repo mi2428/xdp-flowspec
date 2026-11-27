@@ -648,6 +648,20 @@ fn malformed_prefix_route() -> api::Path {
     path(vec![prefix_rule(1, "192.0.2.0", 24, 4)], Vec::new())
 }
 
+/// A MAC FlowSpec rule: gobgpd's `FlowSpecMAC`, which conversion refuses as
+/// unsupported. Its only identity is the address it names.
+fn mac_route(mac_type: u32, address: &str) -> api::Path {
+    path(
+        vec![api::FlowSpecRule {
+            rule: Some(api::flow_spec_rule::Rule::Mac(api::FlowSpecMac {
+                r#type: mac_type,
+                address: address.to_owned(),
+            })),
+        }],
+        Vec::new(),
+    )
+}
+
 fn rule_of(path: &api::Path) -> RuleJson {
     convert::rule_from_path(path, Family::Ipv4)
         .expect("the fixture converts")
@@ -1089,6 +1103,82 @@ async fn conversion_failures_are_keyed_by_nlri_identity() {
         "a poison rule that left the snapshot stops being reported: {:?}",
         reconciler.unsatisfied
     );
+}
+
+// given: two MAC FlowSpec rules that differ only in their address, a rule that
+//        fails to convert with and without its raw NLRI bytes, and a path whose
+//        NLRI gobgpd only rendered as bytes
+// when: each snapshot runs through a cycle
+// then: every malformed rule keeps its own identity, one policy's key is the
+//       same whichever shape gobgpd sent, and a bytes-only path never shares a
+//       structured path's key
+#[tokio::test]
+async fn one_nlri_keeps_one_identity_across_its_two_shapes() {
+    let agent = FakeAgent::start(0);
+    let client = agent.client();
+
+    let mut reconciler = Reconciler::new(None);
+    reconciler
+        .apply(
+            &client,
+            &[
+                mac_route(1, "00:11:22:33:44:55"),
+                mac_route(1, "66:77:88:99:aa:bb"),
+            ],
+            Family::Ipv4,
+        )
+        .await;
+    let keys: Vec<String> = reconciler.unsatisfied.keys().cloned().collect();
+    assert_eq!(
+        keys.len(),
+        2,
+        "two MAC rules with different addresses must not share a key: {keys:?}"
+    );
+    assert!(
+        keys.iter().any(|key| key.contains("00:11:22:33:44:55"))
+            && keys.iter().any(|key| key.contains("66:77:88:99:aa:bb")),
+        "each key names its own MAC address: {keys:?}"
+    );
+
+    // The structured NLRI decides the identity: attaching the raw bytes gobgpd
+    // may also send must not move the key.
+    let plain = malformed_component_route();
+    let mut with_bytes = plain.clone();
+    with_bytes.nlri_binary = hex_bytes(&nlri_of(&other_route()));
+    let mut structured = Reconciler::new(None);
+    structured.apply(&client, &[plain], Family::Ipv4).await;
+    let mut both_shapes = Reconciler::new(None);
+    both_shapes
+        .apply(&client, &[with_bytes], Family::Ipv4)
+        .await;
+    let structured_keys: Vec<String> = structured.unsatisfied.keys().cloned().collect();
+    let both_keys: Vec<String> = both_shapes.unsatisfied.keys().cloned().collect();
+    assert_eq!(
+        structured_keys, both_keys,
+        "the same NLRI must keep one key with and without its raw bytes"
+    );
+    assert!(
+        structured_keys
+            .iter()
+            .all(|key| key.starts_with("flowspec:")),
+        "the structured form is the identity: {structured_keys:?}"
+    );
+
+    // A path with no structured NLRI at all falls back to its bytes, under a
+    // marker that cannot collide with a structured key.
+    let raw_only = api::Path {
+        nlri_binary: vec![0x0e, 0x81, 0x06],
+        ..api::Path::default()
+    };
+    let mut raw = Reconciler::new(None);
+    raw.apply(&client, &[raw_only], Family::Ipv4).await;
+    let raw_keys: Vec<String> = raw.unsatisfied.keys().cloned().collect();
+    assert_eq!(
+        raw_keys,
+        vec!["raw:0e8106".to_owned()],
+        "bytes-only identity"
+    );
+    assert!(agent.requests().await.is_empty());
 }
 
 #[tokio::test]
