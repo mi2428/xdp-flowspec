@@ -3189,3 +3189,61 @@ scenario_s51() {
         fail "$name" "$reason"
     fi
 }
+
+scenario_s52() {
+    name="S52 same-walk-dscp-match"
+    # 78c117e (the 0.6.0 same-walk DSCP visibility): a dscp-match component
+    # evaluated after a marking action in the same walk compares against the
+    # marked value - what the packet will carry - instead of the parse-time
+    # TOS. The reach depends on the traffic-action terminal bit (RFC 8955
+    # §7.3, Figure 5): T set evaluates the subsequent Flow Specifications, T
+    # unset stops at this rule - so the mark rule pairs its mark with
+    # {"kind":"traffic-action","terminal":true}, which is the mechanism the
+    # RFC's interfering-marks paragraph names for more than one Flow Spec
+    # matching one flow. All three rules share the one containing bucket, so
+    # the order is the §5.1 component comparison: the mark rule's lower-typed
+    # ip-protocol component (type 3 against the dscp rules' type 11) puts it
+    # first. The discriminator is the eq-0 rule: under the retired
+    # parse-time semantics it matched the unmarked packet (Dropped =
+    # offered), under the marked semantics its Dropped counter stays flat.
+    # The receiver's tos_first pins the end-of-walk write (DSCP 46 -> 0xb8)
+    # the match agrees with.
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    match='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":7510},{"type":"ip-protocol","op":"eq","value":17}]'
+    id_mark=$(add_rule "$match" '[{"kind":"mark","dscp":46},{"kind":"traffic-action","terminal":true}]') || id_mark=""
+    id_hit=$(add_rule '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":7510},{"type":"dscp","op":"eq","value":46}]' '[{"kind":"traffic-action","sample":true}]') || id_hit=""
+    id_ctl=$(add_rule '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":7510},{"type":"dscp","op":"eq","value":0}]' '[{"kind":"discard"}]') || id_ctl=""
+    if [ -z "$id_mark" ] || [ -z "$id_hit" ] || [ -z "$id_ctl" ]; then
+        fail "$name" "the agent rejected a rule (mark=${id_mark:-none} hit=${id_hit:-none} ctl=${id_ctl:-none})"
+        return
+    fi
+    recv_in_netns --port 7510 --timeout 4 --expect 20 >/tmp/s52-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 7510 --count 20 --pps 100 >/tmp/s52-send.log 2>&1
+    if wait "$recv_pid"; then delivered=ok; else delivered=bad; fi
+    marked=$(rule_stat "$id_mark" 6)
+    mark_matched=$(rule_stat "$id_mark" 2)
+    hit=$(rule_stat "$id_hit" 4)
+    hit_matched=$(rule_stat "$id_hit" 2)
+    ctl_dropped=$(rule_stat "$id_ctl" 5)
+    ctl_matched=$(rule_stat "$id_ctl" 2)
+    tos=$(sed -n 's/^RECV count=[0-9][0-9]* tos_first=\(0x[0-9a-f][0-9a-f]\) .*/\1/p' /tmp/s52-recv.log)
+    ctl dump >/tmp/s52-dump.txt 2>/dev/null
+    hint "S52 counters: mark(matched=$mark_matched marked=$marked) hit(matched=$hit_matched sampled=$hit) ctl(matched=$ctl_matched dropped=$ctl_dropped) tos=$tos"
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    reason=""
+    [ "$delivered" = ok ] || reason="$reason leaked:$(last_recv /tmp/s52-recv.log)"
+    [ "$marked" = 20 ] || reason="$reason marked=$marked-want=20"
+    [ "$hit" = 20 ] || reason="$reason same-walk-hit=$hit-want=20 (the dscp rule did not see the mark collected earlier in the walk; mark.matched=$mark_matched hit.matched=$hit_matched ctl.matched=$ctl_matched ctl.dropped=$ctl_dropped dump=$(tr '\n' ' ' </tmp/s52-dump.txt | head -c 400))"
+    [ "$ctl_dropped" = 0 ] || reason="$reason eq0-dropped=$ctl_dropped-want=0 (the eq-0 rule matched the parse-time TOS: the retired semantics)"
+    [ "$tos" = "0xb8" ] || reason="$reason tos_first=$tos-want=0xb8"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
