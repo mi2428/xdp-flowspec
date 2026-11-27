@@ -19,7 +19,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use flowspec_common::fib::{
-    rule_precedence, Bucket, ContainCfg, FsRuleEntry, MAX_CONTAIN_CANDIDATES,
+    rule_precedence, Bucket, ContainCfg, FsRuleEntry, MAX_CONTAIN_CANDIDATES, MAX_CONTAIN_DEPTH,
 };
 use flowspec_common::wire::{Family, T_DST_PREFIX};
 
@@ -104,6 +104,12 @@ pub(crate) struct FamilyPlan {
     /// ones.
     pub(crate) base: u32,
     pub(crate) buckets: Vec<PlannedBucket>,
+    /// The longest containing chain, in prefixes: a packet whose destination
+    /// sits in the deepest bucket walks this many bucket runs.
+    pub(crate) worst_chain: u32,
+    /// The largest candidate set a packet of this family can plan: the rules
+    /// of the deepest chain plus the family's always suffix.
+    pub(crate) worst_total: u32,
 }
 
 impl FamilyPlan {
@@ -168,6 +174,30 @@ impl ContainPlan {
         .find(|(_, len)| *len > MAX_CONTAIN_CANDIDATES)
     }
 
+    /// The family whose containing chain is deeper than the depth cap, and the
+    /// chain length: the entry plans at most [`MAX_CONTAIN_DEPTH`] buckets and
+    /// sends a deeper packet to the shipped tier chain untouched.
+    pub(crate) fn depth_overflow(&self) -> Option<(Family, u32)> {
+        [
+            (Family::Ipv4, self.v4.worst_chain),
+            (Family::Ipv6, self.v6.worst_chain),
+        ]
+        .into_iter()
+        .find(|(_, chain)| *chain > MAX_CONTAIN_DEPTH)
+    }
+
+    /// The family whose deepest chain plus always suffix can exceed the
+    /// candidate cap, and that largest set: no single bucket is past the cap,
+    /// but a packet inside one is.
+    pub(crate) fn candidate_overflow(&self) -> Option<(Family, u32)> {
+        [
+            (Family::Ipv4, self.v4.worst_total),
+            (Family::Ipv6, self.v6.worst_total),
+        ]
+        .into_iter()
+        .find(|(_, total)| *total > MAX_CONTAIN_CANDIDATES)
+    }
+
     /// Every bucket of the plan with the family whose trie holds it.
     pub(crate) fn families(&self) -> [(Family, &FamilyPlan); 2] {
         [(Family::Ipv4, &self.v4), (Family::Ipv6, &self.v6)]
@@ -182,20 +212,39 @@ impl ContainPlan {
     }
 }
 
-/// Warn when a family's always suffix alone overflows the candidate cap: every
-/// packet of that family then takes the shipped tier chain, which is a
-/// deployment signal rather than an unsoundness, and the set is still enforced.
+/// Warn about every way this plan can push a packet onto the shipped tier
+/// chain: an always suffix past the candidate cap, a containing chain past the
+/// depth cap, or a chain plus suffix past the candidate cap. Each is a
+/// deployment signal rather than an unsoundness — the set is still enforced —
+/// but without the log line the only trace is a rising fallback counter on a
+/// deployment nobody was watching.
 ///
 /// Both publishing paths report it the same way: a commit, and the startup
 /// reconcile that rebuilds the tables a restart (or an upgrade from a release
 /// without them) left empty.
-pub(crate) fn warn_suffix_overflow(plan: &ContainPlan) {
+pub(crate) fn warn_containment_limits(plan: &ContainPlan) {
     if let Some((family, candidates)) = plan.suffix_overflow() {
         tracing::warn!(
             family = family_name(family),
             candidates,
             cap = MAX_CONTAIN_CANDIDATES,
             "the containment always suffix alone exceeds the candidate cap: every packet of this family takes the full tier walk until the set shrinks"
+        );
+    }
+    if let Some((family, chain)) = plan.depth_overflow() {
+        tracing::warn!(
+            family = family_name(family),
+            chain,
+            cap = MAX_CONTAIN_DEPTH,
+            "the containment nesting is deeper than the depth cap: packets inside the deepest prefix chain take the full tier walk until the nesting flattens"
+        );
+    }
+    if let Some((family, candidates)) = plan.candidate_overflow() {
+        tracing::warn!(
+            family = family_name(family),
+            candidates,
+            cap = MAX_CONTAIN_CANDIDATES,
+            "the containment candidate set can exceed the candidate cap: packets inside the deepest prefix chain take the full tier walk until the set shrinks"
         );
     }
 }
@@ -226,13 +275,39 @@ fn plan_family(entries: &[FsRuleEntry], family: Family) -> FamilyPlan {
     }
     let mut buckets = group_runs(entries, start, always_start);
     link_parents(&mut buckets);
+    let (worst_chain, worst_total) = worst_case(&buckets, end - always_start);
     FamilyPlan {
         start,
         end,
         always_start,
         base: 0,
         buckets,
+        worst_chain,
+        worst_total,
     }
+}
+
+/// The deepest containing chain (in prefixes) and the largest set of rules one
+/// packet can plan: a chain's own rules plus its ancestors' plus the family's
+/// always suffix. The parent links are still family-local here, which is why
+/// this runs before [`FamilyPlan::shift_parents`].
+fn worst_case(buckets: &[PlannedBucket], suffix: u32) -> (u32, u32) {
+    let mut worst_chain = 0;
+    let mut worst_total = suffix;
+    for bucket in buckets {
+        let mut chain = 1;
+        let mut rules = bucket.row.count;
+        let mut parent = bucket.row.parent_plus1;
+        while parent != 0 {
+            chain += 1;
+            let row = buckets[(parent - 1) as usize].row;
+            rules += row.count;
+            parent = row.parent_plus1;
+        }
+        worst_chain = worst_chain.max(chain);
+        worst_total = worst_total.max(rules + suffix);
+    }
+    (worst_chain, worst_total)
 }
 
 /// The slot range one family occupies. The published order is family-major, so

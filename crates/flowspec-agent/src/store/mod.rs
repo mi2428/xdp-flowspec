@@ -42,7 +42,7 @@ use flowspec_common::wire::{Rd, MAX_COMPONENTS};
 #[cfg(test)]
 use flowspec_common::proto::RuleJson;
 
-use crate::contain::{publish_order, warn_suffix_overflow, ContainPlan, SlotKey};
+use crate::contain::{publish_order, warn_containment_limits, ContainPlan, SlotKey};
 use crate::convert::{invalid, InvalidRule, PreparedRule};
 
 #[cfg(test)]
@@ -783,6 +783,14 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
         // reset of a fresh slot stays after the flip: zeroing a slot before
         // publishing re-granted its token bucket and wiped counters that the
         // outgoing set was still updating (E6).
+        // The retired buffer is about to change: a process killed from here
+        // until the flip leaves the ACTIVE generation serving the previous
+        // set, which the restart reconcile reads back.
+        tracing::info!(
+            buffer,
+            rules = entries.len(),
+            "commit: writing the retired rule buffer"
+        );
         self.backend.write_rules(buffer, &entries)?;
         // The containment tables belong to the same retired generation, so the
         // first packet that pins `buffer` finds the tries, the bucket rows and
@@ -790,7 +798,7 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
         // removes the keys this plan no longer names before it inserts (C2).
         let plan = ContainPlan::from_slots(&entries);
         self.backend.write_containment(buffer, &plan)?;
-        warn_suffix_overflow(&plan);
+        warn_containment_limits(&plan);
         // The new slot's counters and bucket must be the rule's own the
         // instant a packet can first match there, so the rows move before
         // the flip. A packet counted during the swap still lands in the old

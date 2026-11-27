@@ -9,7 +9,7 @@ use flowspec_common::fib::{
     MAP_REDIR, MAP_RULES0, MAP_RULES1, MAP_STATS, MAP_TOKENS, MAX_RULES,
 };
 
-use crate::contain::{stale_keys, warn_suffix_overflow, ContainPlan, FamilyPlan, PrefixKey};
+use crate::contain::{stale_keys, warn_containment_limits, ContainPlan, FamilyPlan, PrefixKey};
 use crate::store::{validate_pinned, FibBackend, SlotMove};
 
 /// `Pod` is a foreign trait, so map values need a local wrapper around the
@@ -384,7 +384,7 @@ pub(crate) fn reconcile_pinned(bpf: &mut Ebpf) -> Result<PinnedImage> {
             rules_name(active)
         )
     })?;
-    warn_suffix_overflow(&plan);
+    warn_containment_limits(&plan);
 
     match read_rules(bpf, retired) {
         Ok(retired_entries) => {
