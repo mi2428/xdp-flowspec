@@ -306,8 +306,6 @@ pub struct FsRuleEntry {
     /// in separate tables, so a rule must only ever see its own family's
     /// packets; 2..=255 (corrupt map data) matches nothing.
     pub family: u8,
-    /// Precedence key assigned at commit (lower is evaluated first).
-    pub priority: u32,
     /// Number of used entries in `components`.
     pub component_count: u8,
     /// Flattened component slots: each component's pairs share its `typ` and
@@ -319,12 +317,15 @@ pub struct FsRuleEntry {
     pub actions: [FsActionSpec; MAX_ACTIONS],
 }
 
-// Layout contract with the eBPF side (both compile this crate): enabled and
-// family fill the first two bytes, priority aligns at 4, and the struct ends
-// padded to a multiple of 4.
+// Layout contract with the eBPF side (both compile this crate): enabled,
+// family and component_count fill the first three bytes, the components follow
+// at offset 3 (they are byte-aligned), and the actions start at offset 80,
+// which is already 4-aligned for their `f32`. The struct ends at 160 bytes, a
+// multiple of 4. The evaluation order is NOT stored in an entry: it is derived
+// from the components (`rule_precedence`, RFC 8955 §5.1) and tie-broken by the
+// slot id, so a stale field could only disagree with the walk.
 const _: () = assert!(
-    core::mem::size_of::<FsRuleEntry>()
-        == 1 + 1 + 2 + 4 + 1 + 19 * MAX_COMPONENTS + 1 + 20 * MAX_ACTIONS + 2
+    core::mem::size_of::<FsRuleEntry>() == 1 + 1 + 1 + 19 * MAX_COMPONENTS + 1 + 20 * MAX_ACTIONS
 );
 
 impl FsRuleEntry {
@@ -332,7 +333,6 @@ impl FsRuleEntry {
     pub const EMPTY: FsRuleEntry = FsRuleEntry {
         enabled: 0,
         family: 0,
-        priority: 0,
         component_count: 0,
         components: [FsComponent {
             typ: 0,
