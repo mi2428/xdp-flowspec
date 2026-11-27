@@ -57,11 +57,15 @@ pub static TIERS_XDP: ProgramArray = ProgramArray::with_max_entries(TIER_COUNT a
 #[map]
 pub static TIERS_TC: ProgramArray = ProgramArray::with_max_entries(TIER_COUNT as u32, 0);
 
-// The containment decomposition spike, candidate E' of
-// `.omo/study-050/candidate-e-design.md`: generation A only. The B-side
-// mirrors every map here and the control-plane population lands with Phase
-// 1; the probe measures verifier cost, which does not depend on map
-// contents (§3.4), so one generation answers the spike's question.
+// The containment decomposition, candidate E' of
+// `.omo/study-050/candidate-e-design.md`: two generations, A and B.
+// `flowspec_probe_contain_v2` reads the A side alone (the generation a
+// deployment populates first), and `flowspec_probe_contain_paired` prices the
+// generation-paired shape production needs (§3.5): the generation pinned at
+// entry selects the trie, the bucket table and the config, so one commit
+// cannot tear a packet across two bucket layouts. Neither probe needs a
+// populated map — verifier cost does not depend on map contents (§3.4) — and
+// the control-plane population of both sides lands with Phase B.
 
 // One cap over the candidate list as a whole, and one over the parent
 // chain: a packet past either takes the whole-or-nothing fallback into the
@@ -108,10 +112,19 @@ pub struct ContainCfg {
 pub static LPM4A: LpmTrie<[u8; 4], u32> = LpmTrie::with_max_entries(RULE_SLOTS, 0);
 
 #[map]
+pub static LPM4B: LpmTrie<[u8; 4], u32> = LpmTrie::with_max_entries(RULE_SLOTS, 0);
+
+#[map]
 pub static LPM6A: LpmTrie<[u8; 16], u32> = LpmTrie::with_max_entries(RULE_SLOTS, 0);
 
 #[map]
+pub static LPM6B: LpmTrie<[u8; 16], u32> = LpmTrie::with_max_entries(RULE_SLOTS, 0);
+
+#[map]
 pub static BUCKETSA: Array<Bucket> = Array::with_max_entries(RULE_SLOTS, 0);
+
+#[map]
+pub static BUCKETSB: Array<Bucket> = Array::with_max_entries(RULE_SLOTS, 0);
 
 #[map]
 pub static CONTAIN_CFG: Array<ContainCfg> = Array::with_max_entries(2, 0);

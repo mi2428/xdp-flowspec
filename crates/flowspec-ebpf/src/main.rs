@@ -953,7 +953,9 @@ pub extern "C" fn flowspec_tc(ctx: *mut aya_ebpf::bindings::__sk_buff) -> i32 {
     TC_ACT_OK
 }
 
-fn map_classifier(verdict: Verdict) -> i32 {
+// The TC verdict mapping: the shipped classifier entries and the TC
+// containment probe measure the same verdict path they map.
+pub(crate) fn map_classifier(verdict: Verdict) -> i32 {
     match verdict {
         Verdict::Pass => TC_ACT_OK,
         Verdict::Drop => TC_ACT_SHOT,
