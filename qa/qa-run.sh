@@ -247,69 +247,103 @@ else
     finish
 fi
 
-scenario_s3
-scenario_s4
+# Every scenario starts from an empty published set and leaves no daemon
+# behind: a scenario that failed mid-way used to hand its leftover rules, its
+# gobgpd and a listening exporter to the next one, which then failed for a
+# reason that had nothing to do with it. The reset is a flush+commit per
+# instance; the trap covers the exit paths that never reach a later scenario.
+reset_instances() {
+    for vrf in default blue; do
+        ctl --vrf "$vrf" flush >/dev/null 2>&1
+        ctl --vrf "$vrf" commit >/dev/null 2>&1
+    done
+}
+
+stop_tracked_children() {
+    for pid in $METRICS_PID $adapter_pid $gobgpd_pid; do
+        [ -n "$pid" ] || continue
+        kill "$pid" 2>/dev/null
+        wait "$pid" 2>/dev/null
+    done
+    METRICS_PID=""
+    adapter_pid=""
+    gobgpd_pid=""
+}
+
+run_scenario() {
+    reset_instances
+    "$1"
+    stop_tracked_children
+}
+
+trap 'stop_tracked_children' EXIT INT TERM
+
+run_scenario scenario_s3
+run_scenario scenario_s4
+# S5c reads the sample counter of the rule S4 published, so it runs in the same
+# published state: the isolation reset at its entry would unpublish that rule
+# before it is read.
 scenario_s5c
 cleanup_s4_rules
-scenario_s5
-scenario_s5b
-scenario_s6
-scenario_s7
-scenario_s8
-scenario_s9
-scenario_s10
-scenario_s11
-scenario_s12
-scenario_s13
-scenario_s14
-scenario_s15
-scenario_s16
-scenario_s17
-scenario_s18
-scenario_s19
-scenario_s20
-scenario_s21
-scenario_s22
-scenario_s23
-scenario_s24
-scenario_s24b
-scenario_s24c
-scenario_s24d
-scenario_s24e
-scenario_s24f
-scenario_s24g
-scenario_s25
-scenario_s26
-scenario_s27
-scenario_s28
-scenario_s29
-scenario_s30
-scenario_s31
-scenario_s32
-scenario_s33
-scenario_s34
-scenario_s35
-scenario_s36
-scenario_s37
-scenario_s38
-scenario_s39
-scenario_s39b
-scenario_s39c
-scenario_s40
-scenario_s41
-scenario_s43
-scenario_s44
-scenario_s45
-scenario_s46
-scenario_s47
-scenario_s48
-scenario_s49
-scenario_s50
-scenario_s51
-scenario_s52
-scenario_s53
-scenario_s54
-scenario_s55
-scenario_s56
+run_scenario scenario_s5
+run_scenario scenario_s5b
+run_scenario scenario_s6
+run_scenario scenario_s7
+run_scenario scenario_s8
+run_scenario scenario_s9
+run_scenario scenario_s10
+run_scenario scenario_s11
+run_scenario scenario_s12
+run_scenario scenario_s13
+run_scenario scenario_s14
+run_scenario scenario_s15
+run_scenario scenario_s16
+run_scenario scenario_s17
+run_scenario scenario_s18
+run_scenario scenario_s19
+run_scenario scenario_s20
+run_scenario scenario_s21
+run_scenario scenario_s22
+run_scenario scenario_s23
+run_scenario scenario_s24
+run_scenario scenario_s24b
+run_scenario scenario_s24c
+run_scenario scenario_s24d
+run_scenario scenario_s24e
+run_scenario scenario_s24f
+run_scenario scenario_s24g
+run_scenario scenario_s25
+run_scenario scenario_s26
+run_scenario scenario_s27
+run_scenario scenario_s28
+run_scenario scenario_s29
+run_scenario scenario_s30
+run_scenario scenario_s31
+run_scenario scenario_s32
+run_scenario scenario_s33
+run_scenario scenario_s34
+run_scenario scenario_s35
+run_scenario scenario_s36
+run_scenario scenario_s37
+run_scenario scenario_s38
+run_scenario scenario_s39
+run_scenario scenario_s39b
+run_scenario scenario_s39c
+run_scenario scenario_s40
+run_scenario scenario_s41
+run_scenario scenario_s43
+run_scenario scenario_s44
+run_scenario scenario_s45
+run_scenario scenario_s46
+run_scenario scenario_s47
+run_scenario scenario_s48
+run_scenario scenario_s49
+run_scenario scenario_s50
+run_scenario scenario_s51
+run_scenario scenario_s52
+run_scenario scenario_s53
+run_scenario scenario_s54
+run_scenario scenario_s55
+run_scenario scenario_s56
 
 finish

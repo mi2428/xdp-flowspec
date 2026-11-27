@@ -342,19 +342,33 @@ scenario_s5b() {
 
 scenario_s6() {
     name="S6 validation"
+    # The battery needs a positive control: a malformed frame must be refused by
+    # the same agent that accepts a well-formed one, and the refusal has to name
+    # the reason. Without both, a dead agent passes the whole battery - a
+    # connection error matches the error branch and a failed dump counts as 0.
+    good=$(ctl add-nlri --nlri 060120c0a86402 --commit 2>/tmp/s6-good.err |
+        sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p')
+    shown=0
+    if [ -n "$good" ]; then
+        shown=$(ctl dump 2>/dev/null | grep -c "\"$B_IP\"")
+    fi
+    ctl del "${good:-0}" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
     before=$(dump_count)
     out=$(ctl add-nlri --nlri deadbeef 2>&1)
     status=$?
     after=$(dump_count)
 
     reason=""
+    [ -n "$good" ] || reason="$reason positive-control-rejected:[$(cat /tmp/s6-good.err 2>/dev/null)]"
+    [ "$shown" = 1 ] || reason="$reason positive-control-not-in-dump=$shown"
     if [ -z "$before" ] || [ -z "$after" ]; then
         reason="$reason dump-unreadable"
     fi
     [ "$status" -ne 0 ] || reason="$reason add-nlri-accepted-the-malformed-frame"
     case "$out" in
-    *'"ok":false'* | *error*) ;;
-    *) reason="$reason no-error-text:$out" ;;
+    *"error: invalid_rule"*) ;;
+    *) reason="$reason refusal-did-not-name-invalid_rule:[$out]" ;;
     esac
     [ "$before" = "$after" ] || reason="$reason dump-count-changed:$before->$after"
     if [ -z "$reason" ]; then
@@ -484,6 +498,14 @@ scenario_s12() {
     name="S12 validation-battery"
     before=$(dump_count)
     reason=""
+    # The positive control: the same agent must accept a well-formed rule
+    # between these refusals, so a dead agent cannot pass the battery.
+    good=$(ctl add --match '[{"type":"dst-prefix","addr":"192.0.2.14","prefix_len":32}]' \
+        --action '[{"kind":"discard"}]' 2>/tmp/s12-good.err |
+        sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p')
+    [ -n "$good" ] || reason="$reason positive-control-rejected:[$(cat /tmp/s12-good.err 2>/dev/null)]"
+    ctl del "${good:-0}" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
 
     # unknown component type 0x63
     ctl add-nlri --nlri 634005 >/tmp/s12-1.log 2>&1 && reason="$reason unknown-type-accepted"
@@ -532,6 +554,18 @@ scenario_s12() {
     ctl flush >/dev/null 2>&1
     ctl commit >/dev/null 2>&1
     after=$(dump_count)
+
+    # Every refusal above is a validation refusal, so the code is
+    # `invalid_rule`. Accepting any stderr let a dead agent's connection error
+    # (or any other failure) read as "the agent refused it correctly".
+    for log in /tmp/s12-1.log /tmp/s12-2.log /tmp/s12-3.log /tmp/s12-4.log \
+        /tmp/s12-5.log /tmp/s12-8.log /tmp/s12-9.log /tmp/s12-10.log \
+        /tmp/s12-11.log /tmp/s12-12.log; do
+        case "$(cat "$log" 2>/dev/null)" in
+        *"error: invalid_rule"*) ;;
+        *) reason="$reason $log-not-refused-as-invalid_rule:[$(cat "$log" 2>/dev/null)]" ;;
+        esac
+    done
 
     [ "$before" = "$after" ] || reason="$reason dump-count-changed:$before->$after"
     if [ -z "$reason" ]; then
@@ -1287,6 +1321,14 @@ scenario_s25() {
     name="S25 validation-battery-2"
     before=$(dump_count)
     reason=""
+    # The positive control: a known-good rule must install between the
+    # refusals, or a dead agent passes the battery through the error branch.
+    good=$(ctl add --match '[{"type":"dst-prefix","addr":"192.0.2.20","prefix_len":32}]' \
+        --action '[{"kind":"discard"}]' 2>/tmp/s25-good.err |
+        sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p')
+    [ -n "$good" ] || reason="$reason positive-control-rejected:[$(cat /tmp/s25-good.err 2>/dev/null)]"
+    ctl del "${good:-0}" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
     ctl add-nlri --nlri 60120c0a 2>/tmp/s25-1.log && reason="$reason odd-length-accepted"
     ctl add-nlri --nlri zzzz 2>/tmp/s25-2.log && reason="$reason non-hex-accepted"
     ctl add-nlri --nlri 060120c0a86402 --family ipv6 2>/tmp/s25-3.log && reason="$reason v4-hex-reinterpreted"
@@ -1304,8 +1346,8 @@ scenario_s25() {
 
     [ "$before" = "$after" ] || reason="$reason dump-count-changed:$before->$after"
     case "$dup" in
-    *'"ok":false'* | *error*) ;;
-    '') reason="$reason duplicate-error-unreadable:$dup" ;;
+    *"error: invalid_rule"*) ;;
+    '' | *error*) reason="$reason duplicate-refused-without-invalid_rule:[$dup]" ;;
     esac
     if [ -z "$reason" ]; then
         pass "$name"
