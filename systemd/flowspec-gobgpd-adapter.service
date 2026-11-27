@@ -11,8 +11,10 @@ Type=simple
 # required for redirect actions) in /etc/conf.d/flowspec-gobgpd.
 EnvironmentFile=/etc/conf.d/flowspec-gobgpd
 ExecStart=/usr/bin/flowspec-gobgpd --gobgp ${FLOWSPEC_GOBGP} --agent /run/flowspec/agent.sock --family ${FLOWSPEC_FAMILY} --poll-secs ${FLOWSPEC_POLL_SECS} ${FLOWSPEC_OPTS}
-# The adapter polls in full-snapshot cycles, so a restart cannot leave stale
-# rules behind: every poll reconciles the agent against gobgpd from scratch.
+# The adapter polls in full-snapshot cycles and reconciles the agent against
+# gobgpd from scratch, so a restart cannot leave stale rules behind: a SAFI-133
+# rule is compared against the agent's dump every poll, and the first SAFI-134
+# poll withdraws every VPN rule the snapshot does not advertise.
 Restart=always
 RestartSec=2
 

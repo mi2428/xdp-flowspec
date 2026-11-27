@@ -25,7 +25,7 @@ raw6_send() { "$QA" raw6-send --dst "$B_IP6" --bind "$A_IP6" "$@"; }
 forge_send() { "$QA" forge-send --iface fs-a --dst "$B_IP" --bind "$A_IP" "$@"; }
 
 # capture a rule id from a staged (non-committing) `ctl add` output
-staged_id() { printf '%s\n' "$1" | sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p'; }
+staged_id() { printf '%s\n' "$1" | sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p'; }
 # the last ICMPRECV verdict line (icmp-recv runs in the root namespace)
 last_icmprecv() { sed -n 's/^\(ICMPRECV .*\)$/\1/p' "$1" | tail -1; }
 # one ctl stats snapshot taken to a file -> "<dropped of rule $1> <sampled of
@@ -50,7 +50,7 @@ add_rule_vrf() {
         printf '%s\n' "$out" >"$err"
         return 1
     }
-    printf '%s\n' "$out" | sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p'
+    printf '%s\n' "$out" | sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p'
 }
 
 # How many interfaces this batch attaches. A scenario that pins "one XDP
@@ -490,8 +490,14 @@ scenario_s12() {
     ctl add --match '[{"type":"dst-prefix","addr":"192.0.2.4","prefix_len":32}]' \
         --action '[{"kind":"redirect","redirect_id":1}]' >/tmp/s12-7.log 2>&1 || reason="$reason ifindexless-redirect-refused-at-staging"
     ctl commit >/dev/null 2>&1
-    pending_published=$(ctl dump 2>/dev/null | grep -c '"redirect_id": 1' || true)
+    # The unresolved redirect must not reach the data plane, and must still be
+    # visible: the dump holds the published set under `rules` and the pending
+    # ones under `staged`, so the rule has to be in the second and not the first.
+    ctl dump >/tmp/s12-dump.txt 2>/dev/null
+    pending_published=$(sed -n '1,/^staged:$/p' /tmp/s12-dump.txt | grep -c '"redirect_id": 1' || true)
     [ "$pending_published" = 0 ] || reason="$reason unresolved-redirect-published"
+    pending_staged=$(sed -n '/^staged:$/,$p' /tmp/s12-dump.txt | grep -c '"redirect_id": 1' || true)
+    [ "$pending_staged" = 1 ] || reason="$reason unresolved-redirect-not-visible-as-staged"
     # a DSCP value above 63 cannot be encoded
     ctl add --match '[{"type":"dst-prefix","addr":"192.0.2.5","prefix_len":32}]' \
         --action '[{"kind":"mark","dscp":64}]' >/tmp/s12-8.log 2>&1 && reason="$reason dscp-64-accepted"
@@ -678,7 +684,7 @@ scenario_s14() {
     # RFC 8955 section 4.2.1: a range is two pairs where the second carries
     # the AND bit. Wire bytes for dst-port {gte 7350} AND {lte 7360}:
     # type 05, op 13 (gt|eq, 2 octets) 1cb6, op d5 (END|AND|lt|eq, 2 octets) 1cc0.
-    id=$(ctl add-nlri --nlri 0705131cb6d51cc0 --family ipv4 --action '[{"kind":"discard"}]' --commit 2>/dev/null | sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+    id=$(ctl add-nlri --nlri 0705131cb6d51cc0 --family ipv4 --action '[{"kind":"discard"}]' --commit 2>/dev/null | sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p')
     if [ -z "$id" ]; then
         fail "$name" "the agent rejected the AND-bit range NLRI"
         return
@@ -968,8 +974,8 @@ scenario_s22() {
     # sample rule WITHOUT the terminal bit must therefore stop the scan before
     # the discard rule behind it: the flow is delivered and only sampled.
     match='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32}]'
-    id_a=$(ctl add --match "$match" --action '[{"kind":"traffic-action","terminal":false,"sample":true}]' 2>/dev/null | sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
-    id_b=$(ctl add --match "$match" --action '[{"kind":"discard"}]' 2>/dev/null | sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+    id_a=$(ctl add --match "$match" --action '[{"kind":"traffic-action","terminal":false,"sample":true}]' 2>/dev/null | sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p')
+    id_b=$(ctl add --match "$match" --action '[{"kind":"discard"}]' 2>/dev/null | sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p')
     ctl commit >/dev/null 2>&1
     if [ -z "$id_a" ] || [ -z "$id_b" ]; then
         fail "$name" "the agent rejected the terminal pair (a=$id_a b=$id_b)"
@@ -1037,7 +1043,7 @@ scenario_s23() {
 
 scenario_s24() {
     name="S24 v6-flow-label"
-    id=$(ctl add --match '[{"type":"flow-label","op":"eq","value":12345}]' --action '[{"kind":"discard"}]' --family ipv6 --commit 2>/dev/null | sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+    id=$(ctl add --match '[{"type":"flow-label","op":"eq","value":12345}]' --action '[{"kind":"discard"}]' --family ipv6 --commit 2>/dev/null | sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p')
     if [ -z "$id" ]; then
         fail "$name" "the agent rejected the v6 flow-label rule"
         return
@@ -1073,7 +1079,7 @@ scenario_s24() {
 
 scenario_s24b() {
     name="S24b v6-mark"
-    id=$(ctl add --match '[{"type":"dst-prefix","addr":"'"$B_IP6"'","prefix_len":128}]' --action '[{"kind":"mark","dscp":46}]' --family ipv6 --commit 2>/dev/null | sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+    id=$(ctl add --match '[{"type":"dst-prefix","addr":"'"$B_IP6"'","prefix_len":128}]' --action '[{"kind":"mark","dscp":46}]' --family ipv6 --commit 2>/dev/null | sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p')
     if [ -z "$id" ]; then
         fail "$name" "the agent rejected the v6 mark rule"
         return
@@ -1096,7 +1102,7 @@ scenario_s24b() {
 
 scenario_s24c() {
     name="S24c v6-ext-header-protocol"
-    id=$(ctl add --match '[{"type":"ip-protocol","op":"eq","value":17}]' --action '[{"kind":"discard"}]' --family ipv6 --commit 2>/dev/null | sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+    id=$(ctl add --match '[{"type":"ip-protocol","op":"eq","value":17}]' --action '[{"kind":"discard"}]' --family ipv6 --commit 2>/dev/null | sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p')
     if [ -z "$id" ]; then
         fail "$name" "the agent rejected the v6 ip-protocol rule"
         return
@@ -1239,8 +1245,8 @@ scenario_s28() {
     # RFC 8955 7.3: a terminal rule with a redirect must still collect the
     # later rule's mark: the packet leaves redirected AND marked
     match='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32}]'
-    id_a=$(ctl add --match "$match" --action '[{"kind":"redirect","redirect_id":1,"ifindex":'"$FS_C_IFINDEX"'},{"kind":"traffic-action","terminal":true}]' 2>/dev/null | sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
-    id_b=$(ctl add --match "$match" --action '[{"kind":"mark","dscp":46}]' 2>/dev/null | sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+    id_a=$(ctl add --match "$match" --action '[{"kind":"redirect","redirect_id":1,"ifindex":'"$FS_C_IFINDEX"'},{"kind":"traffic-action","terminal":true}]' 2>/dev/null | sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p')
+    id_b=$(ctl add --match "$match" --action '[{"kind":"mark","dscp":46}]' 2>/dev/null | sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p')
     ctl commit >/dev/null 2>&1
     if [ -z "$id_a" ] || [ -z "$id_b" ]; then
         fail "$name" "the agent rejected the terminal+redirect pair (a=$id_a b=$id_b)"
@@ -1433,7 +1439,7 @@ scenario_s32() {
         port=$((2000 + i))
         match='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":'"$port"'}]'
         id=$(ctl add --match "$match" --action '[{"kind":"traffic-action","sample":true}]' 2>/dev/null |
-            sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+            sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p')
         if [ -z "$id" ]; then
             fail "$name" "the agent rejected capacity rule $i (dst-port $port)"
             ctl flush >/dev/null 2>&1
@@ -1522,7 +1528,7 @@ scenario_s34() {
         port=$((2000 + i))
         match='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":'"$port"'}]'
         id=$(ctl add --match "$match" --action '[{"kind":"discard"}]' 2>/tmp/s34-add.err |
-            sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+            sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p')
         if [ -z "$id" ]; then
             fail "$name" "the agent rejected fill rule $i (dst-port $port): $(cat /tmp/s34-add.err)"
             ctl flush >/dev/null 2>&1
@@ -1533,7 +1539,7 @@ scenario_s34() {
     done
     id=$(ctl add --match '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":18383}]' \
         --action '[{"kind":"traffic-action","sample":true}]' 2>/dev/null |
-        sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+        sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p')
     if [ -z "$id" ]; then
         fail "$name" "the agent rejected the probe-rate rule"
         ctl flush >/dev/null 2>&1
@@ -1593,7 +1599,7 @@ scenario_s33() {
         port=$((2100 + i))
         match='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":'"$port"'}]'
         id=$(ctl add --match "$match" --action '[{"kind":"discard"}]' 2>/dev/null |
-            sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+            sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p')
         if [ -z "$id" ]; then
             fail "$name" "the agent rejected fill rule $i (dst-port $port)"
             ctl flush >/dev/null 2>&1
@@ -1647,7 +1653,7 @@ scenario_s35() {
         port=$((3000 + i))
         match='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":'"$port"'}]'
         id=$(ctl add --match "$match" --action '[{"kind":"discard"}]' 2>/dev/null |
-            sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+            sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p')
         if [ -z "$id" ]; then
             fail "$name" "the agent rejected fill rule $i (dst-port $port)"
             ctl flush >/dev/null 2>&1
@@ -1658,10 +1664,10 @@ scenario_s35() {
     done
     rule_a=$(ctl add --match '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":5000}]' \
         --action '[{"kind":"discard"}]' 2>/dev/null |
-        sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+        sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p')
     rule_b=$(ctl add --match '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32}]' \
         --action '[{"kind":"traffic-action","sample":true}]' 2>/dev/null |
-        sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+        sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p')
     if [ -z "$rule_a" ] || [ -z "$rule_b" ]; then
         fail "$name" "the agent rejected the cross-tier rule pair (a=$rule_a b=$rule_b)"
         ctl flush >/dev/null 2>&1
@@ -1806,7 +1812,7 @@ scenario_s36() {
     # and silently dropped the pinned policy.
     second=$(ctl add --match '[{"type":"dst-prefix","addr":"'"$B_IP6"'","prefix_len":128}]' \
         --action '[{"kind":"discard"}]' --family ipv6 --commit 2>/dev/null |
-        sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+        sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p')
     rules_added=$(dump_count)
     send_flow --port 7360 --count 20 >/tmp/s36-add-send.log 2>&1
     dropped_added=$(rule_stat 1 5)
@@ -1899,9 +1905,9 @@ EOF
     match_a='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":7361}]'
     match_b='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":7362}]'
     match_c='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":7363}]'
-    id_a=$(ctl add --match "$match_a" --action '[{"kind":"redirect","redirect_id":1}]' 2>/tmp/s37-a.err | sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
-    id_b=$(ctl add --match "$match_b" --action '[{"kind":"redirect","redirect_id":2}]' 2>/tmp/s37-b.err | sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
-    id_c=$(ctl add --match "$match_c" --action '[{"kind":"redirect","redirect_id":3}]' 2>/tmp/s37-c.err | sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+    id_a=$(ctl add --match "$match_a" --action '[{"kind":"redirect","redirect_id":1}]' 2>/tmp/s37-a.err | sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p')
+    id_b=$(ctl add --match "$match_b" --action '[{"kind":"redirect","redirect_id":2}]' 2>/tmp/s37-b.err | sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p')
+    id_c=$(ctl add --match "$match_c" --action '[{"kind":"redirect","redirect_id":3}]' 2>/tmp/s37-c.err | sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p')
     ctl commit >/tmp/s37-commit.log 2>&1
     ctl dump >/tmp/s37-dump.txt 2>/dev/null
     published=$(dump_count)
@@ -2039,6 +2045,40 @@ scenario_s38() {
         fail "$name" "$reason"
     fi
 }
+
+# The SAFI-134 scenarios (S39, S39b, S39c) drive one gobgpd that serves the
+# RD-scoped family; it is a separate daemon from the SAFI-133 one S31 starts.
+# Returns non-zero when the gRPC API never answered, and leaves `gobgpd_pid`
+# for the caller to kill.
+start_gobgpd_vpn() {
+    cat >/tmp/s39-gobgpd.conf <<'EOF'
+[global.config]
+  as = 65001
+  router-id = "192.168.100.1"
+  port = 179
+
+[[global.afi-safis]]
+  [global.afi-safis.config]
+    afi-safi-name = "l3vpn-ipv4-flowspec"
+EOF
+    "$GOBGPD" -f /tmp/s39-gobgpd.conf --api-hosts 127.0.0.1:50051 --pprof-disable \
+        --metrics-path= >/tmp/s39-gobgpd.log 2>&1 &
+    gobgpd_pid=$!
+    tries=0
+    while [ "$tries" -lt 15 ]; do
+        if "$INJECT" --gobgp 127.0.0.1:50051 --family vpn-v4 list >/tmp/s39-boot-list.log 2>&1; then
+            return 0
+        fi
+        kill -0 "$gobgpd_pid" 2>/dev/null || break
+        tries=$((tries + 1))
+        sleep 1
+    done
+    return 1
+}
+
+# The RD 65000:1 frame S39 installs: dst 192.168.100.2/32 + ip-protocol udp,
+# shared by S39b and S39c so the enforced flow is the same one.
+S39_VPN_NLRI=110000fde8000000010120c0a86402038111
 
 scenario_s39() {
     name="S39 safi-134-enforcement"
@@ -2458,7 +2498,7 @@ scenario_s44() {
         filler=$((31000 + i))
         fid=$(ctl add --match '[{"type":"dst-port","op":"eq","value":'"$filler"'}]' \
             --action '[{"kind":"discard"}]' 2>/dev/null |
-            sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+            sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p')
         if [ -z "$fid" ]; then
             break
         fi
@@ -2553,13 +2593,13 @@ scenario_s45() {
     # /24 that contains $B_IP.
     s1=$(ctl add --match '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":'"$port"'}]' \
         --action '[{"kind":"discard"}]' 2>/dev/null |
-        sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+        sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p')
     s2=$(ctl add --match '[{"type":"dst-prefix","addr":"10.0.0.0","prefix_len":24},{"type":"dst-port","op":"eq","value":'"$port"'}]' \
         --action '[{"kind":"traffic-action","sample":true}]' 2>/dev/null |
-        sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+        sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p')
     q=$(ctl add --match '[{"type":"dst-prefix","addr":"192.168.100.0","prefix_len":24},{"type":"dst-port","op":"eq","value":'"$port"'}]' \
         --action '[{"kind":"traffic-action","sample":true}]' 2>/dev/null |
-        sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+        sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p')
     ctl commit >/dev/null 2>&1
     gen_a=$(dump_count)
     if [ -z "$s1" ] || [ -z "$s2" ] || [ -z "$q" ]; then
@@ -2606,7 +2646,7 @@ scenario_s45() {
     # packet's candidate count.
     a3=$(ctl add --match '[{"type":"dst-prefix","addr":"203.0.113.0","prefix_len":24},{"type":"dst-port","op":"eq","value":'"$port"'}]' \
         --action '[{"kind":"traffic-action","sample":true}]' 2>/dev/null |
-        sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+        sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p')
     ctl commit >/dev/null 2>&1
     gen_a2=$(dump_count)
     base=$(contain_counters) || base=""
@@ -2685,7 +2725,7 @@ scenario_s46() {
     rid=$(ctl add --family ipv6 \
         --match '[{"type":"dst-prefix","addr":"'"$B_IP6"'","prefix_len":128,"offset":96}]' \
         --action '[{"kind":"traffic-action","sample":true}]' --commit 2>/dev/null |
-        sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+        sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p')
     ctl add --match '[{"type":"dst-port","op":"eq","value":'"$port"'}]' \
         --action '[{"kind":"traffic-action","sample":true}]' --commit >/dev/null 2>&1
     installed=$(dump_count)
@@ -2717,7 +2757,7 @@ scenario_s46() {
     v4_installed=$(dump_count)
     v4_ok=$(ctl add --match '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32}]' \
         --action '[{"kind":"discard"}]' 2>/dev/null |
-        sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+        sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p')
     ctl del "${v4_ok:-0}" >/dev/null 2>&1
     ctl flush >/dev/null 2>&1
     ctl commit >/dev/null 2>&1
@@ -2782,7 +2822,7 @@ scenario_s47() {
         filler=$((32000 + i))
         fid=$(ctl add --match '[{"type":"dst-port","op":"eq","value":'"$filler"'}]' \
             --action '[{"kind":"discard"}]' 2>/dev/null |
-            sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+            sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p')
         if [ -z "$fid" ]; then
             break
         fi
@@ -2791,7 +2831,7 @@ scenario_s47() {
     done
     id=$(ctl add --match '[{"type":"dst-port","op":"eq","value":'"$port"'}]' \
         --action '[{"kind":"discard"}]' 2>/dev/null |
-        sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p')
+        sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p')
     ctl commit >/dev/null 2>&1
     warn_after=$(log_count 'the containment always suffix alone exceeds the candidate cap' "$AGENT_LOG")
     installed=$(dump_count)

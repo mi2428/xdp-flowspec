@@ -22,24 +22,25 @@ fn is_bitmask(typ: u8) -> bool {
     typ == T_TCP_FLAGS || typ == T_FRAGMENT
 }
 
-/// Render a published entry as the JSON a client sent. `rd` is the route
-/// distinguisher the rule was staged with: the re-encoded NLRI is RD-framed
-/// then, so the adapter reads back the exact hex it sent and an operator's
-/// dump shows which RD produced the rule.
-pub(crate) fn rule_json(entry: &FsRuleEntry, redirects: &[(u32, u32)], rd: Option<Rd>) -> RuleJson {
+/// Render a published entry as the JSON a client sent. `rds` is the route
+/// distinguisher coverage the rule was staged with: the re-encoded NLRI is
+/// RD-framed with the first one, so the adapter reads back the exact hex it
+/// sent and an operator's dump shows which RD produced the rule; the full
+/// coverage travels beside it (`DumpedRule::rds`).
+pub(crate) fn rule_json(entry: &FsRuleEntry, redirects: &[(u32, u32)], rds: &[Rd]) -> RuleJson {
     let family = entry_family(entry);
     let mut rule = RuleJson {
         components: Vec::new(),
         actions: actions_to_json(entry, redirects),
         nlri_hex: None,
         family: Some(family_name(family).to_owned()),
-        safi: rd.map(|_| SAFI_FLOW_SPEC_VPN),
+        safi: (!rds.is_empty()).then_some(SAFI_FLOW_SPEC_VPN),
     };
     match entry_to_flowspec(entry, family) {
         Ok(flowspec) => {
             let mut buffer = [0u8; NLRI_BUFFER];
-            let encoded = match rd {
-                Some(rd) => write_vpn_nlri_frame(&VpnFlowspec { rd, flowspec }, &mut buffer),
+            let encoded = match rds.first() {
+                Some(rd) => write_vpn_nlri_frame(&VpnFlowspec { rd: *rd, flowspec }, &mut buffer),
                 None => write_nlri_frame(&flowspec, &mut buffer),
             };
             match encoded {

@@ -1,11 +1,14 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use flowspec_common::fib::MAX_RULES;
 use flowspec_common::nlri::{parse_vpn_nlri_frame, write_nlri_frame};
-use flowspec_common::proto::{DumpedRule, Request, Response, RuleJson, SAFI_FLOW_SPEC_VPN};
+use flowspec_common::proto::{
+    rd_text, DumpedRule, Request, Response, RuleJson, SAFI_FLOW_SPEC_VPN,
+};
+use flowspec_common::vrf::DEFAULT_VRF;
 use flowspec_common::wire::{Family, T_IP_PROTOCOL};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
@@ -18,7 +21,6 @@ use crate::convert::fixtures::{
 };
 
 type RequestLog = Arc<Mutex<Vec<Request>>>;
-type Rules = Arc<Mutex<HashMap<u32, RuleJson>>>;
 
 /// The policy a rule states, as the store compares it. A SAFI-134 rule's route
 /// distinguisher only selects the instance, so the RD-framed body is re-framed
@@ -51,21 +53,73 @@ fn same_policy(left: &RuleJson, right: &RuleJson) -> bool {
         && policy(left) == policy(right)
 }
 
-/// A stateful fake agent that models the real store's staging/commit contract:
-/// adds and deletes touch `staged`, a commit publishes it to `active`, and a
-/// dump reports `active` only. `unstaged_publishes` counts request boundaries
-/// where a published rule is no longer staged — exactly the state another
-/// client's commit would publish as a deletion.
+/// The canonical route distinguisher text a SAFI-134 rule is framed with.
+fn rule_rd(rule: &RuleJson) -> Option<String> {
+    let hex = rule.nlri_hex.as_deref()?;
+    if rule.safi() != SAFI_FLOW_SPEC_VPN {
+        return None;
+    }
+    let family = if rule.family.as_deref() == Some("ipv6") {
+        Family::Ipv6
+    } else {
+        Family::Ipv4
+    };
+    let (vpn, _) = parse_vpn_nlri_frame(&hex_bytes(hex), family).ok()?;
+    Some(rd_text(&vpn.rd))
+}
+
+/// One VRF instance of the fake agent: its own staging set, its own published
+/// set, its own id counter from 1 — the three facts that make a rule id
+/// meaningless without its instance.
+#[derive(Default)]
+struct Instance {
+    staged: BTreeMap<u32, RuleJson>,
+    /// The route distinguisher coverage of each staged rule (canonical text).
+    staged_rds: BTreeMap<u32, Vec<String>>,
+    active: BTreeMap<u32, RuleJson>,
+    active_rds: BTreeMap<u32, Vec<String>>,
+    next_id: u32,
+}
+
+impl Instance {
+    fn commit(&mut self) {
+        self.active = self.staged.clone();
+        self.active_rds = self.staged_rds.clone();
+    }
+
+    fn dump_rows(&self, vrf: &str) -> Vec<DumpedRule> {
+        self.active
+            .iter()
+            .map(|(rule_id, rule)| DumpedRule {
+                rule_id: *rule_id,
+                rule: rule.clone(),
+                vrf: vrf.to_owned(),
+                rds: self.active_rds.get(rule_id).cloned().unwrap_or_default(),
+            })
+            .collect()
+    }
+}
+
+type Instances = Arc<Mutex<BTreeMap<String, Instance>>>;
+
+/// A stateful fake agent that models the real store's per-instance
+/// staging/commit contract: adds and deletes touch the named instance's
+/// `staged` set, a commit publishes that instance, and a dump reports one
+/// instance's `active` set (or every instance's, for the all-instances form).
+/// An RD resolves to its instance through the fake's own mapping, so a VPN
+/// rule's install, dump and withdrawal are exercised with the scoping the real
+/// agent has.
 struct FakeAgent {
     socket: PathBuf,
     requests: RequestLog,
-    staged: Rules,
-    active: Rules,
+    instances: Instances,
+    /// RD text -> instance name; a test may remap one mid-run.
+    rds: Arc<Mutex<HashMap<String, String>>>,
     /// Commits to refuse before accepting one (an unwritable data plane).
     fail_commits: Arc<AtomicUsize>,
-    /// The staged set after every non-dump request: a commit by another
-    /// client publishes exactly that set, which is what the ordering
-    /// assertions read.
+    /// The `default` instance's staged set after every non-dump request: a
+    /// commit by another client publishes exactly that set, which is what the
+    /// ordering assertions read.
     staged_log: Arc<Mutex<Vec<Vec<RuleJson>>>>,
     server: tokio::task::JoinHandle<()>,
 }
@@ -75,24 +129,40 @@ impl FakeAgent {
         Self::start_with(reject_adds, MAX_RULES)
     }
 
-    /// `capacity` is the size of the capacity-limited table the fake enforces.
-    /// The real agent holds `MAX_RULES`; the tests that need a full table set
-    /// it small so the recovery path runs without filling the table first.
+    /// `capacity` is the size of the capacity-limited table the fake enforces,
+    /// per instance. The real agent holds `MAX_RULES`; the tests that need a
+    /// full table set it small so the recovery path runs without filling the
+    /// table first.
     fn start_with(reject_adds: usize, capacity: usize) -> Self {
+        Self::start_vrf(reject_adds, capacity, &[(DEFAULT_VRF, &[])])
+    }
+
+    /// A fake agent serving `instances` — `(name, route distinguishers that
+    /// map to it)` — with `default` always present so the SAFI-133 direction
+    /// has somewhere to install.
+    fn start_vrf(reject_adds: usize, capacity: usize, configured: &[(&str, &[&str])]) -> Self {
         let socket = socket_path();
         let listener = UnixListener::bind(&socket).expect("bind the fake agent");
         let requests: RequestLog = Arc::new(Mutex::new(Vec::new()));
-        let staged: Rules = Arc::new(Mutex::new(HashMap::new()));
-        let active: Rules = Arc::new(Mutex::new(HashMap::new()));
+        let mut instances: BTreeMap<String, Instance> = BTreeMap::new();
+        let mut rds: HashMap<String, String> = HashMap::new();
+        instances.insert(DEFAULT_VRF.to_owned(), Instance::default());
+        for (vrf, routes) in configured {
+            instances.insert((*vrf).to_owned(), Instance::default());
+            for rd in *routes {
+                rds.insert((*rd).to_owned(), (*vrf).to_owned());
+            }
+        }
+        let instances: Instances = Arc::new(Mutex::new(instances));
+        let rds: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(rds));
         let fail_commits = Arc::new(AtomicUsize::new(0));
         let staged_log: Arc<Mutex<Vec<Vec<RuleJson>>>> = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&requests);
-        let shared_staged = Arc::clone(&staged);
-        let shared_active = Arc::clone(&active);
+        let shared_instances = Arc::clone(&instances);
+        let shared_rds = Arc::clone(&rds);
         let shared_fail_commits = Arc::clone(&fail_commits);
         let shared_staged_log = Arc::clone(&staged_log);
         let server = tokio::spawn(async move {
-            let mut next_rule_id = 1u32;
             let mut adds = 0usize;
             while let Ok((stream, _)) = listener.accept().await {
                 let mut reader = BufReader::new(stream);
@@ -103,94 +173,67 @@ impl FakeAgent {
                 let request: Request =
                     serde_json::from_str(line.trim_end()).expect("a JSON request");
                 let response = match &request {
-                    Request::AddRule { rule, commit, .. } => {
+                    Request::AddRule { rule, vrf, commit } => {
                         adds += 1;
-                        let held = shared_staged
-                            .lock()
-                            .await
-                            .iter()
-                            .find(|(_, staged)| same_policy(staged, rule))
-                            .map(|(rule_id, _)| *rule_id);
-                        if adds <= reject_adds {
-                            Response::err("invalid_rule", "injected failure")
-                        } else if let Some(held) = held {
-                            // the real store refuses a rule it already holds
-                            // (staged, or published and not staged for removal)
-                            // and names the rule that holds it
-                            let mut response = Response::err(
-                                "invalid_rule",
-                                format!(
-                                    "the rule duplicates rule {held} (same family, components and actions)"
-                                ),
-                            );
-                            response.rule_id = Some(held);
-                            response
-                        } else if shared_staged.lock().await.len() >= capacity {
-                            Response::err("rule_table_full", "the rule table is full")
-                        } else {
-                            let rule_id = next_rule_id;
-                            next_rule_id += 1;
-                            shared_staged.lock().await.insert(rule_id, rule.clone());
-                            if *commit {
-                                publish(&shared_staged, &shared_active).await;
-                            }
-                            Response::ok_with_rule_id(rule_id)
-                        }
+                        answer_add(
+                            &shared_instances,
+                            &shared_rds,
+                            adds,
+                            reject_adds,
+                            capacity,
+                            rule,
+                            vrf.as_deref(),
+                            *commit,
+                        )
+                        .await
                     }
                     Request::DelRule {
-                        rule_id, commit, ..
+                        rule_id,
+                        vrf,
+                        rd,
+                        force,
+                        commit,
                     } => {
-                        if shared_staged.lock().await.remove(rule_id).is_none() {
-                            Response::err(
-                                "unknown_rule",
-                                format!("no staged rule with id {rule_id}"),
-                            )
-                        } else {
-                            if *commit {
-                                publish(&shared_staged, &shared_active).await;
-                            }
-                            Response {
-                                ok: true,
-                                ..Response::default()
-                            }
-                        }
+                        answer_del(
+                            &shared_instances,
+                            &shared_rds,
+                            *rule_id,
+                            vrf.as_deref(),
+                            rd.as_deref(),
+                            *force,
+                            *commit,
+                        )
+                        .await
                     }
-                    Request::Commit { .. } => {
-                        // the real store publishes or leaves the staging set
-                        // untouched; a refused commit must do the same
-                        if shared_fail_commits.load(Ordering::SeqCst) > 0 {
-                            shared_fail_commits.fetch_sub(1, Ordering::SeqCst);
-                            Response::err("commit_failed", "injected commit failure")
-                        } else {
-                            publish(&shared_staged, &shared_active).await;
-                            Response {
-                                ok: true,
-                                ..Response::default()
-                            }
-                        }
+                    Request::Commit { vrf, rd } => {
+                        answer_commit(
+                            &shared_instances,
+                            &shared_fail_commits,
+                            &shared_rds,
+                            vrf.as_deref(),
+                            rd.as_deref(),
+                        )
+                        .await
                     }
-                    Request::Dump { .. } => {
-                        let stored = shared_active.lock().await.clone();
-                        Response {
-                            ok: true,
-                            rules: Some(
-                                stored
-                                    .into_iter()
-                                    .map(|(rule_id, rule)| DumpedRule {
-                                        rule_id,
-                                        rule,
-                                        vrf: "default".to_owned(),
-                                    })
-                                    .collect(),
-                            ),
-                            active: Some(true),
-                            ..Response::default()
-                        }
+                    Request::Dump { vrf, rd, all } => {
+                        answer_dump(
+                            &shared_instances,
+                            &shared_rds,
+                            vrf.as_deref(),
+                            rd.as_deref(),
+                            *all,
+                        )
+                        .await
                     }
                     _ => Response::err("bad_request", "unexpected request"),
                 };
                 if !matches!(request, Request::Dump { .. }) {
-                    let snapshot = shared_staged.lock().await.values().cloned().collect();
+                    let snapshot = shared_instances
+                        .lock()
+                        .await
+                        .get(DEFAULT_VRF)
+                        .map(|instance| instance.staged.values().cloned().collect())
+                        .unwrap_or_default();
                     shared_staged_log.lock().await.push(snapshot);
                     log.lock().await.push(request);
                 }
@@ -206,8 +249,8 @@ impl FakeAgent {
         Self {
             socket,
             requests,
-            staged,
-            active,
+            instances,
+            rds,
             fail_commits,
             staged_log,
             server,
@@ -219,8 +262,12 @@ impl FakeAgent {
     }
 
     async fn clear_rules(&self) {
-        self.staged.lock().await.clear();
-        self.active.lock().await.clear();
+        for instance in self.instances.lock().await.values_mut() {
+            instance.staged.clear();
+            instance.staged_rds.clear();
+            instance.active.clear();
+            instance.active_rds.clear();
+        }
     }
 
     async fn requests(&self) -> Vec<Request> {
@@ -228,11 +275,55 @@ impl FakeAgent {
     }
 
     async fn published(&self) -> Vec<RuleJson> {
-        self.active.lock().await.values().cloned().collect()
+        self.published_in(DEFAULT_VRF).await
+    }
+
+    async fn published_in(&self, vrf: &str) -> Vec<RuleJson> {
+        self.instances
+            .lock()
+            .await
+            .get(vrf)
+            .map(|instance| instance.active.values().cloned().collect())
+            .unwrap_or_default()
     }
 
     async fn staged_snapshots(&self) -> Vec<Vec<RuleJson>> {
         std::mem::take(&mut *self.staged_log.lock().await)
+    }
+
+    /// Publish a rule into an instance the way another client would: straight
+    /// into `staged` and `active`, with the RD coverage the rule is framed
+    /// with.
+    async fn install_as_other_client(&self, vrf: &str, rule: &RuleJson) -> u32 {
+        let mut instances = self.instances.lock().await;
+        let instance = instances
+            .get_mut(vrf)
+            .expect("the fake agent serves that instance");
+        if instance.next_id == 0 {
+            instance.next_id = 1;
+        }
+        let rule_id = instance.next_id;
+        instance.next_id += 1;
+        instance.staged.insert(rule_id, rule.clone());
+        instance.active.insert(rule_id, rule.clone());
+        if let Some(rd) = rule_rd(rule) {
+            instance.staged_rds.insert(rule_id, vec![rd.clone()]);
+            instance.active_rds.insert(rule_id, vec![rd]);
+        }
+        rule_id
+    }
+
+    /// Move an RD to another instance, or drop it from the mapping.
+    async fn remap(&self, rd: &str, vrf: Option<&str>) {
+        let mut rds = self.rds.lock().await;
+        match vrf {
+            Some(vrf) => {
+                rds.insert(rd.to_owned(), vrf.to_owned());
+            }
+            None => {
+                rds.remove(rd);
+            }
+        }
     }
 
     fn fail_next_commit(&self) {
@@ -240,9 +331,245 @@ impl FakeAgent {
     }
 }
 
-async fn publish(staged: &Rules, active: &Rules) {
-    let published = staged.lock().await.clone();
-    *active.lock().await = published;
+/// The instance a request addresses: an explicit instance wins (a `del` after
+/// a remap names the instance the rule lives in), and only a request without
+/// one resolves its `rd` through the mapping.
+fn resolve(
+    rds: &HashMap<String, String>,
+    vrf: Option<&str>,
+    rd: Option<&str>,
+) -> Result<String, Box<Response>> {
+    if let Some(vrf) = vrf {
+        return Ok(vrf.to_owned());
+    }
+    match rd {
+        Some(rd) => rds.get(rd).cloned().ok_or_else(|| {
+            Box::new(Response::err(
+                "vpn_rd_unmapped",
+                format!("the VPN Flow Spec's route distinguisher {rd} is not mapped to a VRF"),
+            ))
+        }),
+        None => Ok(DEFAULT_VRF.to_owned()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn answer_add(
+    instances: &Instances,
+    rds: &Arc<Mutex<HashMap<String, String>>>,
+    adds: usize,
+    reject_adds: usize,
+    capacity: usize,
+    rule: &RuleJson,
+    vrf: Option<&str>,
+    commit: bool,
+) -> Response {
+    let rds = rds.lock().await.clone();
+    let target = match rule.safi() == SAFI_FLOW_SPEC_VPN {
+        // a SAFI-134 rule names its instance through its RD and must not carry
+        // `vrf`
+        true => match resolve(&rds, None, rule_rd(rule).as_deref()) {
+            Ok(target) => target,
+            Err(refusal) => return *refusal,
+        },
+        false => resolve(&rds, vrf, None).expect("an unscoped add resolves to default"),
+    };
+    let mut instances = instances.lock().await;
+    let Some(instance) = instances.get_mut(&target) else {
+        return Response::err("unknown_vrf", format!("no VRF instance named {target:?}"));
+    };
+    if adds <= reject_adds {
+        return Response::err("invalid_rule", "injected failure");
+    }
+    let rd = rule_rd(rule);
+    if let Some((held, covered)) = instance
+        .staged
+        .iter()
+        .find(|(_, staged)| same_policy(staged, rule))
+        .map(|(rule_id, _staged)| (*rule_id, instance.staged_rds.get(rule_id).cloned()))
+    {
+        // The real store binds a second RD into the rule that already states
+        // the policy, and refuses a policy it already holds.
+        let mut covered = covered.unwrap_or_default();
+        match &rd {
+            Some(rd) if !covered.contains(rd) => {
+                covered.push(rd.clone());
+                instance.staged_rds.insert(held, covered.clone());
+                instance.active_rds.insert(held, covered);
+                return Response::ok_with_rule_id(held).with_vrf(&target);
+            }
+            Some(_) | None => {
+                let mut response = Response::err(
+                    "invalid_rule",
+                    format!(
+                        "the rule duplicates rule {held} (same family, components and actions)"
+                    ),
+                );
+                response.rule_id = Some(held);
+                return response.with_vrf(&target);
+            }
+        }
+    }
+    if instance.staged.len() >= capacity {
+        return Response::err(
+            "rule_table_full",
+            format!("the rule table of {target} is full"),
+        )
+        .with_vrf(&target);
+    }
+    if instance.next_id == 0 {
+        instance.next_id = 1;
+    }
+    let rule_id = instance.next_id;
+    instance.next_id += 1;
+    instance.staged.insert(rule_id, rule.clone());
+    if let Some(rd) = rd {
+        instance.staged_rds.insert(rule_id, vec![rd]);
+    }
+    if commit {
+        instance.commit();
+    }
+    Response::ok_with_rule_id(rule_id).with_vrf(&target)
+}
+
+async fn answer_del(
+    instances: &Instances,
+    rds: &Arc<Mutex<HashMap<String, String>>>,
+    rule_id: u32,
+    vrf: Option<&str>,
+    rd: Option<&str>,
+    force: bool,
+    commit: bool,
+) -> Response {
+    let rds = rds.lock().await.clone();
+    let target = match resolve(&rds, vrf, rd) {
+        Ok(target) => target,
+        Err(refusal) => return *refusal,
+    };
+    let mut instances = instances.lock().await;
+    let Some(instance) = instances.get_mut(&target) else {
+        return Response::err("unknown_vrf", format!("no VRF instance named {target:?}"));
+    };
+    let Some(staged) = instance.staged.get(&rule_id) else {
+        return Response::err(
+            "unknown_rule",
+            format!("no staged rule with id {rule_id} in {target}"),
+        );
+    };
+    let _ = staged;
+    match rd {
+        Some(rd) => {
+            let covered = instance.staged_rds.get_mut(&rule_id);
+            let Some(covered) = covered else {
+                return Response::err("unknown_rule", format!("rule {rule_id} covers no RD"));
+            };
+            let Some(position) = covered.iter().position(|bound| bound == rd) else {
+                return Response::err(
+                    "unknown_rule",
+                    format!("rule {rule_id} does not cover route distinguisher {rd}"),
+                );
+            };
+            if covered.len() > 1 {
+                covered.remove(position);
+                if commit {
+                    instance.commit();
+                }
+                return Response {
+                    ok: true,
+                    ..Response::default()
+                }
+                .with_vrf(&target);
+            }
+        }
+        None => {
+            let covered = instance
+                .staged_rds
+                .get(&rule_id)
+                .map(|rds| rds.len())
+                .unwrap_or(0);
+            if covered > 1 && !force {
+                return Response::err(
+                    "rd_in_use",
+                    format!("rule {rule_id} still enforces {covered} route distinguishers"),
+                )
+                .with_vrf(&target);
+            }
+        }
+    }
+    instance.staged.remove(&rule_id);
+    instance.staged_rds.remove(&rule_id);
+    if commit {
+        instance.commit();
+    }
+    Response {
+        ok: true,
+        ..Response::default()
+    }
+    .with_vrf(&target)
+}
+
+async fn answer_commit(
+    instances: &Instances,
+    fail_commits: &AtomicUsize,
+    rds: &Arc<Mutex<HashMap<String, String>>>,
+    vrf: Option<&str>,
+    rd: Option<&str>,
+) -> Response {
+    let rds = rds.lock().await.clone();
+    let target = match resolve(&rds, vrf, rd) {
+        Ok(target) => target,
+        Err(refusal) => return *refusal,
+    };
+    let mut instances = instances.lock().await;
+    let Some(instance) = instances.get_mut(&target) else {
+        return Response::err("unknown_vrf", format!("no VRF instance named {target:?}"));
+    };
+    if fail_commits.load(Ordering::SeqCst) > 0 {
+        fail_commits.fetch_sub(1, Ordering::SeqCst);
+        return Response::err("commit_failed", "injected commit failure").with_vrf(&target);
+    }
+    instance.commit();
+    Response {
+        ok: true,
+        ..Response::default()
+    }
+    .with_vrf(&target)
+}
+
+async fn answer_dump(
+    instances: &Instances,
+    rds: &Arc<Mutex<HashMap<String, String>>>,
+    vrf: Option<&str>,
+    rd: Option<&str>,
+    all: bool,
+) -> Response {
+    let instances = instances.lock().await;
+    if all {
+        let mut rules = Vec::new();
+        for (name, instance) in instances.iter() {
+            rules.extend(instance.dump_rows(name));
+        }
+        return Response {
+            ok: true,
+            rules: Some(rules),
+            ..Response::default()
+        };
+    }
+    let rds = rds.lock().await.clone();
+    let target = match resolve(&rds, vrf, rd) {
+        Ok(target) => target,
+        Err(refusal) => return *refusal,
+    };
+    let Some(instance) = instances.get(&target) else {
+        return Response::err("unknown_vrf", format!("no VRF instance named {target:?}"));
+    };
+    Response {
+        ok: true,
+        rules: Some(instance.dump_rows(&target)),
+        vrf: Some(target),
+        active: Some(true),
+        ..Response::default()
+    }
 }
 
 impl Drop for FakeAgent {
@@ -336,18 +663,36 @@ fn committed_add_rule(rule: RuleJson) -> Request {
     }
 }
 
-/// The staged removal a batched reconcile sends; the cycle's `Commit`
-/// publishes it together with every staged add.
+/// The staged removal a batched SAFI-133 reconcile sends: it names the
+/// instance it removes from, and the cycle's commit publishes it together with
+/// every staged add.
 fn del_rule(rule_id: u32) -> Request {
     Request::DelRule {
         rule_id,
-        vrf: None,
+        vrf: Some(DEFAULT_VRF.to_owned()),
+        rd: None,
+        force: false,
         commit: false,
     }
 }
 
+/// The committed removal a SAFI-134 withdraw sends: the recorded instance and
+/// the RD that scopes the coverage, published on the spot.
+fn del_vpn_rule(rule_id: u32, vrf: &str, rd: &str) -> Request {
+    Request::DelRule {
+        rule_id,
+        vrf: Some(vrf.to_owned()),
+        rd: Some(rd.to_owned()),
+        force: false,
+        commit: true,
+    }
+}
+
 fn commit() -> Request {
-    Request::Commit { vrf: None }
+    Request::Commit {
+        vrf: Some(DEFAULT_VRF.to_owned()),
+        rd: None,
+    }
 }
 
 #[tokio::test]
@@ -824,7 +1169,10 @@ async fn a_crash_before_the_commit_is_repaired_on_the_next_poll() {
             .stage_add_rule(rule_of(&route))
             .await
             .expect("the agent stages the rule"),
-        AddOutcome::Installed(1),
+        AddOutcome::Installed {
+            rule_id: 1,
+            vrf: Some(DEFAULT_VRF.to_owned()),
+        },
         "the first adapter stages the rule and dies before its commit"
     );
     assert!(agent.published().await.is_empty());
@@ -1006,24 +1354,40 @@ fn vpn_rule_of(path: &api::Path) -> RuleJson {
         .rule
 }
 
+/// A SAFI-134 path for `rd` whose discard is replaced by a traffic rate: the
+/// action change that used to leave the old drop enforcing.
+fn vpn_route_with_rate(rd: u32, prefix: &str, rate: f32) -> api::Path {
+    vpn_path(
+        rd_as2(65000, rd),
+        vec![prefix_rule(1, prefix, 24, 0)],
+        extcom_attrs(vec![extcom(api::extended_community::Extcom::TrafficRate(
+            api::TrafficRateExtended { asn: 0, rate },
+        ))]),
+    )
+}
+
+/// A fake agent whose RD 65000:1 maps to `blue`, the S39 layout.
+fn vpn_agent(reject_adds: usize) -> FakeAgent {
+    FakeAgent::start_vrf(reject_adds, MAX_RULES, &[("blue", &["as2:65000:1"])])
+}
+
+async fn poll_vpn(reconciler: &mut Reconciler, agent: &FakeAgent, paths: &[api::Path]) {
+    let client = agent.client();
+    reconciler
+        .apply_safi(&client, paths, Family::Ipv4, convert::Safi::FlowSpecVpn)
+        .await;
+}
+
 // A SAFI-134 snapshot reaches the agent as an RD-framed rule with the safi
 // selector, and the install carries its commit: the mapped instance is one the
 // adapter's own default-scoped cycle commit cannot publish.
 #[tokio::test]
-async fn a_safi_134_snapshot_is_forwarded_with_its_safi() {
-    let agent = FakeAgent::start(0);
-    let client = agent.client();
+async fn a_safi_134_snapshot_is_forwarded_to_the_instance_its_rd_maps_to() {
+    let agent = vpn_agent(0);
     let mut reconciler = Reconciler::new(None);
     let route = vpn_route(1, "192.168.100.0");
 
-    reconciler
-        .apply_safi(
-            &client,
-            std::slice::from_ref(&route),
-            Family::Ipv4,
-            convert::Safi::FlowSpecVpn,
-        )
-        .await;
+    poll_vpn(&mut reconciler, &agent, std::slice::from_ref(&route)).await;
 
     let expected = vpn_rule_of(&route);
     assert_eq!(expected.safi, Some(SAFI_FLOW_SPEC_VPN));
@@ -1032,75 +1396,243 @@ async fn a_safi_134_snapshot_is_forwarded_with_its_safi() {
         vec![committed_add_rule(expected.clone())],
         "the RD-framed rule is forwarded with the safi selector and its own commit"
     );
-    assert_eq!(agent.published().await, vec![expected]);
+    assert_eq!(agent.published_in("blue").await, vec![expected]);
+    assert!(
+        agent.published().await.is_empty(),
+        "a mapped VPN rule must not widen into default"
+    );
+}
+
+// F1: the withdrawal of a VPN rule deletes the rule where it was installed,
+// and an unrelated rule that holds the same numeric id in `default` survives.
+#[tokio::test]
+async fn a_withdrawn_vpn_rule_is_deleted_from_its_own_instance_and_spares_default() {
+    let agent = vpn_agent(0);
+    let mut reconciler = Reconciler::new(None);
+    let route = vpn_route(1, "192.168.100.0");
+    let unrelated = rule_of(&other_route());
+    let default_id = agent.install_as_other_client(DEFAULT_VRF, &unrelated).await;
+    assert_eq!(default_id, 1, "default's counter also starts at 1");
+
+    poll_vpn(&mut reconciler, &agent, std::slice::from_ref(&route)).await;
+    let installed = vpn_rule_of(&route);
+    assert_eq!(agent.published_in("blue").await, vec![installed]);
+    agent.requests().await;
+
+    let mut withdrawn = route.clone();
+    withdrawn.is_withdraw = true;
+    poll_vpn(&mut reconciler, &agent, &[withdrawn]).await;
+
+    assert_eq!(
+        agent.requests().await,
+        vec![del_vpn_rule(1, "blue", "as2:65000:1")],
+        "the removal names the recorded instance and the identity's RD"
+    );
+    assert!(
+        agent.published_in("blue").await.is_empty(),
+        "the VPN rule is gone from the instance that enforced it"
+    );
+    assert_eq!(
+        agent.published().await,
+        vec![unrelated],
+        "an unrelated rule holding the same id in default must survive the withdrawal"
+    );
+}
+
+// F2: a changed action set on an existing VPN NLRI is a real replacement, so
+// the advertised policy is the one the data plane enforces.
+#[tokio::test]
+async fn a_changed_vpn_action_set_replaces_the_rule_in_its_instance() {
+    let agent = vpn_agent(0);
+    let mut reconciler = Reconciler::new(None);
+    let prefix = "192.168.100.0";
+
+    poll_vpn(
+        &mut reconciler,
+        &agent,
+        std::slice::from_ref(&vpn_route(1, prefix)),
+    )
+    .await;
+    agent.requests().await;
+
+    let replacement = vpn_route_with_rate(1, prefix, 1_000.0);
+    poll_vpn(&mut reconciler, &agent, std::slice::from_ref(&replacement)).await;
+
+    assert_eq!(
+        agent.requests().await,
+        vec![
+            committed_add_rule(vpn_rule_of(&replacement)),
+            del_vpn_rule(1, "blue", "as2:65000:1"),
+        ],
+        "the new rule commits before the old one is withdrawn, and both are scoped to blue"
+    );
+    let published = agent.published_in("blue").await;
+    assert_eq!(
+        published.len(),
+        1,
+        "the replayed action set is gone: {published:?}"
+    );
+    assert_eq!(published[0].actions, vpn_rule_of(&replacement).actions);
+    assert!(reconciler.unsatisfied.is_empty());
+}
+
+// F3 (remap): the RD moves to another instance, so the rule moves with it and
+// exactly one instance enforces it.
+#[tokio::test]
+async fn a_remapped_rd_withdraws_from_the_old_instance_before_installing_again() {
+    let agent = FakeAgent::start_vrf(0, MAX_RULES, &[("blue", &["as2:65000:1"]), ("green", &[])]);
+    let mut reconciler = Reconciler::new(None);
+    let route = vpn_route(1, "192.168.100.0");
+
+    poll_vpn(&mut reconciler, &agent, std::slice::from_ref(&route)).await;
+    assert_eq!(agent.published_in("blue").await.len(), 1);
+    agent.requests().await;
+
+    agent.remap("as2:65000:1", Some("green")).await;
+    poll_vpn(&mut reconciler, &agent, std::slice::from_ref(&route)).await;
+
+    assert_eq!(
+        agent.requests().await,
+        vec![
+            del_vpn_rule(1, "blue", "as2:65000:1"),
+            committed_add_rule(vpn_rule_of(&route)),
+        ],
+        "the old instance is emptied before the new one installs"
+    );
+    assert!(
+        agent.published_in("blue").await.is_empty(),
+        "the instance the RD left must stop enforcing the rule"
+    );
+    assert_eq!(
+        agent.published_in("green").await,
+        vec![vpn_rule_of(&route)],
+        "exactly one instance enforces it"
+    );
+    assert!(reconciler.unsatisfied.is_empty());
+}
+
+// F3 (removal): an RD that no longer maps withdraws through the instance that
+// enforced it, and the log and the reason say what actually happened.
+#[tokio::test]
+async fn an_unmapped_rd_withdraws_the_rule_and_names_the_instance_it_left() {
+    let agent = vpn_agent(0);
+    let mut reconciler = Reconciler::new(None);
+    let route = vpn_route(1, "192.168.100.0");
+
+    poll_vpn(&mut reconciler, &agent, std::slice::from_ref(&route)).await;
+    agent.requests().await;
+
+    agent.remap("as2:65000:1", None).await;
+    poll_vpn(&mut reconciler, &agent, std::slice::from_ref(&route)).await;
+
+    assert_eq!(
+        agent.requests().await,
+        vec![del_vpn_rule(1, "blue", "as2:65000:1")],
+        "the rule is withdrawn through the instance recorded when it was mapped"
+    );
+    assert!(
+        agent.published_in("blue").await.is_empty(),
+        "the old VRF must not go on enforcing a policy its RD no longer imports"
+    );
+    let reason = reconciler
+        .unsatisfied
+        .get(&vpn_rule_of(&route).nlri_hex.clone().expect("a hex"))
+        .expect("the RD is reported unenforced");
+    assert!(
+        reason.contains("blue") && reason.contains("withdrawn"),
+        "the reason names the instance it left: {reason}"
+    );
+}
+
+// F4: a restart must not leave a VPN rule the snapshot no longer advertises
+// enforcing, and it must not touch a rule the control plane installed.
+#[tokio::test]
+async fn the_startup_sweep_withdraws_unadvertised_vpn_rules_and_spares_safi_133() {
+    let agent = FakeAgent::start_vrf(
+        0,
+        MAX_RULES,
+        &[("blue", &["as2:65000:1"]), ("green", &["as2:65000:9"])],
+    );
+    let stale = vpn_rule_of(&vpn_route(9, "198.51.100.0"));
+    let ghost = agent.install_as_other_client("green", &stale).await;
+    let operator = rule_of(&other_route());
+    let operator_id = agent.install_as_other_client(DEFAULT_VRF, &operator).await;
+    let mut reconciler = Reconciler::new(None);
+    let advertised = vpn_route(1, "192.168.100.0");
+
+    poll_vpn(&mut reconciler, &agent, std::slice::from_ref(&advertised)).await;
+
+    assert_eq!(
+        agent.requests().await,
+        vec![
+            del_vpn_rule(ghost, "green", "as2:65000:9"),
+            committed_add_rule(vpn_rule_of(&advertised)),
+        ],
+        "the first poll sweeps the unadvertised VPN rule before it installs the snapshot"
+    );
+    assert!(agent.published_in("green").await.is_empty());
+    assert_eq!(
+        agent.published().await,
+        vec![operator],
+        "a SAFI-133 rule an operator installed at id {operator_id} stays"
+    );
 }
 
 // Two route distinguishers mapped to one VRF state one policy. The first
-// committed add publishes it; the agent answers the second with a duplicate
-// naming it, so the adapter binds the second identity to that rule instead of
-// reporting a failure or withdrawing a rule the first identity still needs.
+// committed add publishes it; the agent binds the second RD into that rule, so
+// the dump says the rule polices both and withdrawing one identity leaves the
+// other enforced.
 #[tokio::test]
 async fn a_second_rd_mapped_to_one_vrf_binds_to_the_published_rule() {
-    let agent = FakeAgent::start(0);
-    let client = agent.client();
+    let agent = FakeAgent::start_vrf(0, MAX_RULES, &[("blue", &["as2:65000:1", "as2:65000:2"])]);
     let mut reconciler = Reconciler::new(None);
     let first = vpn_route(1, "192.168.100.0");
     let second = vpn_route(2, "192.168.100.0");
 
-    // the first poll stages the first rule and is told the second duplicates
-    // it; the cycle's commit publishes it, so the next poll binds the second
-    reconciler
-        .apply_safi(
-            &client,
-            &[first.clone(), second.clone()],
-            Family::Ipv4,
-            convert::Safi::FlowSpecVpn,
-        )
-        .await;
-    reconciler
-        .apply_safi(
-            &client,
-            &[first.clone(), second.clone()],
-            Family::Ipv4,
-            convert::Safi::FlowSpecVpn,
-        )
-        .await;
+    // the first poll installs; the dump frames the rule with the first RD, so
+    // the second identity's frame is absorbed into the same rule
+    poll_vpn(&mut reconciler, &agent, &[first.clone(), second.clone()]).await;
+    poll_vpn(&mut reconciler, &agent, &[first.clone(), second.clone()]).await;
 
-    assert_eq!(agent.published().await.len(), 1, "one policy, not two");
+    assert_eq!(
+        agent.published_in("blue").await.len(),
+        1,
+        "one policy, not two"
+    );
     assert!(
         reconciler.unsatisfied.is_empty(),
         "both identities report the rule enforced: {:?}",
         reconciler.unsatisfied
     );
+    agent.requests().await;
 
     // the first identity leaves the snapshot: the rule it shares with the
-    // second must stay published
-    reconciler
-        .apply_safi(
-            &client,
-            std::slice::from_ref(&second),
-            Family::Ipv4,
-            convert::Safi::FlowSpecVpn,
-        )
-        .await;
-    assert!(
-        agent
-            .requests()
-            .await
-            .iter()
-            .all(|request| !matches!(request, Request::DelRule { .. })),
-        "the shared rule must not be withdrawn while one identity still states it"
+    // second must stay published, minus that RD's coverage
+    poll_vpn(&mut reconciler, &agent, std::slice::from_ref(&second)).await;
+    assert_eq!(
+        agent.requests().await,
+        vec![del_vpn_rule(1, "blue", "as2:65000:1")],
+        "the withdrawal drops only the leaving identity's RD"
     );
-    assert_eq!(agent.published().await.len(), 1);
+    let published = agent.published_in("blue").await;
+    assert_eq!(published.len(), 1, "the shared rule stays: {published:?}");
     assert!(reconciler.unsatisfied.is_empty());
+
+    // and when the second identity leaves too, the rule goes with it
+    agent.requests().await;
+    poll_vpn(&mut reconciler, &agent, &[]).await;
+    assert_eq!(
+        agent.requests().await,
+        vec![del_vpn_rule(1, "blue", "as2:65000:2")]
+    );
+    assert!(agent.published_in("blue").await.is_empty());
 }
 
 // An unmappable VPN path is reported under its own identity: two rules that
 // differ only in their route distinguisher must not share one key.
 #[tokio::test]
 async fn two_unconvertible_vpn_paths_keep_distinct_identities() {
-    let agent = FakeAgent::start(0);
-    let client = agent.client();
+    let agent = vpn_agent(0);
     let mut reconciler = Reconciler::new(None);
     // component type 14 makes both paths fail to convert; only the RD differs
     let first = vpn_path(
@@ -1114,14 +1646,7 @@ async fn two_unconvertible_vpn_paths_keep_distinct_identities() {
         Vec::new(),
     );
 
-    reconciler
-        .apply_safi(
-            &client,
-            &[first, second],
-            Family::Ipv4,
-            convert::Safi::FlowSpecVpn,
-        )
-        .await;
+    poll_vpn(&mut reconciler, &agent, &[first, second]).await;
 
     assert_eq!(
         reconciler.unsatisfied.len(),

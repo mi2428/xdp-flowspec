@@ -69,7 +69,7 @@ add_rule() {
         printf '%s\n' "$out" >&2
         return 1
     }
-    printf '%s\n' "$out" | sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p'
+    printf '%s\n' "$out" | sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p'
 }
 
 rule_stat() {

@@ -163,7 +163,7 @@ fn add_nlri_sends_the_family_and_actions() {
         "--commit",
     ]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    assert_eq!(stdout(&output), "rule 7 added\n");
+    assert_eq!(stdout(&output), "rule 7 added in default\n");
     assert_eq!(
         agent.finish(),
         vec![

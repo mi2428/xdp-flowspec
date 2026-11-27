@@ -142,6 +142,7 @@ async fn poll_loop(
                 .map(|vrf| {
                     let request = Request::Stats {
                         vrf: Some(vrf.clone()),
+                        all: false,
                     };
                     (vrf, client::send(&socket, &request))
                 })

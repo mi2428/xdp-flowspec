@@ -121,9 +121,11 @@ fn a_serialized_list_path_response_decodes_into_a_rule_the_agent_accepts() {
         nlri_hex,
         actions,
         rule,
+        rd,
     } = rule_from_path(&destination.paths[0], Family::Ipv4).expect("the path converts");
 
     assert_eq!(nlri_hex, EXPECTED_NLRI_HEX);
+    assert_eq!(rd, None, "a SAFI-133 path carries no route distinguisher");
     assert_eq!(rule.nlri_hex.as_deref(), Some(EXPECTED_NLRI_HEX));
     assert_eq!(rule.family.as_deref(), Some("ipv4"));
     assert_eq!(

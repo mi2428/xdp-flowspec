@@ -22,7 +22,7 @@
 //! reused, so a fresh id (or one that left and re-entered the set) starts
 //! from zero while every carried-over rule keeps its rows.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
@@ -36,7 +36,7 @@ use flowspec_common::fib::{
     FsRuleEntry, StatsKind, ACTION_REDIRECT, CONTAIN_ROW_CANDIDATES, CONTAIN_ROW_CAPPED,
     CONTAIN_ROW_FALLBACKS, CONTAIN_STATS_ROWS, MAP_REDIR, MAX_ACTIONS, MAX_RULES,
 };
-use flowspec_common::proto::{ContainStatsJson, DumpedRule, RuleStatsJson};
+use flowspec_common::proto::{rd_text, ContainStatsJson, DumpedRule, RuleStatsJson};
 use flowspec_common::wire::{Rd, MAX_COMPONENTS};
 
 #[cfg(test)]
@@ -175,6 +175,11 @@ pub(crate) enum StoreError {
     TableFull,
     IdExhausted,
     UnknownRule(u32),
+    /// The rule still enforces these route distinguishers, which the VRF table
+    /// maps to this instance: deleting it would take down a policy the
+    /// operator's table still imports, so the caller has to say which RD it
+    /// means or pass `force`.
+    RdInUse(Vec<Rd>),
     Backend(anyhow::Error),
 }
 
@@ -185,6 +190,7 @@ impl StoreError {
             Self::TableFull => "rule_table_full",
             Self::IdExhausted => "rule_id_exhausted",
             Self::UnknownRule(_) => "unknown_rule",
+            Self::RdInUse(_) => "rd_in_use",
             Self::Backend(_) => "commit_failed",
         }
     }
@@ -201,6 +207,14 @@ impl fmt::Display for StoreError {
             Self::TableFull => write!(formatter, "the rule table already holds {MAX_RULES} rules"),
             Self::IdExhausted => formatter.write_str("the rule id space is exhausted"),
             Self::UnknownRule(rule_id) => write!(formatter, "no staged rule with id {rule_id}"),
+            Self::RdInUse(rds) => write!(
+                formatter,
+                "the rule still enforces route distinguisher(s) {}, which the VRF table still maps: delete one RD at a time, or pass force to drop them all",
+                rds.iter()
+                    .map(|rd| rd.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
             Self::Backend(err) => write!(formatter, "{err}"),
         }
     }
@@ -255,14 +269,27 @@ pub(crate) struct StatsSnapshot {
     pub(crate) contain: ContainStatsJson,
 }
 
+/// What a commit published: the rule count and the ids it had to leave
+/// unpublished (a pending redirect with no table entry). The caller turns the
+/// ids into the reply's `skipped` list so a client can tell a published add
+/// from one that is only staged.
+#[derive(Debug)]
+pub(crate) struct CommitOutcome {
+    pub(crate) published: usize,
+    pub(crate) skipped: Vec<u32>,
+}
+
 #[derive(Clone, Debug)]
 struct StagedRule {
     id: u32,
     entry: FsRuleEntry,
-    /// The route distinguisher a SAFI-134 rule was framed with. It stays in
-    /// userspace: it decides nothing on the data plane (the instance already
-    /// scopes the rule) and the entry never carries it.
-    rd: Option<Rd>,
+    /// The route distinguishers a SAFI-134 rule enforces, in binding order.
+    /// They stay in userspace: they decide nothing on the data plane (the
+    /// instance already scopes the rule) and the entry never carries them.
+    /// Two RDs mapped to one instance and stating the same policy are one
+    /// rule, so this is a set: a dump prints all of them and a del naming one
+    /// drops only that RD's coverage.
+    rds: Vec<Rd>,
     /// Explicit (REDIR id, ifindex) resolutions from the JSON API.
     redirects: Vec<(u32, u32)>,
     /// Redirect ids without an explicit ifindex; each resolves through the
@@ -297,6 +324,11 @@ enum StagedUndo {
     },
     /// `flush` emptied a set of these rules.
     Flushed { rules: Vec<StagedRule> },
+    /// `stage` bound a route distinguisher to a rule that already stated the
+    /// policy.
+    RdBound { id: u32, rd: Rd },
+    /// `drop_rd` removed a route distinguisher from a shared rule's coverage.
+    RdDropped { id: u32, rd: Rd, index: usize },
 }
 
 pub(crate) struct RuleStore<B: FibBackend, C: Clock> {
@@ -417,7 +449,7 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
             adopted.push(StagedRule {
                 id: next_id,
                 entry: *entry,
-                rd: None,
+                rds: Vec::new(),
                 redirects: resolved,
                 pending_redirects: Vec::new(),
             });
@@ -470,12 +502,29 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
     pub(crate) fn stage(&mut self, prepared: PreparedRule) -> Result<u32, StoreError> {
         // An exact duplicate of a rule that is staged, or still published and
         // not staged for removal, can never match traffic the original does
-        // not match: it would only burn one of the MAX_RULES slots.
+        // not match: it would only burn one of the MAX_RULES slots. The one
+        // exception is a second route distinguisher: the policy is already
+        // enforced in this instance, and binding the RD records that the same
+        // rule polices both VPNs (so a dump shows both and a del can name
+        // one).
         if let Some(duplicate) = self.duplicate_of(
             &prepared.entry,
             &prepared.redirects,
             &prepared.pending_redirects,
         ) {
+            if let Some(rd) = prepared.rd {
+                if let Some(position) = self
+                    .staged
+                    .iter()
+                    .position(|rule| rule.id == duplicate && !rule.rds.contains(&rd))
+                {
+                    if !self.staged[position].rds.is_empty() {
+                        self.staged[position].rds.push(rd);
+                        self.undo.push(StagedUndo::RdBound { id: duplicate, rd });
+                        return Ok(duplicate);
+                    }
+                }
+            }
             return Err(StoreError::Duplicate(duplicate));
         }
         if self.staged.len() >= MAX_RULES {
@@ -486,7 +535,7 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
         self.staged.push(StagedRule {
             id,
             entry: prepared.entry,
-            rd: prepared.rd,
+            rds: prepared.rd.into_iter().collect(),
             redirects: prepared.redirects,
             pending_redirects: prepared.pending_redirects,
         });
@@ -502,6 +551,48 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
             .ok_or(StoreError::UnknownRule(rule_id))?;
         let rule = Box::new(self.staged.remove(position));
         self.undo.push(StagedUndo::Removed { position, rule });
+        Ok(())
+    }
+
+    /// The route distinguishers this rule enforces (None: no staged rule with
+    /// that id).
+    pub(crate) fn rule_rds(&self, rule_id: u32) -> Option<Vec<Rd>> {
+        self.staged
+            .iter()
+            .find(|rule| rule.id == rule_id)
+            .map(|rule| rule.rds.clone())
+    }
+
+    /// Whether the staged set holds `rule_id`. The server resolves an unscoped
+    /// `del` against it: rule ids are instance-local, so the id alone does not
+    /// name one instance's rule.
+    pub(crate) fn holds(&self, rule_id: u32) -> bool {
+        self.staged.iter().any(|rule| rule.id == rule_id)
+    }
+
+    /// Drop one route distinguisher from a rule that enforces several, so the
+    /// policy stays live for the RDs that still need it. Dropping the last RD
+    /// deletes the rule.
+    pub(crate) fn drop_rd(&mut self, rule_id: u32, rd: Rd) -> Result<(), StoreError> {
+        let position = self
+            .staged
+            .iter()
+            .position(|rule| rule.id == rule_id)
+            .ok_or(StoreError::UnknownRule(rule_id))?;
+        let index = self.staged[position]
+            .rds
+            .iter()
+            .position(|bound| *bound == rd)
+            .ok_or(StoreError::UnknownRule(rule_id))?;
+        if self.staged[position].rds.len() == 1 {
+            return self.del_rule(rule_id);
+        }
+        self.staged[position].rds.remove(index);
+        self.undo.push(StagedUndo::RdDropped {
+            id: rule_id,
+            rd,
+            index,
+        });
         Ok(())
     }
 
@@ -555,10 +646,23 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
                 debug_assert!(self.staged.is_empty());
                 self.staged = rules;
             }
+            StagedUndo::RdDropped { id, rd, index } => {
+                if let Some(rule) = self.staged.iter_mut().find(|rule| rule.id == id) {
+                    // restore the coverage order too: the first RD frames the
+                    // dumped NLRI, so a reordered rollback would re-frame a
+                    // published rule
+                    rule.rds.insert(index.min(rule.rds.len()), rd);
+                }
+            }
+            StagedUndo::RdBound { id, rd } => {
+                if let Some(rule) = self.staged.iter_mut().find(|rule| rule.id == id) {
+                    rule.rds.retain(|bound| *bound != rd);
+                }
+            }
         }
     }
 
-    pub(crate) async fn commit(&mut self) -> Result<usize, StoreError> {
+    pub(crate) async fn commit(&mut self) -> Result<CommitOutcome, StoreError> {
         self.refresh_redirect_table();
         self.wait_out_grace().await?;
 
@@ -574,6 +678,7 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
         };
 
         let mut published: Vec<StagedRule> = Vec::with_capacity(self.staged.len());
+        let mut skipped: Vec<u32> = Vec::new();
         for rule in &self.staged {
             let mut redirects = rule.redirects.clone();
             let mut missing = None;
@@ -598,12 +703,13 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
                     redirect_id = redir_id,
                     "skipping a staged rule: its redirect has no explicit ifindex and no route-target table entry"
                 );
+                skipped.push(rule.id);
                 continue;
             }
             published.push(StagedRule {
                 id: rule.id,
                 entry: rule.entry,
-                rd: rule.rd,
+                rds: rule.rds.clone(),
                 redirects,
                 pending_redirects: Vec::new(),
             });
@@ -736,7 +842,10 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
             resets = fresh_slots.len(),
             "commit: published the staged rule set"
         );
-        Ok(entries.len())
+        Ok(CommitOutcome {
+            published: entries.len(),
+            skipped,
+        })
     }
 
     /// Re-read the operator's route-target table. A file that fails to parse
@@ -790,18 +899,21 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
     }
 
     pub(crate) fn dump(&self) -> (Vec<DumpedRule>, bool) {
-        let rules = self
-            .active
-            .iter()
-            .map(|rule| DumpedRule {
-                rule_id: rule.id,
-                rule: rule_json(&rule.entry, &rule.redirects, rule.rd),
-                // the store has no name of its own; the server fills it with
-                // the instance the dump was scoped to
-                vrf: flowspec_common::vrf::DEFAULT_VRF.to_owned(),
-            })
-            .collect();
+        let rules = self.active.iter().map(dumped_rule).collect();
         (rules, self.committed)
+    }
+
+    /// The staged rules the published set does not hold yet: an add that was
+    /// never committed, or one a commit left unpublished because its redirect
+    /// does not resolve. `commit` is still the only writer of the data plane,
+    /// so this is a view, never a second published set.
+    pub(crate) fn pending(&self) -> Vec<DumpedRule> {
+        let active: HashSet<u32> = self.active.iter().map(|rule| rule.id).collect();
+        self.staged
+            .iter()
+            .filter(|rule| !active.contains(&rule.id))
+            .map(dumped_rule)
+            .collect()
     }
 
     pub(crate) fn stats(&mut self) -> Result<StatsSnapshot, StoreError> {
@@ -966,6 +1078,20 @@ fn rule_stats(
         sampled,
         dropped,
         marked,
+        vrf: String::new(),
+    }
+}
+
+/// One store rule in the dump shape. The store has no name of its own, so the
+/// server fills `vrf` with the instance the dump was scoped to; the RD
+/// coverage travels with the rule because it is the rule's own bookkeeping, in
+/// the protocol's canonical text so a client can send it back verbatim.
+fn dumped_rule(rule: &StagedRule) -> DumpedRule {
+    DumpedRule {
+        rule_id: rule.id,
+        rule: rule_json(&rule.entry, &rule.redirects, &rule.rds),
+        vrf: flowspec_common::vrf::DEFAULT_VRF.to_owned(),
+        rds: rule.rds.iter().map(rd_text).collect(),
     }
 }
 

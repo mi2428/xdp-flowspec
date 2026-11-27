@@ -60,10 +60,20 @@ pub enum Command {
         #[arg(long)]
         commit: bool,
     },
-    /// Delete a rule by id; takes effect on the data plane right away.
+    /// Delete a rule by id; takes effect on the data plane right away. An id
+    /// two instances answer to is refused: name `--vrf` or `--rd` instead of
+    /// letting the agent guess.
     Del {
         #[arg(value_name = "RULE_ID")]
         rule_id: u32,
+        /// Route distinguisher whose coverage to remove (a rule may enforce
+        /// several); the agent resolves it to its instance.
+        #[arg(long, value_name = "RD", conflicts_with = "force")]
+        rd: Option<String>,
+        /// Delete the rule even though it covers route distinguishers the VRF
+        /// table still maps.
+        #[arg(long)]
+        force: bool,
         /// Stage the removal and leave publishing to a later commit.
         #[arg(long)]
         stage: bool,
@@ -75,11 +85,27 @@ pub enum Command {
         stage: bool,
     },
     /// Commit pending rules to the data plane.
-    Commit,
-    /// Print every rule in the agent's store.
-    Dump,
+    Commit {
+        /// Route distinguisher whose instance to publish.
+        #[arg(long, value_name = "RD")]
+        rd: Option<String>,
+    },
+    /// Print every rule in the agent's store, with the rules still staged.
+    Dump {
+        /// Print every instance the agent serves.
+        #[arg(long, conflicts_with = "rd")]
+        all: bool,
+        /// Route distinguisher whose instance to read.
+        #[arg(long, value_name = "RD")]
+        rd: Option<String>,
+    },
     /// Print per-rule and global match counters.
-    Stats,
+    Stats {
+        /// Print every instance the agent serves (the table gains a vrf
+        /// column).
+        #[arg(long)]
+        all: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -100,6 +126,26 @@ impl Family {
 impl Args {
     pub fn request(&self) -> Result<Request> {
         let vrf = self.vrf.clone();
+        // `--vrf` names an instance directly; `--rd` and `--all` are the two
+        // other ways to name one, and combining them asks for two answers.
+        let rd = match &self.command {
+            Command::Del { rd, .. } | Command::Commit { rd } | Command::Dump { rd, .. } => {
+                rd.clone()
+            }
+            Command::Add { .. }
+            | Command::AddNlri { .. }
+            | Command::Flush { .. }
+            | Command::Stats { .. } => None,
+        };
+        let all = matches!(
+            self.command,
+            Command::Dump { all: true, .. } | Command::Stats { all: true, .. }
+        );
+        if vrf.is_some() && (rd.is_some() || all) {
+            anyhow::bail!(
+                "--vrf names the instance directly; drop it and use --rd or --all instead"
+            );
+        }
         match &self.command {
             Command::Add {
                 match_components,
@@ -137,18 +183,25 @@ impl Args {
                 vrf,
                 commit: *commit,
             }),
-            Command::Del { rule_id, stage } => Ok(Request::DelRule {
+            Command::Del {
+                rule_id,
+                force,
+                stage,
+                ..
+            } => Ok(Request::DelRule {
                 rule_id: *rule_id,
                 vrf,
+                rd,
+                force: *force,
                 commit: !*stage,
             }),
             Command::Flush { stage } => Ok(Request::Flush {
                 vrf,
                 commit: !*stage,
             }),
-            Command::Commit => Ok(Request::Commit { vrf }),
-            Command::Dump => Ok(Request::Dump { vrf }),
-            Command::Stats => Ok(Request::Stats { vrf }),
+            Command::Commit { .. } => Ok(Request::Commit { vrf, rd }),
+            Command::Dump { all, .. } => Ok(Request::Dump { vrf, rd, all: *all }),
+            Command::Stats { all } => Ok(Request::Stats { vrf, all: *all }),
         }
     }
 }
@@ -371,5 +424,53 @@ mod tests {
     fn del_rejects_a_non_numeric_rule_id() {
         let err = Args::try_parse_from(["flowspecctl", "del", "seven"]).unwrap_err();
         assert!(err.to_string().contains("invalid value"), "{err}");
+    }
+
+    #[test]
+    fn the_instance_selectors_reach_the_request() {
+        for (argv, want) in [
+            (
+                vec!["del", "5", "--rd", "65000:1"],
+                r#"{"op":"del_rule","rule_id":5,"rd":"65000:1","commit":true}"#,
+            ),
+            (
+                vec!["--vrf", "blue", "del", "5", "--force"],
+                r#"{"op":"del_rule","rule_id":5,"vrf":"blue","force":true,"commit":true}"#,
+            ),
+            (
+                vec!["commit", "--rd", "192.0.2.1:7"],
+                r#"{"op":"commit","rd":"192.0.2.1:7"}"#,
+            ),
+            (
+                vec!["dump", "--rd", "as4:65000:1"],
+                r#"{"op":"dump","rd":"as4:65000:1"}"#,
+            ),
+            (vec!["dump", "--all"], r#"{"op":"dump","all":true}"#),
+            (vec!["stats", "--all"], r#"{"op":"stats","all":true}"#),
+        ] {
+            assert_eq!(request_json(&argv), want, "{argv:?}");
+        }
+    }
+
+    // `--all` and an instance selector are contradictory, and `--rd` already
+    // names the coverage a delete may drop.
+    #[test]
+    fn contradictory_instance_selectors_are_refused() {
+        for argv in [
+            vec!["--vrf", "blue", "dump", "--all"],
+            vec!["--vrf", "blue", "dump", "--rd", "65000:1"],
+            vec!["--vrf", "blue", "commit", "--rd", "65000:1"],
+            vec!["--vrf", "blue", "stats", "--all"],
+            vec!["--vrf", "blue", "del", "5", "--rd", "65000:1"],
+            vec!["del", "5", "--rd", "65000:1", "--force"],
+            vec!["dump", "--all", "--rd", "65000:1"],
+        ] {
+            let mut full = vec!["flowspecctl"];
+            full.extend_from_slice(&argv);
+            let refused = Args::try_parse_from(&full)
+                .map(|args| args.request())
+                .map_or(true, |request| request.is_err());
+            assert!(refused, "{argv:?} must be refused");
+        }
     }
 }

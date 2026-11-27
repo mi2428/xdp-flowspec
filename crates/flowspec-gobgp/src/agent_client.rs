@@ -6,12 +6,14 @@ use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
 use flowspec_common::proto::{DumpedRule, Request, Response, RuleJson};
+use flowspec_common::vrf::DEFAULT_VRF;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
 const UNKNOWN_RULE: &str = "unknown_rule";
 const RULE_TABLE_FULL: &str = "rule_table_full";
 const INVALID_RULE: &str = "invalid_rule";
+const VPN_RD_UNMAPPED: &str = "vpn_rd_unmapped";
 /// The agent answers a rule it already holds with `invalid_rule`, the code a
 /// malformed rule also gets; this message fragment is the only discriminator.
 const DUPLICATE_MESSAGE: &str = "duplicates rule";
@@ -19,13 +21,29 @@ const DUPLICATE_MESSAGE: &str = "duplicates rule";
 /// Result of an add whose caller can recover: a replacement frees a slot a
 /// full table refused, and a rule the agent already holds as staged only needs
 /// to be published.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AddOutcome {
-    Installed(u32),
+    /// The agent staged (and, for a committed add, published) the rule in the
+    /// named instance. `vrf` is the instance the agent resolved — the reply's
+    /// own field, absent only on a 0.6.0 agent that never named one.
+    Installed {
+        rule_id: u32,
+        vrf: Option<String>,
+    },
     TableFull,
     /// The agent already holds the policy this rule states. The carried id is
     /// the rule that holds it, or 0 when the agent named none (a 0.5.0 agent).
     Duplicate(u32),
+}
+
+/// What a per-RD dump resolved to.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RdState {
+    /// The RD maps to this instance, which publishes these rules.
+    Mapped { vrf: String, rules: Vec<DumpedRule> },
+    /// The RD is not mapped to a VRF: the agent refuses every rule carrying
+    /// it, so a rule this client installed earlier must be withdrawn.
+    Unmapped,
 }
 
 pub struct AgentClient {
@@ -64,7 +82,7 @@ impl AgentClient {
 
     pub async fn add_rule(&self, rule: RuleJson) -> Result<u32> {
         match self.add(rule, true).await? {
-            AddOutcome::Installed(rule_id) => Ok(rule_id),
+            AddOutcome::Installed { rule_id, .. } => Ok(rule_id),
             AddOutcome::TableFull => {
                 bail!("the agent rejected the rule: {RULE_TABLE_FULL} (the rule table is full)")
             }
@@ -91,14 +109,21 @@ impl AgentClient {
         self.add(rule, true).await
     }
 
-    /// Publish every staged change — this client's and any other control
-    /// client's, because the agent holds one staging set per VRF.
-    pub async fn commit(&self) -> Result<()> {
-        let response = self.request(&Request::Commit { vrf: None }).await?;
+    /// Publish the staged set of `vrf`. The instance is named explicitly: the
+    /// agent holds one staging set per instance, so a commit that names none
+    /// publishes `default`'s and nothing else (which is one way a VPN rule used
+    /// to be installed without its own commit ever landing).
+    pub async fn commit_in(&self, vrf: &str) -> Result<()> {
+        let response = self
+            .request(&Request::Commit {
+                vrf: Some(vrf.to_owned()),
+                rd: None,
+            })
+            .await?;
         if response.ok {
             return Ok(());
         }
-        bail!("the agent refused to commit: {}", describe(&response))
+        bail!("the agent refused to commit {vrf}: {}", describe(&response))
     }
 
     async fn add(&self, rule: RuleJson, commit: bool) -> Result<AddOutcome> {
@@ -113,7 +138,10 @@ impl AgentClient {
             let rule_id = response
                 .rule_id
                 .context("the agent accepted the rule without returning a rule id")?;
-            return Ok(AddOutcome::Installed(rule_id));
+            return Ok(AddOutcome::Installed {
+                rule_id,
+                vrf: response.vrf,
+            });
         }
         if response.error.as_deref() == Some(RULE_TABLE_FULL) {
             return Ok(AddOutcome::TableFull);
@@ -129,14 +157,25 @@ impl AgentClient {
         bail!("the agent rejected the rule: {}", describe(&response))
     }
 
-    /// Deleting a rule the agent no longer holds is a withdrawal all the same,
-    /// so an `unknown_rule` rejection is reported as success. With `commit`
-    /// the removal is published to the data plane right away.
-    pub async fn del_rule(&self, rule_id: u32, commit: bool) -> Result<()> {
+    /// Delete a rule from the instance it lives in. `rd` addresses the
+    /// coverage when the rule enforces several RDs (one rule, several VPNs):
+    /// naming it drops that RD's enforcement and leaves the rest. Deleting a
+    /// rule the agent no longer holds is a withdrawal all the same, so an
+    /// `unknown_rule` rejection is reported as success. With `commit` the
+    /// removal is published to the data plane right away.
+    pub async fn del_rule_in(
+        &self,
+        vrf: &str,
+        rule_id: u32,
+        rd: Option<&str>,
+        commit: bool,
+    ) -> Result<()> {
         let response = self
             .request(&Request::DelRule {
                 rule_id,
-                vrf: None,
+                vrf: Some(vrf.to_owned()),
+                rd: rd.map(str::to_owned),
+                force: false,
                 commit,
             })
             .await?;
@@ -144,17 +183,75 @@ impl AgentClient {
             return Ok(());
         }
         bail!(
-            "the agent refused to delete rule {rule_id}: {}",
+            "the agent refused to delete rule {rule_id} in {vrf}: {}",
             describe(&response)
         )
     }
 
-    /// The rules the agent currently serves, for reconciliation against the
-    /// agent's real state instead of the adapter's send history.
+    /// The rules the `default` instance currently serves, for reconciling a
+    /// SAFI-133 snapshot against the agent's real state instead of the
+    /// adapter's send history.
     pub async fn dump(&self) -> Result<Vec<DumpedRule>> {
-        let response = self.request(&Request::Dump { vrf: None }).await?;
+        let response = self
+            .request(&Request::Dump {
+                vrf: Some(DEFAULT_VRF.to_owned()),
+                rd: None,
+                all: false,
+            })
+            .await?;
         if !response.ok {
             bail!("the agent refused to dump: {}", describe(&response));
+        }
+        response
+            .rules
+            .ok_or_else(|| anyhow::anyhow!("the dump response carries no rules"))
+    }
+
+    /// The rules the instance an RD maps to currently serves, plus the instance
+    /// name, which is what a VPN rule's later del and commit have to be scoped
+    /// to. An unmapped RD is a state, not a failure: the adapter has to
+    /// withdraw whatever it installed through the old mapping.
+    pub async fn dump_rd(&self, rd: &str) -> Result<RdState> {
+        let response = self
+            .request(&Request::Dump {
+                vrf: None,
+                rd: Some(rd.to_owned()),
+                all: false,
+            })
+            .await?;
+        if response.error.as_deref() == Some(VPN_RD_UNMAPPED) {
+            return Ok(RdState::Unmapped);
+        }
+        if !response.ok {
+            bail!(
+                "the agent refused to dump route distinguisher {rd}: {}",
+                describe(&response)
+            );
+        }
+        let vrf = response.vrf.context(
+            "the agent answered an rd-scoped dump without naming the instance it resolved",
+        )?;
+        let rules = response
+            .rules
+            .ok_or_else(|| anyhow::anyhow!("the dump response carries no rules"))?;
+        Ok(RdState::Mapped { vrf, rules })
+    }
+
+    /// Every rule of every instance, for the startup sweep that has to find
+    /// VPN rules a previous process installed.
+    pub async fn dump_all(&self) -> Result<Vec<DumpedRule>> {
+        let response = self
+            .request(&Request::Dump {
+                vrf: None,
+                rd: None,
+                all: true,
+            })
+            .await?;
+        if !response.ok {
+            bail!(
+                "the agent refused the all-instances dump: {}",
+                describe(&response)
+            );
         }
         response
             .rules
@@ -235,7 +332,13 @@ mod tests {
 
         let request = server.await.expect("the server task completes");
         std::fs::remove_file(&path).ok();
-        assert_eq!(outcome, AddOutcome::Installed(4));
+        assert_eq!(
+            outcome,
+            AddOutcome::Installed {
+                rule_id: 4,
+                vrf: None
+            }
+        );
         let request: Request = serde_json::from_str(request.trim_end()).expect("a JSON request");
         assert_eq!(
             request,
@@ -253,14 +356,21 @@ mod tests {
         let server = serve_once(&path, "{\"ok\":true}\n");
 
         AgentClient::new(&path)
-            .commit()
+            .commit_in("blue")
             .await
             .expect("the agent publishes the staged set");
 
         let request = server.await.expect("the server task completes");
         std::fs::remove_file(&path).ok();
         let request: Request = serde_json::from_str(request.trim_end()).expect("a JSON request");
-        assert_eq!(request, Request::Commit { vrf: None });
+        assert_eq!(
+            request,
+            Request::Commit {
+                vrf: Some("blue".to_owned()),
+                rd: None,
+            },
+            "a commit names the instance whose staging set it publishes"
+        );
     }
 
     #[tokio::test]
@@ -272,7 +382,7 @@ mod tests {
         );
 
         let err = AgentClient::new(&path)
-            .commit()
+            .commit_in("default")
             .await
             .expect_err("a refused commit is an error");
 
@@ -310,6 +420,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_installed_add_carries_the_instance_the_agent_resolved() {
+        let path = socket_path();
+        let server = serve_once(&path, "{\"ok\":true,\"rule_id\":3,\"vrf\":\"blue\"}\n");
+
+        let outcome = AgentClient::new(&path)
+            .committed_add_rule(rule())
+            .await
+            .expect("the agent accepts the rule");
+
+        server.await.expect("the server task completes");
+        std::fs::remove_file(&path).ok();
+        assert_eq!(
+            outcome,
+            AddOutcome::Installed {
+                rule_id: 3,
+                vrf: Some("blue".to_owned())
+            }
+        );
+    }
+
+    #[tokio::test]
     async fn del_rule_treats_an_unknown_rule_as_withdrawn() {
         let path = socket_path();
         let server = serve_once(
@@ -318,7 +449,7 @@ mod tests {
         );
 
         AgentClient::new(&path)
-            .del_rule(9, true)
+            .del_rule_in("blue", 9, Some("65000:1"), true)
             .await
             .expect("an absent rule counts as withdrawn");
 
@@ -329,8 +460,95 @@ mod tests {
             request,
             Request::DelRule {
                 rule_id: 9,
-                vrf: None,
+                vrf: Some("blue".to_owned()),
+                rd: Some("65000:1".to_owned()),
+                force: false,
                 commit: true,
+            },
+            "the removal is scoped to the recorded instance and RD coverage"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_del_is_an_error_unless_the_rule_is_already_gone() {
+        let path = socket_path();
+        let server = serve_once(
+            &path,
+            "{\"ok\":false,\"error\":\"rd_in_use\",\"message\":\"the rule still enforces route distinguisher(s) 65000:2\"}\n",
+        );
+        let err = AgentClient::new(&path)
+            .del_rule_in("blue", 9, None, true)
+            .await
+            .expect_err("an rd_in_use refusal must not read as a withdrawal");
+        server.await.expect("the server task completes");
+        std::fs::remove_file(&path).ok();
+        assert!(err.to_string().contains("rd_in_use"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn an_rd_scoped_dump_names_the_instance_and_reports_an_unmapped_rd() {
+        let path = socket_path();
+        let server = serve_once(
+            &path,
+            "{\"ok\":true,\"vrf\":\"blue\",\"rules\":[],\"active\":true}\n",
+        );
+        let state = AgentClient::new(&path)
+            .dump_rd("65000:1")
+            .await
+            .expect("the RD maps");
+        let request = server.await.expect("the server task completes");
+        std::fs::remove_file(&path).ok();
+        let request: Request = serde_json::from_str(request.trim_end()).expect("a JSON request");
+        assert_eq!(
+            request,
+            Request::Dump {
+                vrf: None,
+                rd: Some("65000:1".to_owned()),
+                all: false,
+            }
+        );
+        assert_eq!(
+            state,
+            RdState::Mapped {
+                vrf: "blue".to_owned(),
+                rules: Vec::new()
+            }
+        );
+
+        let path = socket_path();
+        let server = serve_once(
+            &path,
+            "{\"ok\":false,\"error\":\"vpn_rd_unmapped\",\"message\":\"the VPN Flow Spec's route distinguisher 65000:3 is not mapped to a VRF\"}\n",
+        );
+        let state = AgentClient::new(&path)
+            .dump_rd("65000:3")
+            .await
+            .expect("an unmapped RD is a state, not a failure");
+        server.await.expect("the server task completes");
+        std::fs::remove_file(&path).ok();
+        assert_eq!(state, RdState::Unmapped);
+    }
+
+    #[tokio::test]
+    async fn an_all_instances_dump_asks_every_instance() {
+        let path = socket_path();
+        let server = serve_once(&path, "{\"ok\":true,\"rules\":[]}\n");
+
+        let rules = AgentClient::new(&path)
+            .dump_all()
+            .await
+            .expect("the agent answers the all-instances dump");
+
+        let request = server.await.expect("the server task completes");
+        std::fs::remove_file(&path).ok();
+        assert!(rules.is_empty());
+        let request: Request = serde_json::from_str(request.trim_end()).expect("a JSON request");
+        assert_eq!(
+            request,
+            Request::Dump {
+                vrf: None,
+                rd: None,
+                all: true,
             }
         );
     }

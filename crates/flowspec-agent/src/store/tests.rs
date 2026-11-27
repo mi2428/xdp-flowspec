@@ -34,7 +34,7 @@ async fn commit_publishes_the_staged_set_to_the_inactive_buffer() {
     store
         .add_rule(&prefix_rule("198.51.100.0", 24, 443))
         .unwrap();
-    assert_eq!(store.commit().await.unwrap(), 2);
+    assert_eq!(store.commit().await.unwrap().published, 2);
     assert_eq!(store.backend.active, 1);
     assert_eq!(store.backend.flips, vec![1]);
     assert_eq!(store.backend.buffers[1].len(), 2);
@@ -92,7 +92,7 @@ async fn commit_after_del_publishes_the_remaining_rules() {
     store.commit().await.unwrap();
     store.del_rule(first).unwrap();
 
-    assert_eq!(store.commit().await.unwrap(), 1);
+    assert_eq!(store.commit().await.unwrap().published, 1);
     assert_eq!(store.backend.active, 0);
     assert_eq!(store.backend.buffers[0].len(), 1);
     assert_eq!(
@@ -115,7 +115,7 @@ async fn flush_empties_the_staged_set() {
     store.flush();
     assert!(store.staged.is_empty());
 
-    assert_eq!(store.commit().await.unwrap(), 0);
+    assert_eq!(store.commit().await.unwrap().published, 0);
     assert!(store.backend.buffers[1].is_empty());
     assert!(store.dump().0.is_empty());
 }
@@ -389,7 +389,7 @@ async fn a_failing_slot_reset_does_not_report_the_published_commit_as_failed() {
     store.add_rule(&prefix_rule("192.0.2.0", 24, 25)).unwrap();
     faults.fail_zero_rule_state();
 
-    assert_eq!(store.commit().await.unwrap(), 1);
+    assert_eq!(store.commit().await.unwrap().published, 1);
     let (rules, active) = store.dump();
     assert_eq!(rules.len(), 1);
     assert!(active, "the flip already published the set");
@@ -616,7 +616,7 @@ async fn a_table_entry_resolves_a_redirect_without_ifindex_at_commit() {
         .add_rule(&unresolved_redirect_rule("192.0.2.0", 24, 25, 42))
         .unwrap();
 
-    assert_eq!(store.commit().await.unwrap(), 1);
+    assert_eq!(store.commit().await.unwrap().published, 1);
     assert_eq!(store.backend.redirects, vec![(42, 5)]);
     let (rules, _) = store.dump();
     let dumped = rules
@@ -637,7 +637,7 @@ async fn a_redirect_without_a_table_entry_skips_its_rule_until_the_table_covers_
     // today's behaviour for an unresolvable redirect: the rule is not
     // published and the REDIR map is not touched; it stays staged so a later
     // commit picks it up once the table lists the target
-    assert_eq!(store.commit().await.unwrap(), 0);
+    assert_eq!(store.commit().await.unwrap().published, 0);
     assert!(store.dump().0.is_empty());
     assert!(store.backend.redirects.is_empty());
     assert_eq!(staged_ids(&store), vec![rule_id]);
@@ -645,7 +645,7 @@ async fn a_redirect_without_a_table_entry_skips_its_rule_until_the_table_covers_
     store.set_redirect_table(
         RedirectTable::parse(r#"[{"target-as2":{"asn":65000,"local":42},"ifindex":5}]"#).unwrap(),
     );
-    assert_eq!(store.commit().await.unwrap(), 1);
+    assert_eq!(store.commit().await.unwrap().published, 1);
     assert_eq!(store.backend.redirects, vec![(42, 5)]);
 }
 
@@ -656,7 +656,7 @@ async fn an_explicit_redirect_ifindex_publishes_without_a_table() {
         .add_rule(&redirect_rule("192.0.2.0", 24, 25, 7, 3))
         .unwrap();
 
-    assert_eq!(store.commit().await.unwrap(), 1);
+    assert_eq!(store.commit().await.unwrap().published, 1);
     assert_eq!(store.backend.redirects, vec![(7, 3)]);
 }
 
@@ -699,12 +699,12 @@ async fn a_malformed_table_file_keeps_the_previous_table_at_commit() {
     store
         .add_rule(&unresolved_redirect_rule("198.51.100.0", 24, 25, 43))
         .unwrap();
-    assert_eq!(store.commit().await.unwrap(), 1);
+    assert_eq!(store.commit().await.unwrap().published, 1);
 
     // a broken edit keeps the previous table in effect: 43 stays unlisted
     // and skipped while 42 keeps its entry and republishes unchanged
     std::fs::write(&path, "{not json").unwrap();
-    assert_eq!(store.commit().await.unwrap(), 1);
+    assert_eq!(store.commit().await.unwrap().published, 1);
     assert_eq!(store.backend.redirects, vec![(42, 5)]);
     assert_eq!(store.dump().0.len(), 1);
 
@@ -714,7 +714,7 @@ async fn a_malformed_table_file_keeps_the_previous_table_at_commit() {
         r#"[{"target-as2":{"asn":65000,"local":42},"ifindex":5},{"target-as4":{"asn":4200000000,"local":43},"ifindex":6}]"#,
     )
     .unwrap();
-    assert_eq!(store.commit().await.unwrap(), 2);
+    assert_eq!(store.commit().await.unwrap().published, 2);
     assert_eq!(store.dump().0.len(), 2);
     assert_eq!(store.backend.redirects, vec![(42, 5), (43, 6)]);
 
@@ -776,7 +776,7 @@ async fn a_restore_does_not_revert_another_requests_staged_rule() {
         vec![first],
         "only the failed request's own staging is rewound"
     );
-    assert_eq!(store.commit().await.unwrap(), 1);
+    assert_eq!(store.commit().await.unwrap().published, 1);
     assert_eq!(
         store
             .dump()
@@ -820,7 +820,7 @@ async fn a_commit_publishes_every_rule_staged_before_it() {
     let second_snapshot = store.snapshot();
     let second = store.add_rule(&prefix_rule("192.0.2.88", 32, 25)).unwrap();
 
-    assert_eq!(store.commit().await.unwrap(), 2);
+    assert_eq!(store.commit().await.unwrap().published, 2);
     // a publication answers every rollback point taken before it
     store.restore(first_snapshot);
     store.restore(second_snapshot);
@@ -857,7 +857,7 @@ async fn a_failed_commit_restores_the_staged_set_and_lets_the_rule_be_readded() 
     assert!(store
         .add_rule(&redirect_rule("10.0.2.0", 24, 25, 5, 2))
         .is_ok());
-    assert_eq!(store.commit().await.unwrap(), 2);
+    assert_eq!(store.commit().await.unwrap().published, 2);
 }
 
 #[tokio::test]
@@ -903,7 +903,11 @@ async fn a_published_commit_retires_its_rollback_point() {
         "a published rule stays staged"
     );
     assert_eq!(store.dump().0.len(), 1);
-    assert_eq!(store.commit().await.unwrap(), 1, "and stays published");
+    assert_eq!(
+        store.commit().await.unwrap().published,
+        1,
+        "and stays published"
+    );
 }
 
 /// The entries a previous process published. The rule buffers hold only the
@@ -962,7 +966,7 @@ async fn a_commit_after_a_pinned_restart_publishes_the_adopted_set_plus_the_new_
 
     let added = store.add_rule(&prefix_rule("203.0.113.0", 24, 80)).unwrap();
     assert_eq!(added, 2);
-    assert_eq!(store.commit().await.unwrap(), 2);
+    assert_eq!(store.commit().await.unwrap().published, 2);
 
     let mut published: Vec<u32> = store.dump().0.iter().map(|rule| rule.rule_id).collect();
     published.sort_unstable();
@@ -992,7 +996,7 @@ async fn del_rule_resolves_against_the_adopted_ids() {
         "the published set is untouched until the commit"
     );
 
-    assert_eq!(store.commit().await.unwrap(), 1);
+    assert_eq!(store.commit().await.unwrap().published, 1);
     assert_eq!(
         store
             .dump()
@@ -1019,7 +1023,7 @@ async fn adopt_pinned_resolves_a_redirect_action_from_the_redir_image() {
     assert_eq!(action.redirect_id, Some(42));
     assert_eq!(action.ifindex, Some(9));
 
-    assert_eq!(store.commit().await.unwrap(), 1);
+    assert_eq!(store.commit().await.unwrap().published, 1);
     assert_eq!(store.backend.redirects, vec![(42, 9)]);
     assert_eq!(store.active_redirects, vec![(42, 9)]);
 }
@@ -1080,5 +1084,142 @@ async fn an_empty_published_run_leaves_the_store_fresh() {
         store.add_rule(&prefix_rule("192.0.2.0", 24, 25)).unwrap(),
         1
     );
-    assert_eq!(store.commit().await.unwrap(), 1);
+    assert_eq!(store.commit().await.unwrap().published, 1);
+}
+
+// --- SAFI-134 RD coverage -------------------------------------------------
+
+/// An RD-framed rule (RD 65000:<assigned>, dst 192.0.2.0/24 + ip-proto tcp),
+/// the frame shape the gobgp converter produces.
+fn vpn_rule(assigned: u32) -> RuleJson {
+    RuleJson {
+        components: Vec::new(),
+        actions: Vec::new(),
+        nlri_hex: Some(format!("100000fde8{assigned:08x}0118c00002038106")),
+        family: Some("ipv4".to_owned()),
+        safi: Some(flowspec_common::proto::SAFI_FLOW_SPEC_VPN),
+    }
+}
+
+fn rd(assigned: u32) -> Rd {
+    Rd::As2 {
+        asn: 65000,
+        assigned,
+    }
+}
+
+// Two route distinguishers mapped to one instance and stating one policy are
+// one rule. Binding the second RD records that the rule polices both VPNs, so
+// the dump says so and a del can name one without taking the other down.
+#[tokio::test]
+async fn a_second_rd_binds_into_the_rule_that_already_states_the_policy() {
+    let mut store = store();
+    let first = store.stage(prepare_rule(&vpn_rule(1)).unwrap()).unwrap();
+    let second = store.stage(prepare_rule(&vpn_rule(2)).unwrap()).unwrap();
+    assert_eq!(first, 1);
+    assert_eq!(second, 1, "the policy is already enforced in this instance");
+    assert_eq!(store.rule_rds(1), Some(vec![rd(1), rd(2)]));
+    assert_eq!(store.commit().await.unwrap().published, 1);
+
+    let (rules, _) = store.dump();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].rds, vec!["as2:65000:1", "as2:65000:2"]);
+    assert_eq!(
+        rules[0].rule.nlri_hex.as_deref(),
+        Some("100000fde8000000010118c00002038106"),
+        "the frame keeps the first RD, and rds carries the coverage"
+    );
+
+    // Withdrawing one RD leaves the policy live for the other and shrinks the
+    // published set only by coverage, not by a rule.
+    store.drop_rd(1, rd(2)).unwrap();
+    assert_eq!(store.commit().await.unwrap().published, 1);
+    let (rules, _) = store.dump();
+    assert_eq!(rules[0].rds, vec!["as2:65000:1"]);
+
+    store.drop_rd(1, rd(1)).unwrap();
+    assert_eq!(store.commit().await.unwrap().published, 0);
+    assert!(store.dump().0.is_empty(), "the last RD takes the rule away");
+}
+
+#[tokio::test]
+async fn a_rollback_undoes_an_rd_binding() {
+    let mut store = store();
+    store.stage(prepare_rule(&vpn_rule(1)).unwrap()).unwrap();
+    store.commit().await.unwrap();
+
+    let before = store.snapshot();
+    store.stage(prepare_rule(&vpn_rule(2)).unwrap()).unwrap();
+    assert_eq!(store.rule_rds(1), Some(vec![rd(1), rd(2)]));
+    store.restore(before);
+    assert_eq!(
+        store.rule_rds(1),
+        Some(vec![rd(1)]),
+        "a failed commit must not leave a VPN bound to a rule it never published"
+    );
+}
+
+#[tokio::test]
+async fn a_rollback_puts_a_dropped_rd_back() {
+    let mut store = store();
+    store.stage(prepare_rule(&vpn_rule(1)).unwrap()).unwrap();
+    store.stage(prepare_rule(&vpn_rule(2)).unwrap()).unwrap();
+    store.commit().await.unwrap();
+
+    let before = store.snapshot();
+    store.drop_rd(1, rd(1)).unwrap();
+    store.restore(before);
+    assert_eq!(store.rule_rds(1), Some(vec![rd(1), rd(2)]));
+}
+
+#[tokio::test]
+async fn dropping_an_rd_the_rule_does_not_cover_is_unknown() {
+    let mut store = store();
+    store.stage(prepare_rule(&vpn_rule(1)).unwrap()).unwrap();
+    let err = store.drop_rd(1, rd(9)).unwrap_err();
+    assert_eq!(err.code(), "unknown_rule", "{err}");
+    assert_eq!(store.drop_rd(99, rd(1)).unwrap_err().code(), "unknown_rule");
+}
+
+// A rule that is staged but not published is visible as staged, which is the
+// only way an operator can see the id of an add they never committed (or one a
+// commit skipped).
+#[tokio::test]
+async fn an_unpublished_rule_is_visible_as_staged_and_leaves_the_staged_view_once_published() {
+    let mut store = store();
+    assert!(store.pending().is_empty());
+
+    let id = store.add_rule(&prefix_rule("192.0.2.0", 24, 25)).unwrap();
+    assert!(store.dump().0.is_empty(), "nothing is published yet");
+    let pending = store.pending();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].rule_id, id);
+
+    store.commit().await.unwrap();
+    assert!(
+        store.pending().is_empty(),
+        "a published rule is not pending"
+    );
+    assert_eq!(store.dump().0.len(), 1);
+}
+
+// The commit says which rules it left behind: a redirect with no explicit
+// ifindex and no table entry stays staged, and the reply has to name it
+// instead of answering a bare ok.
+#[tokio::test]
+async fn a_skipped_rule_is_reported_by_the_commit_and_stays_staged() {
+    let mut store = store();
+    let published = store.add_rule(&prefix_rule("192.0.2.0", 24, 25)).unwrap();
+    let skipped = store
+        .add_rule(&unresolved_redirect_rule("198.51.100.0", 24, 443, 42))
+        .unwrap();
+
+    let outcome = store.commit().await.unwrap();
+    assert_eq!(outcome.published, 1);
+    assert_eq!(outcome.skipped, vec![skipped]);
+    assert_eq!(store.dump().0.len(), 1);
+    let pending: Vec<u32> = store.pending().iter().map(|row| row.rule_id).collect();
+    assert_eq!(pending, vec![skipped]);
+    assert!(store.dump().0.iter().all(|row| row.rule_id != skipped));
+    assert!(store.dump().0.iter().any(|row| row.rule_id == published));
 }
