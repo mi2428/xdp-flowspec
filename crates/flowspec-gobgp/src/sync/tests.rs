@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use flowspec_common::fib::MAX_RULES;
-use flowspec_common::proto::{DumpedRule, Request, Response, RuleJson};
+use flowspec_common::nlri::{parse_vpn_nlri_frame, write_nlri_frame};
+use flowspec_common::proto::{DumpedRule, Request, Response, RuleJson, SAFI_FLOW_SPEC_VPN};
 use flowspec_common::wire::{Family, T_IP_PROTOCOL};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
@@ -12,10 +13,43 @@ use tokio::sync::Mutex;
 
 use super::*;
 use crate::api;
-use crate::convert::fixtures::{component_rule, extcom, extcom_attrs, path, prefix_rule};
+use crate::convert::fixtures::{
+    component_rule, extcom, extcom_attrs, hex_bytes, path, prefix_rule, rd_as2, vpn_path,
+};
 
 type RequestLog = Arc<Mutex<Vec<Request>>>;
 type Rules = Arc<Mutex<HashMap<u32, RuleJson>>>;
+
+/// The policy a rule states, as the store compares it. A SAFI-134 rule's route
+/// distinguisher only selects the instance, so the RD-framed body is re-framed
+/// flat before comparing: two RDs over one VRF state one policy.
+fn policy(rule: &RuleJson) -> Option<String> {
+    let hex = rule.nlri_hex.as_deref()?;
+    if rule.safi() != SAFI_FLOW_SPEC_VPN {
+        return Some(hex.to_owned());
+    }
+    let family = if rule.family.as_deref() == Some("ipv6") {
+        Family::Ipv6
+    } else {
+        Family::Ipv4
+    };
+    let (vpn, _) = parse_vpn_nlri_frame(&hex_bytes(hex), family).ok()?;
+    let mut buffer = [0u8; 132];
+    let len = write_nlri_frame(&vpn.flowspec, &mut buffer).ok()?;
+    Some(
+        buffer[..len]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+    )
+}
+
+fn same_policy(left: &RuleJson, right: &RuleJson) -> bool {
+    left.family == right.family
+        && left.components == right.components
+        && left.actions == right.actions
+        && policy(left) == policy(right)
+}
 
 /// A stateful fake agent that models the real store's staging/commit contract:
 /// adds and deletes touch `staged`, a commit publishes it to `active`, and a
@@ -71,15 +105,26 @@ impl FakeAgent {
                 let response = match &request {
                     Request::AddRule { rule, commit, .. } => {
                         adds += 1;
+                        let held = shared_staged
+                            .lock()
+                            .await
+                            .iter()
+                            .find(|(_, staged)| same_policy(staged, rule))
+                            .map(|(rule_id, _)| *rule_id);
                         if adds <= reject_adds {
                             Response::err("invalid_rule", "injected failure")
-                        } else if shared_staged.lock().await.values().any(|held| held == rule) {
+                        } else if let Some(held) = held {
                             // the real store refuses a rule it already holds
                             // (staged, or published and not staged for removal)
-                            Response::err(
+                            // and names the rule that holds it
+                            let mut response = Response::err(
                                 "invalid_rule",
-                                "the rule duplicates rule 1 (same family, components and actions)",
-                            )
+                                format!(
+                                    "the rule duplicates rule {held} (same family, components and actions)"
+                                ),
+                            );
+                            response.rule_id = Some(held);
+                            response
                         } else if shared_staged.lock().await.len() >= capacity {
                             Response::err("rule_table_full", "the rule table is full")
                         } else {
@@ -934,4 +979,152 @@ async fn a_failed_commit_is_retried_before_the_next_poll_reconciles() {
         agent.requests().await.is_empty(),
         "the retried commit leaves nothing to reconcile"
     );
+}
+
+fn vpn_route(rd: u32, prefix: &str) -> api::Path {
+    vpn_path(
+        rd_as2(65000, rd),
+        vec![prefix_rule(1, prefix, 24, 0)],
+        Vec::new(),
+    )
+}
+
+fn vpn_rule_of(path: &api::Path) -> RuleJson {
+    convert::vpn_rule_from_path(path, Family::Ipv4)
+        .expect("the fixture converts")
+        .into_rule(Family::Ipv4)
+        .rule
+}
+
+// A SAFI-134 snapshot reaches the agent as an RD-framed rule with the safi
+// selector, which is what makes the agent resolve the RD to its VRF instance.
+#[tokio::test]
+async fn a_safi_134_snapshot_is_forwarded_with_its_safi() {
+    let agent = FakeAgent::start(0);
+    let client = agent.client();
+    let mut reconciler = Reconciler::new(None);
+    let route = vpn_route(1, "192.168.100.0");
+
+    reconciler
+        .apply_safi(
+            &client,
+            std::slice::from_ref(&route),
+            Family::Ipv4,
+            convert::Safi::FlowSpecVpn,
+        )
+        .await;
+
+    let expected = vpn_rule_of(&route);
+    assert_eq!(expected.safi, Some(SAFI_FLOW_SPEC_VPN));
+    assert_eq!(
+        agent.requests().await,
+        vec![add_rule(expected.clone()), commit()],
+        "the RD-framed rule is forwarded with the safi selector"
+    );
+    assert_eq!(agent.published().await, vec![expected]);
+}
+
+// Two route distinguishers mapped to one VRF state one policy. The agent keeps
+// the first rule and answers the second with a duplicate naming it, so the
+// adapter binds the second identity to that rule instead of reporting a
+// failure or withdrawing a rule the first identity still needs.
+#[tokio::test]
+async fn a_second_rd_mapped_to_one_vrf_binds_to_the_published_rule() {
+    let agent = FakeAgent::start(0);
+    let client = agent.client();
+    let mut reconciler = Reconciler::new(None);
+    let first = vpn_route(1, "192.168.100.0");
+    let second = vpn_route(2, "192.168.100.0");
+
+    // the first poll stages the first rule and is told the second duplicates
+    // it; the cycle's commit publishes it, so the next poll binds the second
+    reconciler
+        .apply_safi(
+            &client,
+            &[first.clone(), second.clone()],
+            Family::Ipv4,
+            convert::Safi::FlowSpecVpn,
+        )
+        .await;
+    reconciler
+        .apply_safi(
+            &client,
+            &[first.clone(), second.clone()],
+            Family::Ipv4,
+            convert::Safi::FlowSpecVpn,
+        )
+        .await;
+
+    assert_eq!(agent.published().await.len(), 1, "one policy, not two");
+    assert!(
+        reconciler.unsatisfied.is_empty(),
+        "both identities report the rule enforced: {:?}",
+        reconciler.unsatisfied
+    );
+
+    // the first identity leaves the snapshot: the rule it shares with the
+    // second must stay published
+    reconciler
+        .apply_safi(
+            &client,
+            std::slice::from_ref(&second),
+            Family::Ipv4,
+            convert::Safi::FlowSpecVpn,
+        )
+        .await;
+    assert!(
+        agent
+            .requests()
+            .await
+            .iter()
+            .all(|request| !matches!(request, Request::DelRule { .. })),
+        "the shared rule must not be withdrawn while one identity still states it"
+    );
+    assert_eq!(agent.published().await.len(), 1);
+    assert!(reconciler.unsatisfied.is_empty());
+}
+
+// An unmappable VPN path is reported under its own identity: two rules that
+// differ only in their route distinguisher must not share one key.
+#[tokio::test]
+async fn two_unconvertible_vpn_paths_keep_distinct_identities() {
+    let agent = FakeAgent::start(0);
+    let client = agent.client();
+    let mut reconciler = Reconciler::new(None);
+    // component type 14 makes both paths fail to convert; only the RD differs
+    let first = vpn_path(
+        rd_as2(65000, 1),
+        vec![component_rule(14, &[(0x81, 6)])],
+        Vec::new(),
+    );
+    let second = vpn_path(
+        rd_as2(65000, 3),
+        vec![component_rule(14, &[(0x81, 6)])],
+        Vec::new(),
+    );
+
+    reconciler
+        .apply_safi(
+            &client,
+            &[first, second],
+            Family::Ipv4,
+            convert::Safi::FlowSpecVpn,
+        )
+        .await;
+
+    assert_eq!(
+        reconciler.unsatisfied.len(),
+        2,
+        "each RD keeps its own unsatisfied key: {:?}",
+        reconciler.unsatisfied
+    );
+    assert!(
+        reconciler
+            .unsatisfied
+            .keys()
+            .all(|key| key.starts_with("vpnflowspec:65000:")),
+        "{:?}",
+        reconciler.unsatisfied
+    );
+    assert!(agent.requests().await.is_empty());
 }

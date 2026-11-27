@@ -1,10 +1,22 @@
 use flowspec_common::nlri::parse_nlri_frame;
-use flowspec_common::wire::{
-    Family, FsAction, RedirectTarget, T_DST_PORT, T_DST_PREFIX, T_FRAGMENT, T_IP_PROTOCOL,
-};
+use flowspec_common::proto::ActionJson;
+use flowspec_common::wire::{Family, T_DST_PORT, T_DST_PREFIX, T_FRAGMENT, T_IP_PROTOCOL};
 use flowspec_gobgp::api;
 use flowspec_gobgp::convert::{rule_from_path, ConvertedRule};
 use prost::Message;
+
+fn base(kind: &str) -> ActionJson {
+    ActionJson {
+        kind: kind.to_owned(),
+        bytes_per_sec: None,
+        pps: None,
+        terminal: None,
+        sample: None,
+        redirect_id: None,
+        ifindex: None,
+        dscp: None,
+    }
+}
 
 // RFC 8955 §4.3.1-style route: 192.0.2.0/24, TCP, dst port 8080, fragment
 // "IsF set". The framed NLRI is 15 octets, dst port needs a 2-octet operand
@@ -117,16 +129,20 @@ fn a_serialized_list_path_response_decodes_into_a_rule_the_agent_accepts() {
     assert_eq!(
         actions,
         vec![
-            FsAction::TrafficRate { bytes_per_sec: 0.0 },
-            FsAction::TrafficAction {
-                terminal: true,
-                sample: false,
+            base("discard"),
+            ActionJson {
+                terminal: Some(true),
+                sample: Some(false),
+                ..base("traffic-action")
             },
-            FsAction::Redirect(RedirectTarget::As4 {
-                asn: 4_200_000_000,
-                local: 9,
-            }),
-            FsAction::Marking { dscp: 46 },
+            ActionJson {
+                redirect_id: Some(9),
+                ..base("redirect")
+            },
+            ActionJson {
+                dscp: Some(46),
+                ..base("mark")
+            },
         ]
     );
     assert!(rule.actions.iter().any(|action| action.kind == "discard"));

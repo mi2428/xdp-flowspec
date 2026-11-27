@@ -51,13 +51,24 @@ use flowspec_gobgp::sync::Reconciler;
 enum FamilyArg {
     V4,
     V6,
+    /// L3VPN Flow Specs: AFI 1, SAFI 134 (RFC 8955 §8, RD-framed NLRI).
+    VpnV4,
+    /// L3VPN IPv6 Flow Specs: AFI 2, SAFI 134.
+    VpnV6,
 }
 
 impl FamilyArg {
     fn family(self) -> Family {
         match self {
-            Self::V4 => Family::Ipv4,
-            Self::V6 => Family::Ipv6,
+            Self::V4 | Self::VpnV4 => Family::Ipv4,
+            Self::V6 | Self::VpnV6 => Family::Ipv6,
+        }
+    }
+
+    fn safi(self) -> convert::Safi {
+        match self {
+            Self::V4 | Self::V6 => convert::Safi::FlowSpec,
+            Self::VpnV4 | Self::VpnV6 => convert::Safi::FlowSpecVpn,
         }
     }
 }
@@ -73,7 +84,8 @@ struct Args {
     /// flowspec-agent control socket
     #[arg(long)]
     agent: PathBuf,
-    /// FlowSpec address family to watch
+    /// FlowSpec family to watch: v4/v6 poll the global table (SAFI 133) and
+    /// vpn-v4/vpn-v6 the RD-scoped one (SAFI 134).
     #[arg(long, value_enum)]
     family: FamilyArg,
     /// List this neighbor's ADJ-RIB-In instead of gobgpd's global table.
@@ -104,6 +116,7 @@ async fn main() -> Result<()> {
 
 async fn run(args: Args) -> Result<()> {
     let family = args.family.family();
+    let safi = args.family.safi();
     let agent = AgentClient::new(args.agent.clone());
     let mut reconciler = Reconciler::new(args.redirect_ifindex);
     let mut ticker = tokio::time::interval(Duration::from_secs(args.poll_secs.max(1)));
@@ -115,6 +128,7 @@ async fn run(args: Args) -> Result<()> {
         gobgp = %args.gobgp,
         agent = %args.agent.display(),
         family = convert::family_name(family),
+        safi = ?safi,
         table,
         neighbor = args.neighbor.as_deref().unwrap_or(""),
         poll_secs = args.poll_secs,
@@ -122,8 +136,11 @@ async fn run(args: Args) -> Result<()> {
     );
     loop {
         ticker.tick().await;
-        match list_flowspec_paths(&args.gobgp, family, args.neighbor.as_deref()).await {
-            Ok(paths) => reconciler.apply(&agent, &paths, family).await,
+        match list_flowspec_paths(&args.gobgp, family, safi, args.neighbor.as_deref()).await {
+            Ok(paths) => {
+                tracing::debug!(paths = paths.len(), "polled the FlowSpec table");
+                reconciler.apply_safi(&agent, &paths, family, safi).await;
+            }
             Err(err) => tracing::warn!(
                 %err,
                 "listing gobgpd FlowSpec paths failed; keeping the installed rules"
@@ -135,13 +152,14 @@ async fn run(args: Args) -> Result<()> {
 async fn list_flowspec_paths(
     endpoint: &str,
     family: Family,
+    safi: convert::Safi,
     neighbor: Option<&str>,
 ) -> Result<Vec<api::Path>> {
     let url = format!("http://{endpoint}");
     let mut client = api::go_bgp_service_client::GoBgpServiceClient::connect(url.clone())
         .await
         .with_context(|| format!("connecting to gobgpd at {url}"))?;
-    let request = list_path_request(family, neighbor);
+    let request = list_path_request(family, safi, neighbor);
     let source = match neighbor {
         Some(name) => format!("the FlowSpec ADJ-RIB-In of neighbor {name}"),
         None => "the global FlowSpec table".to_owned(),
@@ -164,14 +182,22 @@ async fn list_flowspec_paths(
     Ok(paths)
 }
 
-fn list_path_request(family: Family, neighbor: Option<&str>) -> api::ListPathRequest {
+fn list_path_request(
+    family: Family,
+    safi: convert::Safi,
+    neighbor: Option<&str>,
+) -> api::ListPathRequest {
     let (table_type, name) = match neighbor {
         Some(name) => (api::TableType::AdjIn, name.to_owned()),
         None => (api::TableType::Global, String::new()),
     };
+    let family = match safi {
+        convert::Safi::FlowSpec => convert::api_family(family),
+        convert::Safi::FlowSpecVpn => convert::api_vpn_family(family),
+    };
     api::ListPathRequest {
         table_type: i32::from(table_type),
-        family: Some(convert::api_family(family)),
+        family: Some(family),
         name,
         ..api::ListPathRequest::default()
     }
@@ -183,7 +209,7 @@ mod tests {
 
     #[test]
     fn the_poll_reads_the_global_table_by_default() {
-        let request = list_path_request(Family::Ipv4, None);
+        let request = list_path_request(Family::Ipv4, convert::Safi::FlowSpec, None);
         assert_eq!(request.table_type, i32::from(api::TableType::Global));
         assert!(
             request.name.is_empty(),
@@ -194,9 +220,31 @@ mod tests {
 
     #[test]
     fn a_neighbor_switches_the_poll_to_its_adj_rib_in() {
-        let request = list_path_request(Family::Ipv6, Some("edge-1"));
+        let request = list_path_request(Family::Ipv6, convert::Safi::FlowSpec, Some("edge-1"));
         assert_eq!(request.table_type, i32::from(api::TableType::AdjIn));
         assert_eq!(request.name, "edge-1");
         assert_eq!(request.family, Some(convert::api_family(Family::Ipv6)));
+    }
+
+    #[test]
+    fn the_vpn_families_poll_the_rd_scoped_table() {
+        for (arg, family, afi) in [
+            (FamilyArg::VpnV4, Family::Ipv4, 1),
+            (FamilyArg::VpnV6, Family::Ipv6, 2),
+        ] {
+            assert_eq!(arg.family(), family);
+            assert_eq!(arg.safi(), convert::Safi::FlowSpecVpn);
+            let request = list_path_request(family, arg.safi(), None);
+            assert_eq!(request.family, Some(api::Family { afi, safi: 134 }));
+        }
+        for (arg, family, afi) in [
+            (FamilyArg::V4, Family::Ipv4, 1),
+            (FamilyArg::V6, Family::Ipv6, 2),
+        ] {
+            assert_eq!(arg.family(), family);
+            assert_eq!(arg.safi(), convert::Safi::FlowSpec);
+            let request = list_path_request(family, arg.safi(), None);
+            assert_eq!(request.family, Some(api::Family { afi, safi: 133 }));
+        }
     }
 }

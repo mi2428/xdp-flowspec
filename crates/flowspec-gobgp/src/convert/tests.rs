@@ -298,9 +298,8 @@ fn a_route_distinguisher_address_that_does_not_parse_is_rejected() {
     );
 }
 
-// The adapter installs SAFI 133 only: a SAFI-134 path must name the boundary
-// instead of converting into a rule the data plane would apply to every
-// matching packet.
+// A VPN path must reach the adapter's VPN family, never the global table: the
+// refusal names the flag that fixes the deployment.
 #[test]
 fn the_safi_133_converter_refuses_a_safi_134_path() {
     let path = vpn_path(
@@ -308,9 +307,11 @@ fn the_safi_133_converter_refuses_a_safi_134_path() {
         vec![component_rule(T_IP_PROTOCOL.into(), &[(0x81, 6)])],
         Vec::new(),
     );
+    let err = rule_from_path(&path, Family::Ipv4).unwrap_err();
+    assert_eq!(err, ConvertError::VpnScoped);
     assert_eq!(
-        rule_from_path(&path, Family::Ipv4).unwrap_err(),
-        ConvertError::VpnScoped
+        err.to_string(),
+        "a VPN Flow Spec path reached the SAFI-133 converter; run the adapter with `--family vpn-v4` or `--family vpn-v6`"
     );
 }
 

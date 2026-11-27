@@ -36,11 +36,11 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
 use flowspec_common::proto::ActionJson;
-use flowspec_common::wire::{Family, FsAction};
+use flowspec_common::wire::Family;
 
 use crate::agent_client::{AddOutcome, AgentClient};
 use crate::api;
-use crate::convert::{self, ConvertedRule};
+use crate::convert::{self, ConvertedRule, Safi};
 
 struct Installed {
     rule_id: u32,
@@ -104,9 +104,10 @@ impl Reconciler {
     /// one, so skipping here keeps the refusal visible in the adapter log).
     fn resolve_redirects(&self, converted: &mut ConvertedRule) -> bool {
         let has_redirect = converted
+            .rule
             .actions
             .iter()
-            .any(|action| matches!(action, FsAction::Redirect(_)));
+            .any(|action| action.kind == "redirect");
         if !has_redirect {
             return true;
         }
@@ -176,27 +177,39 @@ impl Reconciler {
     }
 
     pub async fn apply(&mut self, agent: &AgentClient, paths: &[api::Path], family: Family) {
+        self.apply_safi(agent, paths, family, Safi::FlowSpec).await;
+    }
+
+    /// Reconcile a snapshot of `safi`. A SAFI-134 snapshot's paths are
+    /// RD-framed, so each one is forwarded with `safi: 134` and the agent
+    /// resolves the RD to the instance that enforces it.
+    pub async fn apply_safi(
+        &mut self,
+        agent: &AgentClient,
+        paths: &[api::Path],
+        family: Family,
+        safi: Safi,
+    ) {
         if !self.publish_before_reconcile(agent).await {
             return;
         }
         // whether this cycle staged a change that is not published yet
         let mut staged = false;
         let mut actual = self.agent_state(agent).await;
-        // the agent's view governs: entries whose (nlri, id) pair is gone
-        // from the dump (restart, operator flush) are forgotten here, so the
-        // poll below re-installs them instead of deleting a stranger's rule
-        self.installed.retain(|hex, entry| {
-            actual
-                .get(hex)
-                .is_some_and(|state| state.publishes(entry.rule_id))
-        });
+        // the agent's view governs: entries whose rule id the dump no longer
+        // publishes (restart, operator flush) are forgotten here, so the poll
+        // below re-installs them instead of deleting a stranger's rule. Two
+        // identities may name one id (two RDs mapped to one VRF state one
+        // policy), so the id alone decides.
+        self.installed
+            .retain(|_, entry| actual.values().any(|state| state.publishes(entry.rule_id)));
         self.withdraw_duplicates(agent, &mut actual, &mut staged)
             .await;
         let mut seen = HashSet::new();
         // identities this poll reported (or tried to report) as unenforced
         let mut reported = HashSet::new();
         for path in paths {
-            let mut converted = match convert::rule_from_path(path, family) {
+            let mut converted = match convert_path(path, family, safi) {
                 Ok(converted) => converted,
                 // a withdrawal removes a rule; an NLRI that does not even
                 // convert has nothing installed to withdraw and nothing to
@@ -237,7 +250,7 @@ impl Reconciler {
             let Some(state) = actual.get(&converted.nlri_hex) else {
                 // the agent holds nothing for this NLRI (fresh install, agent
                 // restart, operator flush): install from the snapshot
-                self.install(agent, converted, &mut staged).await;
+                self.install(agent, converted, &actual, &mut staged).await;
                 continue;
             };
             if state.family == converted.rule.family && state.actions == converted.rule.actions {
@@ -251,7 +264,8 @@ impl Reconciler {
                 continue;
             }
             let old_ids = state.all_ids();
-            self.replace(agent, converted, &old_ids, &mut staged).await;
+            self.replace(agent, converted, &old_ids, &actual, &mut staged)
+                .await;
         }
         let stale: Vec<String> = self
             .installed
@@ -396,7 +410,37 @@ impl Reconciler {
         self.mark_unsatisfied(nlri_hex, "staged by a cycle that never committed");
     }
 
-    async fn install(&mut self, agent: &AgentClient, converted: ConvertedRule, staged: &mut bool) {
+    /// A duplicate rejection means one of two things, and the id the agent
+    /// answers with decides which: a policy the agent still publishes (a second
+    /// RD mapped to one VRF) binds to that rule, while a rule only a crashed
+    /// cycle ever staged needs the staging set published.
+    fn mark_duplicate(
+        &mut self,
+        nlri_hex: &str,
+        holding: u32,
+        actual: &HashMap<String, AgentState>,
+    ) {
+        if actual.values().any(|state| state.publishes(holding)) {
+            tracing::info!(
+                nlri_hex,
+                rule_id = holding,
+                "the agent already publishes this policy; binding the second identity to that rule"
+            );
+            self.installed
+                .insert(nlri_hex.to_owned(), Installed { rule_id: holding });
+            self.mark_satisfied(nlri_hex);
+        } else {
+            self.mark_orphaned_stage(nlri_hex);
+        }
+    }
+
+    async fn install(
+        &mut self,
+        agent: &AgentClient,
+        converted: ConvertedRule,
+        actual: &HashMap<String, AgentState>,
+        staged: &mut bool,
+    ) {
         match agent.stage_add_rule(converted.rule.clone()).await {
             Ok(AddOutcome::Installed(rule_id)) => {
                 tracing::info!(
@@ -422,7 +466,9 @@ impl Reconciler {
                 self.mark_unsatisfied(&converted.nlri_hex, "the rule table is full");
                 self.publish_if_staged(agent, staged).await;
             }
-            Ok(AddOutcome::Duplicate) => self.mark_orphaned_stage(&converted.nlri_hex),
+            Ok(AddOutcome::Duplicate(holding)) => {
+                self.mark_duplicate(&converted.nlri_hex, holding, actual)
+            }
             Err(err) => {
                 tracing::warn!(
                     nlri_hex = %converted.nlri_hex,
@@ -439,7 +485,7 @@ impl Reconciler {
         tracing::info!(
             nlri_hex = %converted.nlri_hex,
             rule_id,
-            actions = ?converted.actions,
+            actions = ?converted.rule.actions,
             "flowspec rule replaced"
         );
         self.installed
@@ -482,6 +528,7 @@ impl Reconciler {
         agent: &AgentClient,
         converted: ConvertedRule,
         old_ids: &[u32],
+        actual: &HashMap<String, AgentState>,
         staged: &mut bool,
     ) {
         let hex = converted.nlri_hex.clone();
@@ -512,11 +559,13 @@ impl Reconciler {
                         self.mark_unsatisfied(&hex, "the rule table is full");
                         self.publish_if_staged(agent, staged).await;
                     }
-                    Ok(AddOutcome::Duplicate) => self.mark_orphaned_stage(&hex),
+                    Ok(AddOutcome::Duplicate(holding)) => {
+                        self.mark_duplicate(&hex, holding, actual)
+                    }
                     Err(err) => self.mark_unsatisfied(&hex, &format!("{err}")),
                 }
             }
-            Ok(AddOutcome::Duplicate) => self.mark_orphaned_stage(&hex),
+            Ok(AddOutcome::Duplicate(holding)) => self.mark_duplicate(&hex, holding, actual),
             Err(err) => {
                 tracing::warn!(
                     nlri_hex = %hex,
@@ -537,6 +586,16 @@ impl Reconciler {
             // agent's view governs, and an unknown id is a withdrawal already
             return;
         };
+        if self
+            .installed
+            .iter()
+            .any(|(other, entry)| other != nlri_hex && entry.rule_id == rule_id)
+        {
+            // another identity states the same policy (two RDs, one VRF):
+            // withdrawing the rule would take it away from that one too
+            self.installed.remove(nlri_hex);
+            return;
+        }
         match agent.del_rule(rule_id, false).await {
             Ok(()) => {
                 self.installed.remove(nlri_hex);
@@ -550,10 +609,26 @@ impl Reconciler {
     }
 }
 
+/// The converted form of one path, per the snapshot's SAFI.
+fn convert_path(
+    path: &api::Path,
+    family: Family,
+    safi: Safi,
+) -> Result<ConvertedRule, convert::ConvertError> {
+    match safi {
+        Safi::FlowSpec => convert::rule_from_path(path, family),
+        Safi::FlowSpecVpn => {
+            convert::vpn_rule_from_path(path, family).map(|vpn| vpn.into_rule(family))
+        }
+    }
+}
+
 /// Identity of a path's NLRI for log and unsatisfied bookkeeping. Conversion
 /// can fail before an NLRI hex exists, so fall back to the raw bytes gobgpd
 /// sent or a compact rendering of the structured rule: two different
-/// malformed rules then keep distinct keys instead of sharing one.
+/// malformed rules then keep distinct keys instead of sharing one. A VPN path
+/// is keyed by its RD as well, because two unmapped rules that differ only in
+/// their route distinguisher are two different rules.
 fn nlri_identity(path: &api::Path) -> String {
     if !path.nlri_binary.is_empty() {
         return path
@@ -564,33 +639,42 @@ fn nlri_identity(path: &api::Path) -> String {
     }
     match path.nlri.as_ref().and_then(|nlri| nlri.nlri.as_ref()) {
         Some(api::nlri::Nlri::FlowSpec(flow_spec)) => {
-            let mut identity = String::from("flowspec:");
-            for rule in &flow_spec.rules {
-                match &rule.rule {
-                    Some(api::flow_spec_rule::Rule::IpPrefix(prefix)) => {
-                        identity.push_str(&format!(
-                            "prefix:{}:{}/{}@{};",
-                            prefix.r#type, prefix.prefix, prefix.prefix_len, prefix.offset
-                        ))
-                    }
-                    Some(api::flow_spec_rule::Rule::Component(component)) => {
-                        identity.push_str(&format!("component:{}:", component.r#type));
-                        for item in &component.items {
-                            identity.push_str(&format!("{:x}={:x},", item.op, item.value));
-                        }
-                        identity.push(';');
-                    }
-                    Some(api::flow_spec_rule::Rule::Mac(_)) => identity.push_str("mac;"),
-                    None => identity.push_str("empty-rule;"),
-                }
-            }
-            identity
+            format!("flowspec:{}", component_identity(&flow_spec.rules))
+        }
+        Some(api::nlri::Nlri::VpnFlowSpec(vpn)) => {
+            let rd = match convert::rd_from_api(vpn.rd.as_ref()) {
+                Ok(rd) => rd.to_string(),
+                Err(_) => "<no-rd>".to_owned(),
+            };
+            format!("vpnflowspec:{rd};{}", component_identity(&vpn.rules))
         }
         Some(api::nlri::Nlri::Prefix(prefix)) => {
             format!("prefix:{}/{}", prefix.prefix, prefix.prefix_len)
         }
         _ => "<no-flowspec-nlri>".to_owned(),
     }
+}
+
+fn component_identity(rules: &[api::FlowSpecRule]) -> String {
+    let mut identity = String::new();
+    for rule in rules {
+        match &rule.rule {
+            Some(api::flow_spec_rule::Rule::IpPrefix(prefix)) => identity.push_str(&format!(
+                "prefix:{}:{}/{}@{};",
+                prefix.r#type, prefix.prefix, prefix.prefix_len, prefix.offset
+            )),
+            Some(api::flow_spec_rule::Rule::Component(component)) => {
+                identity.push_str(&format!("component:{}:", component.r#type));
+                for item in &component.items {
+                    identity.push_str(&format!("{:x}={:x},", item.op, item.value));
+                }
+                identity.push(';');
+            }
+            Some(api::flow_spec_rule::Rule::Mac(_)) => identity.push_str("mac;"),
+            None => identity.push_str("empty-rule;"),
+        }
+    }
+    identity
 }
 
 #[cfg(test)]
