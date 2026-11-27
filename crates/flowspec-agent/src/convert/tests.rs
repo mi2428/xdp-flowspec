@@ -10,6 +10,76 @@ fn entry_of(rule: &RuleJson) -> PreparedRule {
     prepare_rule(rule).unwrap()
 }
 
+/// RD 65000:1 framing dst 192.0.2.0/24 + ip-protocol tcp (RFC 8955 §8).
+const VPN_HEX: &str = "100000fde8000000010118c00002038106";
+
+fn vpn_rule() -> RuleJson {
+    RuleJson {
+        components: Vec::new(),
+        actions: vec![discard()],
+        nlri_hex: Some(VPN_HEX.to_owned()),
+        family: Some("ipv4".to_owned()),
+        safi: Some(SAFI_FLOW_SPEC_VPN),
+    }
+}
+
+// A SAFI-134 rule decodes its route distinguisher and the components behind
+// it; the RD is the rule's VPN scope and the entry is the one a SAFI-133 rule
+// with the same components produces.
+#[test]
+fn a_safi_134_rule_decodes_its_rd_and_the_same_entry() {
+    let vpn = entry_of(&vpn_rule());
+    assert_eq!(
+        vpn.rd,
+        Some(Rd::As2 {
+            asn: 65000,
+            assigned: 1
+        })
+    );
+
+    let flat = RuleJson {
+        components: Vec::new(),
+        actions: vec![discard()],
+        nlri_hex: Some("080118c00002038106".to_owned()),
+        family: Some("ipv4".to_owned()),
+        safi: None,
+    };
+    let flat = entry_of(&flat);
+    assert_eq!(flat.rd, None);
+    assert_eq!(flat.entry, vpn.entry, "the RD never reaches the entry");
+}
+
+// The SAFI selector is mandatory: without it the RD-framed bytes are read as
+// the global table, which is the widen-the-scope failure the SAFI exists to
+// prevent.
+#[test]
+fn an_rd_framed_nlri_is_not_a_safi_133_rule() {
+    let mut global = vpn_rule();
+    global.safi = None;
+    let err = prepare_rule(&global).unwrap_err();
+    assert!(err.to_string().contains("invalid nlri_hex"), "{err}");
+}
+
+#[test]
+fn a_safi_134_rule_cannot_be_built_from_components() {
+    let mut structured = prefix_rule("192.0.2.0", 24, 25);
+    structured.safi = Some(SAFI_FLOW_SPEC_VPN);
+    let err = prepare_rule(&structured).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("carries its RD-scoped components as nlri_hex"),
+        "{err}"
+    );
+}
+
+#[test]
+fn an_unknown_safi_is_rejected() {
+    let mut rule = prefix_rule("192.0.2.0", 24, 25);
+    rule.safi = Some(135);
+    let err = prepare_rule(&rule).unwrap_err();
+    assert!(err.to_string().contains("unknown safi 135"), "{err}");
+}
+
 #[test]
 fn structured_rule_flattens_into_the_expected_entry() {
     let entry = entry_of(&prefix_rule("192.0.2.0", 24, 443));
@@ -34,6 +104,7 @@ fn nlri_hex_and_structured_forms_build_the_same_entry() {
         actions: vec![discard()],
         nlri_hex: Some("0b0118c00002038106048119".to_owned()),
         family: None,
+        safi: None,
     };
     let structured = rule(vec![
         prefix("dst-prefix", "192.0.2.0", 24),
@@ -202,6 +273,7 @@ fn an_explicit_family_reinterprets_hex_that_decodes_as_both() {
         actions: vec![discard()],
         nlri_hex: Some("03048106".to_owned()),
         family: Some("ipv6".to_owned()),
+        safi: None,
     };
     let entry = entry_of(&rule);
     assert_eq!(
@@ -227,6 +299,7 @@ fn hex_that_only_decodes_under_another_family_is_rejected_with_it_named() {
         actions: vec![discard()],
         nlri_hex: Some("0301080a".to_owned()),
         family: Some("ipv6".to_owned()),
+        safi: None,
     };
     let err = prepare_rule(&rule).unwrap_err();
     assert!(
@@ -240,6 +313,7 @@ fn hex_that_only_decodes_under_another_family_is_rejected_with_it_named() {
         actions: vec![discard()],
         nlri_hex: Some("060da100000005".to_owned()),
         family: Some("ipv4".to_owned()),
+        safi: None,
     };
     let err = prepare_rule(&flow_label).unwrap_err();
     assert!(err.to_string().contains("decode as ipv6"), "{err}");
@@ -252,6 +326,7 @@ fn rejects_hex_that_is_ambiguous_without_a_family() {
         actions: vec![discard()],
         nlri_hex: Some("03048106".to_owned()),
         family: None,
+        safi: None,
     };
     let err = prepare_rule(&ambiguous).unwrap_err();
     assert!(err.to_string().contains("both IPv4 and IPv6"), "{err}");
@@ -471,6 +546,7 @@ fn rejects_hex_with_octets_after_the_nlri() {
         actions: vec![discard()],
         nlri_hex: Some("0b0118c0000203810604811900".to_owned()),
         family: None,
+        safi: None,
     };
     let err = prepare_rule(&extra).unwrap_err();
     assert!(err.to_string().contains("octets after the NLRI"), "{err}");

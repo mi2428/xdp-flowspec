@@ -112,6 +112,7 @@ pub(crate) fn rule(components: Vec<ComponentJson>) -> RuleJson {
         actions: vec![discard()],
         nlri_hex: None,
         family: None,
+        safi: None,
     }
 }
 

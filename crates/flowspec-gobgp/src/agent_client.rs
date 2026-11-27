@@ -83,7 +83,7 @@ impl AgentClient {
     /// Publish every staged change — this client's and any other control
     /// client's, because the agent holds one staging set.
     pub async fn commit(&self) -> Result<()> {
-        let response = self.request(&Request::Commit).await?;
+        let response = self.request(&Request::Commit { vrf: None }).await?;
         if response.ok {
             return Ok(());
         }
@@ -91,7 +91,13 @@ impl AgentClient {
     }
 
     async fn add(&self, rule: RuleJson, commit: bool) -> Result<AddOutcome> {
-        let response = self.request(&Request::AddRule { rule, commit }).await?;
+        let response = self
+            .request(&Request::AddRule {
+                rule,
+                vrf: None,
+                commit,
+            })
+            .await?;
         if response.ok {
             let rule_id = response
                 .rule_id
@@ -116,7 +122,13 @@ impl AgentClient {
     /// so an `unknown_rule` rejection is reported as success. With `commit`
     /// the removal is published to the data plane right away.
     pub async fn del_rule(&self, rule_id: u32, commit: bool) -> Result<()> {
-        let response = self.request(&Request::DelRule { rule_id, commit }).await?;
+        let response = self
+            .request(&Request::DelRule {
+                rule_id,
+                vrf: None,
+                commit,
+            })
+            .await?;
         if response.ok || response.error.as_deref() == Some(UNKNOWN_RULE) {
             return Ok(());
         }
@@ -129,7 +141,7 @@ impl AgentClient {
     /// The rules the agent currently serves, for reconciliation against the
     /// agent's real state instead of the adapter's send history.
     pub async fn dump(&self) -> Result<Vec<DumpedRule>> {
-        let response = self.request(&Request::Dump).await?;
+        let response = self.request(&Request::Dump { vrf: None }).await?;
         if !response.ok {
             bail!("the agent refused to dump: {}", describe(&response));
         }
@@ -196,6 +208,7 @@ mod tests {
             actions: Vec::new(),
             nlri_hex: Some("0b0118c00002038106048119".to_owned()),
             family: Some("ipv4".to_owned()),
+            safi: None,
         }
     }
 
@@ -217,6 +230,7 @@ mod tests {
             request,
             Request::AddRule {
                 rule: rule(),
+                vrf: None,
                 commit: false,
             }
         );
@@ -235,7 +249,7 @@ mod tests {
         let request = server.await.expect("the server task completes");
         std::fs::remove_file(&path).ok();
         let request: Request = serde_json::from_str(request.trim_end()).expect("a JSON request");
-        assert_eq!(request, Request::Commit);
+        assert_eq!(request, Request::Commit { vrf: None });
     }
 
     #[tokio::test]
@@ -278,6 +292,7 @@ mod tests {
             request,
             Request::AddRule {
                 rule: rule(),
+                vrf: None,
                 commit: true,
             }
         );
@@ -303,6 +318,7 @@ mod tests {
             request,
             Request::DelRule {
                 rule_id: 9,
+                vrf: None,
                 commit: true
             }
         );

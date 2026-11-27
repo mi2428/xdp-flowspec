@@ -87,9 +87,11 @@ async fn poll_loop(
         tick.tick().await;
         let socket = socket.clone();
         // The NDJSON client is a blocking unix-socket exchange.
-        let outcome = tokio::task::spawn_blocking(move || client::send(&socket, &Request::Stats))
-            .await
-            .context("the poll task failed")?;
+        let outcome = tokio::task::spawn_blocking(move || {
+            client::send(&socket, &Request::Stats { vrf: None })
+        })
+        .await
+        .context("the poll task failed")?;
         let mut view = state.write().expect("the agent view lock");
         match outcome {
             Ok(response) if response.ok => {

@@ -36,10 +36,17 @@ use flowspec_common::fib::{
     FsRuleEntry, StatsKind, CONTAIN_ROW_CANDIDATES, CONTAIN_ROW_CAPPED, CONTAIN_ROW_FALLBACKS,
     CONTAIN_STATS_ROWS, MAX_CONTAIN_CANDIDATES, MAX_RULES,
 };
-use flowspec_common::proto::{ContainStatsJson, DumpedRule, RuleJson, RuleStatsJson};
+use flowspec_common::proto::{ContainStatsJson, DumpedRule, RuleStatsJson};
+use flowspec_common::wire::Rd;
+
+#[cfg(test)]
+use flowspec_common::proto::RuleJson;
 
 use crate::contain::{publish_order, ContainPlan, SlotKey};
-use crate::convert::{family_name, invalid, prepare_rule, InvalidRule};
+use crate::convert::{family_name, invalid, InvalidRule, PreparedRule};
+
+#[cfg(test)]
+use crate::convert::prepare_rule;
 use crate::dump::rule_json;
 use crate::redirect_table::RedirectTable;
 
@@ -162,6 +169,9 @@ impl<C: Clock> GraceGate<C> {
 #[derive(Debug)]
 pub(crate) enum StoreError {
     InvalidRule(InvalidRule),
+    /// The policy the rule states is already held by this instance, under the
+    /// carried rule id (a second RD mapped to the same VRF states it again).
+    Duplicate(u32),
     TableFull,
     IdExhausted,
     UnknownRule(u32),
@@ -171,7 +181,7 @@ pub(crate) enum StoreError {
 impl StoreError {
     pub(crate) const fn code(&self) -> &'static str {
         match self {
-            Self::InvalidRule(_) => "invalid_rule",
+            Self::InvalidRule(_) | Self::Duplicate(_) => "invalid_rule",
             Self::TableFull => "rule_table_full",
             Self::IdExhausted => "rule_id_exhausted",
             Self::UnknownRule(_) => "unknown_rule",
@@ -184,6 +194,10 @@ impl fmt::Display for StoreError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidRule(err) => write!(formatter, "{err}"),
+            Self::Duplicate(rule_id) => write!(
+                formatter,
+                "the rule duplicates rule {rule_id} (same family, components and actions)"
+            ),
             Self::TableFull => write!(formatter, "the rule table already holds {MAX_RULES} rules"),
             Self::IdExhausted => formatter.write_str("the rule id space is exhausted"),
             Self::UnknownRule(rule_id) => write!(formatter, "no staged rule with id {rule_id}"),
@@ -212,6 +226,10 @@ pub(crate) struct StatsSnapshot {
 struct StagedRule {
     id: u32,
     entry: FsRuleEntry,
+    /// The route distinguisher a SAFI-134 rule was framed with. It stays in
+    /// userspace: it decides nothing on the data plane (the instance already
+    /// scopes the rule) and the entry never carries it.
+    rd: Option<Rd>,
     /// Explicit (REDIR id, ifindex) resolutions from the JSON API.
     redirects: Vec<(u32, u32)>,
     /// Redirect ids without an explicit ifindex; each resolves through the
@@ -315,10 +333,16 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
         self.redirect_table = table;
     }
 
+    /// Stage a rule the caller validated from its JSON form.
+    #[cfg(test)]
     pub(crate) fn add_rule(&mut self, rule: &RuleJson) -> Result<u32, StoreError> {
-        // validate first: a caller that sends an invalid rule while the table
-        // is full deserves invalid_rule, not rule_table_full
-        let prepared = prepare_rule(rule).map_err(StoreError::InvalidRule)?;
+        self.stage(prepare_rule(rule).map_err(StoreError::InvalidRule)?)
+    }
+
+    /// Stage a rule the caller has already validated (the control server
+    /// validates once, so it can route a SAFI-134 rule to the instance its
+    /// route distinguisher maps to).
+    pub(crate) fn stage(&mut self, prepared: PreparedRule) -> Result<u32, StoreError> {
         // An exact duplicate of a rule that is staged, or still published and
         // not staged for removal, can never match traffic the original does
         // not match: it would only burn one of the MAX_RULES slots.
@@ -327,9 +351,7 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
             &prepared.redirects,
             &prepared.pending_redirects,
         ) {
-            return Err(StoreError::InvalidRule(invalid(format!(
-                "the rule duplicates rule {duplicate} (same family, components and actions)"
-            ))));
+            return Err(StoreError::Duplicate(duplicate));
         }
         if self.staged.len() >= MAX_RULES {
             return Err(StoreError::TableFull);
@@ -339,6 +361,7 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
         self.staged.push(StagedRule {
             id,
             entry: prepared.entry,
+            rd: prepared.rd,
             redirects: prepared.redirects,
             pending_redirects: prepared.pending_redirects,
         });
@@ -455,6 +478,7 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
             published.push(StagedRule {
                 id: rule.id,
                 entry: rule.entry,
+                rd: rule.rd,
                 redirects,
                 pending_redirects: Vec::new(),
             });
@@ -653,7 +677,10 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
             .iter()
             .map(|rule| DumpedRule {
                 rule_id: rule.id,
-                rule: rule_json(&rule.entry, &rule.redirects),
+                rule: rule_json(&rule.entry, &rule.redirects, rule.rd),
+                // the store has no name of its own; the server fills it with
+                // the instance the dump was scoped to
+                vrf: flowspec_common::vrf::DEFAULT_VRF.to_owned(),
             })
             .collect();
         (rules, self.committed)

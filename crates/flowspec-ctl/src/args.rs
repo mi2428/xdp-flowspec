@@ -16,6 +16,10 @@ pub struct Args {
     /// Path of the agent's control socket.
     #[arg(long, global = true, value_name = "PATH", default_value = DEFAULT_SOCKET)]
     pub socket: PathBuf,
+    /// VRF instance every request addresses; the `default` instance when
+    /// omitted.
+    #[arg(long, global = true, value_name = "NAME")]
+    pub vrf: Option<String>,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -45,6 +49,10 @@ pub enum Command {
         /// Address family of the NLRI; inferred by the agent when omitted.
         #[arg(long, value_name = "FAMILY")]
         family: Option<Family>,
+        /// SAFI of the NLRI: 134 frames it behind a route distinguisher, which
+        /// decides the VRF instance; 133 (the default) is the global table.
+        #[arg(long, value_name = "SAFI")]
+        safi: Option<u16>,
         /// JSON array of flowspec actions.
         #[arg(long = "action", value_name = "JSON")]
         actions: Option<String>,
@@ -91,6 +99,7 @@ impl Family {
 
 impl Args {
     pub fn request(&self) -> Result<Request> {
+        let vrf = self.vrf.clone();
         match &self.command {
             Command::Add {
                 match_components,
@@ -103,12 +112,15 @@ impl Args {
                     actions: parse_actions(actions)?,
                     nlri_hex: None,
                     family: family.map(|family| family.name().to_owned()),
+                    safi: None,
                 },
+                vrf,
                 commit: *commit,
             }),
             Command::AddNlri {
                 nlri,
                 family,
+                safi,
                 actions,
                 commit,
             } => Ok(Request::AddRule {
@@ -120,17 +132,23 @@ impl Args {
                     },
                     nlri_hex: Some(normalize_hex(nlri)),
                     family: family.map(|family| family.name().to_owned()),
+                    safi: *safi,
                 },
+                vrf,
                 commit: *commit,
             }),
             Command::Del { rule_id, stage } => Ok(Request::DelRule {
                 rule_id: *rule_id,
+                vrf,
                 commit: !*stage,
             }),
-            Command::Flush { stage } => Ok(Request::Flush { commit: !*stage }),
-            Command::Commit => Ok(Request::Commit),
-            Command::Dump => Ok(Request::Dump),
-            Command::Stats => Ok(Request::Stats),
+            Command::Flush { stage } => Ok(Request::Flush {
+                vrf,
+                commit: !*stage,
+            }),
+            Command::Commit => Ok(Request::Commit { vrf }),
+            Command::Dump => Ok(Request::Dump { vrf }),
+            Command::Stats => Ok(Request::Stats { vrf }),
         }
     }
 }
@@ -297,6 +315,56 @@ mod tests {
         ] {
             assert_eq!(request_json(&argv), want, "{argv:?}");
         }
+    }
+
+    #[test]
+    fn the_vrf_flag_scopes_every_request() {
+        for (argv, want) in [
+            (
+                vec!["--vrf", "blue", "dump"],
+                r#"{"op":"dump","vrf":"blue"}"#,
+            ),
+            (
+                vec!["--vrf", "blue", "stats"],
+                r#"{"op":"stats","vrf":"blue"}"#,
+            ),
+            (
+                vec!["--vrf", "blue", "commit"],
+                r#"{"op":"commit","vrf":"blue"}"#,
+            ),
+            (
+                vec!["--vrf", "blue", "flush"],
+                r#"{"op":"flush","vrf":"blue","commit":true}"#,
+            ),
+            (
+                vec!["--vrf", "blue", "del", "5"],
+                r#"{"op":"del_rule","rule_id":5,"vrf":"blue","commit":true}"#,
+            ),
+            (
+                vec!["--vrf", "blue", "add", "--match", "[]", "--action", "[]"],
+                r#"{"op":"add_rule","rule":{},"vrf":"blue","commit":false}"#,
+            ),
+        ] {
+            assert_eq!(request_json(&argv), want, "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn add_nlri_carries_the_safi_selector() {
+        let json = request_json(&[
+            "add-nlri",
+            "--nlri",
+            "100000fde8000000010118c00002038106",
+            "--family",
+            "ipv4",
+            "--safi",
+            "134",
+            "--commit",
+        ]);
+        assert_eq!(
+            json,
+            r#"{"op":"add_rule","rule":{"nlri_hex":"100000fde8000000010118c00002038106","family":"ipv4","safi":134},"commit":true}"#
+        );
     }
 
     #[test]

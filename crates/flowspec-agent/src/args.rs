@@ -6,9 +6,10 @@ use anyhow::{anyhow, bail, Context, Result};
 pub(crate) const DEFAULT_SOCKET: &str = "/run/flowspec/agent.sock";
 
 pub(crate) const USAGE: &str = "\
-usage: flowspec-agent --iface <IF> [--xdp-mode native|generic] [--socket PATH] [--redirect-table PATH] [--log-level LEVEL]
+usage: flowspec-agent --iface <IF> [--iface <IF> ...] [--vrf-table PATH] [--xdp-mode native|generic] [--socket PATH] [--redirect-table PATH] [--log-level LEVEL]
 
-  --iface <IF>           interface carrying the XDP and TC programs (required)
+  --iface <IF>           interface carrying the XDP and TC programs (required, repeatable)
+  --vrf-table <PATH>     JSON VRF inventory: iface-to-VRF and RD-to-VRF; see README
   --xdp-mode <MODE>      native (driver XDP) or generic (SKB XDP); default generic
   --socket <PATH>        control socket; default /run/flowspec/agent.sock
   --redirect-table <PATH> JSON route-target table for redirect actions; see README
@@ -23,29 +24,35 @@ pub(crate) enum XdpModeChoice {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Args {
-    pub(crate) iface: String,
+    /// The attach list; every interface gets one XDP and one TC program.
+    pub(crate) ifaces: Vec<String>,
     pub(crate) xdp_mode: XdpModeChoice,
     pub(crate) socket: PathBuf,
+    pub(crate) vrf_table: Option<PathBuf>,
     pub(crate) redirect_table: Option<PathBuf>,
     pub(crate) log_level: String,
 }
 
 impl Args {
     pub(crate) fn parse(raw: impl IntoIterator<Item = OsString>) -> Result<Self> {
-        let mut iface = None;
+        let mut ifaces = Vec::new();
         let mut args = Args {
-            iface: String::new(),
+            ifaces: Vec::new(),
             xdp_mode: XdpModeChoice::Generic,
             socket: PathBuf::from(DEFAULT_SOCKET),
+            vrf_table: None,
             redirect_table: None,
             log_level: "info".to_owned(),
         };
         let mut raw = raw.into_iter();
         while let Some(flag) = raw.next() {
             match flag.to_str() {
-                Some("--iface") => iface = Some(value(&mut raw, "--iface")?),
+                Some("--iface") => ifaces.push(value(&mut raw, "--iface")?),
                 Some("--xdp-mode") => args.xdp_mode = parse_mode(&value(&mut raw, "--xdp-mode")?)?,
                 Some("--socket") => args.socket = PathBuf::from(value(&mut raw, "--socket")?),
+                Some("--vrf-table") => {
+                    args.vrf_table = Some(PathBuf::from(value(&mut raw, "--vrf-table")?))
+                }
                 Some("--redirect-table") => {
                     args.redirect_table = Some(PathBuf::from(value(&mut raw, "--redirect-table")?))
                 }
@@ -54,7 +61,10 @@ impl Args {
                 None => bail!("argument {flag:?} is not valid UTF-8\n\n{USAGE}"),
             }
         }
-        args.iface = iface.ok_or_else(|| anyhow!("--iface is required\n\n{USAGE}"))?;
+        if ifaces.is_empty() {
+            bail!("--iface is required\n\n{USAGE}");
+        }
+        args.ifaces = ifaces;
         Ok(args)
     }
 }
@@ -102,11 +112,32 @@ mod tests {
     #[test]
     fn defaults_are_generic_xdp_and_the_run_socket() {
         let args = parse(&["--iface", "eth0"]).unwrap();
-        assert_eq!(args.iface, "eth0");
+        assert_eq!(args.ifaces, vec!["eth0"]);
         assert_eq!(args.xdp_mode, XdpModeChoice::Generic);
         assert_eq!(args.socket, PathBuf::from(DEFAULT_SOCKET));
+        assert_eq!(args.vrf_table, None);
         assert_eq!(args.redirect_table, None);
         assert_eq!(args.log_level, "info");
+    }
+
+    #[test]
+    fn iface_is_repeatable_and_the_vrf_table_takes_a_path() {
+        let args = parse(&[
+            "--iface",
+            "fs-a",
+            "--iface",
+            "fs-e",
+            "--iface",
+            "fs-g",
+            "--vrf-table",
+            "/etc/flowspec/vrf-table.json",
+        ])
+        .unwrap();
+        assert_eq!(args.ifaces, vec!["fs-a", "fs-e", "fs-g"]);
+        assert_eq!(
+            args.vrf_table,
+            Some(PathBuf::from("/etc/flowspec/vrf-table.json"))
+        );
     }
 
     #[test]

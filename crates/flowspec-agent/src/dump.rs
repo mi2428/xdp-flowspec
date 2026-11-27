@@ -2,15 +2,17 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use flowspec_common::fib::{component_value, FsComponent, FsRuleEntry};
 use flowspec_common::nlri::write_nlri_frame;
-use flowspec_common::proto::{ComponentJson, Op, PairJson, RuleJson};
+use flowspec_common::nlri::write_vpn_nlri_frame;
+use flowspec_common::proto::{ComponentJson, Op, PairJson, RuleJson, SAFI_FLOW_SPEC_VPN};
 use flowspec_common::wire::*;
 
 use crate::action::actions_to_json;
 use crate::convert::{family_name, to_hex};
 
-// Two bytes of extended framing plus the largest per-component encoding
-// (type + length + offset octets and 16 pattern bytes for an IPv6 prefix).
-const NLRI_BUFFER: usize = 2 + MAX_COMPONENTS * (3 + 16);
+// Two bytes of extended framing plus the RD of a VPN frame plus the largest
+// per-component encoding (type + length + offset octets and 16 pattern bytes
+// for an IPv6 prefix).
+const NLRI_BUFFER: usize = 2 + RD_LEN + MAX_COMPONENTS * (3 + 16);
 
 fn is_prefix(typ: u8) -> bool {
     typ == T_DST_PREFIX || typ == T_SRC_PREFIX
@@ -20,18 +22,27 @@ fn is_bitmask(typ: u8) -> bool {
     typ == T_TCP_FLAGS || typ == T_FRAGMENT
 }
 
-pub(crate) fn rule_json(entry: &FsRuleEntry, redirects: &[(u32, u32)]) -> RuleJson {
+/// Render a published entry as the JSON a client sent. `rd` is the route
+/// distinguisher the rule was staged with: the re-encoded NLRI is RD-framed
+/// then, so the adapter reads back the exact hex it sent and an operator's
+/// dump shows which RD produced the rule.
+pub(crate) fn rule_json(entry: &FsRuleEntry, redirects: &[(u32, u32)], rd: Option<Rd>) -> RuleJson {
     let family = entry_family(entry);
     let mut rule = RuleJson {
         components: Vec::new(),
         actions: actions_to_json(entry, redirects),
         nlri_hex: None,
         family: Some(family_name(family).to_owned()),
+        safi: rd.map(|_| SAFI_FLOW_SPEC_VPN),
     };
     match entry_to_flowspec(entry, family) {
         Ok(flowspec) => {
             let mut buffer = [0u8; NLRI_BUFFER];
-            match write_nlri_frame(&flowspec, &mut buffer) {
+            let encoded = match rd {
+                Some(rd) => write_vpn_nlri_frame(&VpnFlowspec { rd, flowspec }, &mut buffer),
+                None => write_nlri_frame(&flowspec, &mut buffer),
+            };
+            match encoded {
                 Ok(len) => rule.nlri_hex = Some(to_hex(&buffer[..len])),
                 Err(err) => tracing::warn!(%err, "cannot re-encode the rule NLRI"),
             }

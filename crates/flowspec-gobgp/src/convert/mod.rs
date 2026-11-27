@@ -168,6 +168,7 @@ pub fn rule_from_path(path: &api::Path, family: Family) -> Result<ConvertedRule,
         actions: actions.iter().map(action_json).collect(),
         nlri_hex: Some(nlri_hex.clone()),
         family: Some(family_name(family).to_owned()),
+        safi: None,
     };
     Ok(ConvertedRule {
         nlri_hex,

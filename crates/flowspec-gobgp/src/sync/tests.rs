@@ -69,7 +69,7 @@ impl FakeAgent {
                 let request: Request =
                     serde_json::from_str(line.trim_end()).expect("a JSON request");
                 let response = match &request {
-                    Request::AddRule { rule, commit } => {
+                    Request::AddRule { rule, commit, .. } => {
                         adds += 1;
                         if adds <= reject_adds {
                             Response::err("invalid_rule", "injected failure")
@@ -92,7 +92,9 @@ impl FakeAgent {
                             Response::ok_with_rule_id(rule_id)
                         }
                     }
-                    Request::DelRule { rule_id, commit } => {
+                    Request::DelRule {
+                        rule_id, commit, ..
+                    } => {
                         if shared_staged.lock().await.remove(rule_id).is_none() {
                             Response::err(
                                 "unknown_rule",
@@ -108,7 +110,7 @@ impl FakeAgent {
                             }
                         }
                     }
-                    Request::Commit => {
+                    Request::Commit { .. } => {
                         // the real store publishes or leaves the staging set
                         // untouched; a refused commit must do the same
                         if shared_fail_commits.load(Ordering::SeqCst) > 0 {
@@ -122,14 +124,18 @@ impl FakeAgent {
                             }
                         }
                     }
-                    Request::Dump => {
+                    Request::Dump { .. } => {
                         let stored = shared_active.lock().await.clone();
                         Response {
                             ok: true,
                             rules: Some(
                                 stored
                                     .into_iter()
-                                    .map(|(rule_id, rule)| DumpedRule { rule_id, rule })
+                                    .map(|(rule_id, rule)| DumpedRule {
+                                        rule_id,
+                                        rule,
+                                        vrf: "default".to_owned(),
+                                    })
                                     .collect(),
                             ),
                             active: Some(true),
@@ -138,7 +144,7 @@ impl FakeAgent {
                     }
                     _ => Response::err("bad_request", "unexpected request"),
                 };
-                if !matches!(request, Request::Dump) {
+                if !matches!(request, Request::Dump { .. }) {
                     let snapshot = shared_staged.lock().await.values().cloned().collect();
                     shared_staged_log.lock().await.push(snapshot);
                     log.lock().await.push(request);
@@ -270,6 +276,7 @@ fn nlri_of(path: &api::Path) -> String {
 fn add_rule(rule: RuleJson) -> Request {
     Request::AddRule {
         rule,
+        vrf: None,
         commit: false,
     }
 }
@@ -279,8 +286,13 @@ fn add_rule(rule: RuleJson) -> Request {
 fn del_rule(rule_id: u32) -> Request {
     Request::DelRule {
         rule_id,
+        vrf: None,
         commit: false,
     }
+}
+
+fn commit() -> Request {
+    Request::Commit { vrf: None }
 }
 
 #[tokio::test]
@@ -295,7 +307,7 @@ async fn a_poll_installs_keeps_an_unchanged_rule_and_withdraws_a_gone_route() {
         .await;
     assert_eq!(
         agent.requests().await,
-        vec![add_rule(rule_of(&route)), Request::Commit],
+        vec![add_rule(rule_of(&route)), commit()],
         "the install is staged and the cycle commits it"
     );
     assert_eq!(agent.published().await.len(), 1);
@@ -311,7 +323,7 @@ async fn a_poll_installs_keeps_an_unchanged_rule_and_withdraws_a_gone_route() {
     reconciler.apply(&client, &[], Family::Ipv4).await;
     assert_eq!(
         agent.requests().await,
-        vec![del_rule(1), Request::Commit],
+        vec![del_rule(1), commit()],
         "the removal is staged and the cycle commits it"
     );
     assert!(agent.published().await.is_empty());
@@ -333,11 +345,7 @@ async fn changed_actions_replace_the_rule() {
         .await;
     assert_eq!(
         agent.requests().await,
-        vec![
-            add_rule(rule_of(&route(2_000.0))),
-            del_rule(1),
-            Request::Commit,
-        ],
+        vec![add_rule(rule_of(&route(2_000.0))), del_rule(1), commit(),],
         "the new rule is staged before the old rule's removal, and one commit publishes both"
     );
     let published = agent.published().await;
@@ -417,7 +425,7 @@ async fn an_interrupted_replacement_is_collapsed_on_the_next_poll() {
         .await;
     assert_eq!(
         agent.requests().await,
-        vec![del_rule(1), Request::Commit],
+        vec![del_rule(1), commit()],
         "the orphaned rule is withdrawn and the new one is kept, in one commit"
     );
     let published = agent.published().await;
@@ -472,7 +480,7 @@ async fn a_full_table_withdraws_the_old_rule_then_commits_the_replacement() {
             add_rule(rule_of(&route(2_000.0))),
             del_rule(1),
             add_rule(rule_of(&route(2_000.0))),
-            Request::Commit,
+            commit(),
         ],
         "the full table rejects the replacement, the withdrawal frees its slot, and the one commit publishes both"
     );
@@ -502,7 +510,7 @@ async fn a_withdraw_path_deletes_the_rule() {
     reconciler.apply(&client, &[withdrawn], Family::Ipv4).await;
     assert_eq!(
         agent.requests().await,
-        vec![del_rule(1), Request::Commit],
+        vec![del_rule(1), commit()],
         "the withdraw path stages the removal and the cycle commits it"
     );
     assert!(agent.published().await.is_empty());
@@ -528,7 +536,7 @@ async fn a_rejected_install_is_retried_on_the_next_poll() {
         .await;
     assert_eq!(
         agent.requests().await,
-        vec![add_rule(rule_of(&route(1_000.0))), Request::Commit],
+        vec![add_rule(rule_of(&route(1_000.0))), commit()],
         "a rejected rule is staged and published again on the next poll"
     );
     assert_eq!(agent.published().await.len(), 1);
@@ -556,7 +564,7 @@ async fn an_agent_that_lost_its_state_is_repaired() {
     let requests = agent.requests().await;
     assert_eq!(
         requests,
-        vec![add_rule(rule_of(&route(1_000.0))), Request::Commit],
+        vec![add_rule(rule_of(&route(1_000.0))), commit()],
         "the route is staged again and the cycle commits it"
     );
     assert_eq!(agent.published().await.len(), 1);
@@ -574,7 +582,7 @@ async fn a_second_path_for_the_same_nlri_is_ignored() {
     let requests = agent.requests().await;
     assert_eq!(
         requests,
-        vec![add_rule(rule_of(&route(1_000.0))), Request::Commit],
+        vec![add_rule(rule_of(&route(1_000.0))), commit()],
         "only the first path is staged"
     );
     let published = agent.published().await;
@@ -612,7 +620,7 @@ async fn a_redirect_rule_needs_a_configured_egress_interface() {
     installed.actions[0].ifindex = Some(5);
     assert_eq!(
         agent.requests().await,
-        vec![add_rule(installed), Request::Commit],
+        vec![add_rule(installed), commit()],
         "the ifindex is filled at staging time"
     );
     let published = agent.published().await;
@@ -700,7 +708,7 @@ async fn a_cycle_publishes_every_staged_change_with_one_commit() {
         vec![
             add_rule(rule_of(&route(1_000.0))),
             add_rule(rule_of(&other_route())),
-            Request::Commit,
+            commit(),
         ],
         "two installs share the cycle's commit"
     );
@@ -717,14 +725,14 @@ async fn a_cycle_publishes_every_staged_change_with_one_commit() {
             del_rule(1),
             add_rule(rule_of(&third_route())),
             del_rule(2),
-            Request::Commit,
+            commit(),
         ],
         "one commit publishes the replacement, the install and the withdrawal"
     );
     assert_eq!(
         requests
             .iter()
-            .filter(|request| matches!(request, Request::Commit))
+            .filter(|request| matches!(request, Request::Commit { .. }))
             .count(),
         1,
         "a reconcile cycle publishes once"
@@ -786,7 +794,7 @@ async fn a_crash_before_the_commit_is_repaired_on_the_next_poll() {
         .await;
     assert_eq!(
         agent.requests().await,
-        vec![Request::Commit],
+        vec![commit()],
         "the next poll publishes the staging set the crash left behind"
     );
     assert_eq!(agent.published().await.len(), 1);
@@ -838,12 +846,12 @@ async fn a_table_sized_reconcile_publishes_with_one_commit() {
     assert_eq!(
         requests
             .iter()
-            .filter(|request| matches!(request, Request::Commit))
+            .filter(|request| matches!(request, Request::Commit { .. }))
             .count(),
         1,
         "the whole reconcile publishes once"
     );
-    assert_eq!(*requests.last().expect("a request"), Request::Commit);
+    assert_eq!(*requests.last().expect("a request"), commit());
     assert_eq!(agent.published().await.len(), 1024);
 }
 
@@ -869,7 +877,7 @@ async fn a_full_table_mid_batch_publishes_the_rules_staged_before_it() {
         vec![
             add_rule(rule_of(&route(1_000.0))),
             add_rule(rule_of(&other_route())),
-            Request::Commit,
+            commit(),
             add_rule(rule_of(&third_route())),
         ],
         "the rule that fit is published at the full table, and the rest is still reported per rule"
@@ -902,7 +910,7 @@ async fn a_failed_commit_is_retried_before_the_next_poll_reconciles() {
         .await;
     assert_eq!(
         agent.requests().await,
-        vec![add_rule(rule_of(&route)), Request::Commit],
+        vec![add_rule(rule_of(&route)), commit()],
         "the commit that failed published nothing"
     );
     assert!(agent.published().await.is_empty());
@@ -912,7 +920,7 @@ async fn a_failed_commit_is_retried_before_the_next_poll_reconciles() {
         .await;
     assert_eq!(
         agent.requests().await,
-        vec![Request::Commit],
+        vec![commit()],
         "the next poll publishes the staged rule before it looks at the snapshot"
     );
     let published = agent.published().await;

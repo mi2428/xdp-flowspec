@@ -105,7 +105,7 @@ impl TableEntry {
 }
 
 /// The parsed operator table: (REDIR id, egress ifindex) pairs.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct RedirectTable {
     entries: Vec<(u32, u32)>,
 }
