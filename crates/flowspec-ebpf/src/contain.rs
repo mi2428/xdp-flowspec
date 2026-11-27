@@ -268,6 +268,12 @@ pub(crate) unsafe extern "C" fn contain_scan_cb(index: u64, _ctx: u64) -> u64 {
 /// while the composed entry verifies at ~773k — the constant count plus the
 /// `planned` guard keeps the counter's range known, which is what the shipped
 /// walk's `bpf_loop(TIER_SLOTS, ..)` relies on too.
+///
+/// The body is inlined into the entry rather than left as a callee: measured on
+/// kernel 7.2.11, the same graph behind one call boundary verified at 831,856
+/// processed instructions where the inline shape verifies at ~772,829, and that
+/// 59k is more than the 27,171 the 800,000 guard has left.
+#[inline(always)]
 pub fn contain_walk<P: PktIo>(io: &P) -> ContainOutcome {
     if !engine::begin(io) {
         return ContainOutcome::BeginFailed;
