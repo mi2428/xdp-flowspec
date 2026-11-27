@@ -93,7 +93,7 @@ impl AgentClient {
     }
 
     /// Stage a rule without publishing it, so a batch of changes lands with
-    /// one [`Self::commit`]. A full rule table and a rule the agent already
+    /// one [`Self::commit_in`]. A full rule table and a rule the agent already
     /// holds are distinct outcomes: the first needs a slot freed, the second
     /// only needs the staging set published.
     pub async fn stage_add_rule(&self, rule: RuleJson) -> Result<AddOutcome> {
