@@ -3,6 +3,8 @@
 //! flowspec-agent, flowspecctl and flowspec-gobgp.
 //!
 //! JSON shapes (request → response):
+//!
+//! ```text
 //!   {"op":"add_rule","rule":{...},"commit":true}          → {"ok":true,"rule_id":3,"vrf":"blue"}
 //!   {"op":"del_rule","rule_id":3,"vrf":"blue","rd":"65000:1","commit":true}
 //!                                                          → {"ok":true,"vrf":"blue"}
@@ -12,6 +14,7 @@
 //!   {"op":"dump","all":true}                              → {"ok":true,"rules":[{...,"vrf":"blue"}]}
 //!   {"op":"stats"}                                         → {"ok":true,"stats":[...],"global":{...},"contain":{...}}
 //!   error                                                  → {"ok":false,"error":"...","message":"..."}
+//! ```
 //!
 //! del_rule/flush default to staging-only (commit:false) for backward
 //! compatibility; send "commit":true (flowspecctl does by default) to publish
