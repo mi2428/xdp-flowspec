@@ -1839,7 +1839,14 @@ scenario_s34() {
     # the measured rate is a floor on the walk, not its ceiling.
     offer_count=500000
     offer_pps=100000
-    send_flow --port 18383 --count "$offer_count" --pps "$offer_pps" >/tmp/s34-send.log 2>&1
+    # The sender is pinned the way S76/S51 and the rate receipts pin theirs: the
+    # paced loop needs a protected CPU against the guest's other work (the agent's
+    # threads, the receiver, the vhost threads), and an unpaced-capable host CPU
+    # held the rate-bench's paced legs at exactly the offer. An unpinned sender
+    # degraded to 2,467 pps under the 16,383-rule battery load (202602 ms for
+    # 500,000 packets) while the walk absorbed every packet - the offer assertion
+    # would have blamed the sender for a scheduling artifact.
+    send_flow --cpu 0 --port 18383 --count "$offer_count" --pps "$offer_pps" >/tmp/s34-send.log 2>&1
     # `send` prints `SENDCLOCK elapsed_ms=<n> achieved_pps=<n>` once its paced
     # loop ends (crates/flowspec-qa/src/main.rs), and this measured window is
     # the divisor below; the extraction keeps last_recv's sed shape so the whole
