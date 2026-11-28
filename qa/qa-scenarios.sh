@@ -4816,6 +4816,230 @@ scenario_s65() {
     fi
 }
 
+# --- S66: the containment fast path's rate (F080-17, study-080 performance.md
+# F1). S34 fills one /32, so its packets plan 16,384 candidates, overflow the
+# 64-candidate cap and the rate it publishes is the tier chain's floor; S59
+# proves the inclusive cap with ten packets at 100 pps. This scenario fills the
+# shape the design is for and measures the walked rate at 1, 16 and 64
+# candidates ---
+
+# 4,096 /32 rules over 64 distinct /24 buckets: one /32 bucket of 64
+# distinct-port rules per 10.(64+k).0.0/24, so the trie and the bucket table
+# carry many buckets, none near the cap. The probe destination has to be the
+# topology's $B_IP (the sender takes no other destination), so the three
+# measured shapes are three rule counts on that one /32: 1, 16 and 64
+# candidates, the last being the cap itself.
+S66_FILL_NETS=64
+S66_FILL_PER_NET=64
+S66_FILL_RULES=$((S66_FILL_NETS * S66_FILL_PER_NET))
+S66_PROBE_PORT=34064
+S66_OFFER=200000
+S66_OFFER_PPS=100000
+
+# The QA initramfs has busybox `date`, whose strftime has no %N, so the
+# centisecond clock in /proc/uptime is the only sub-second timer here; the
+# kernel always prints it as "<seconds>.<centiseconds>".
+s66_uptime_ms() {
+    u=$(cut -d' ' -f1 /proc/uptime)
+    case "$u" in
+    *.*) ;;
+    *) u=$u.00 ;;
+    esac
+    printf '%s\n' "$(( ${u%%.*} * 1000 + ${u#*.} * 10 ))"
+}
+
+# Stage discard rules on dst-ports <first>..<last> under $B_IP/32, with the
+# sample rule at the bucket's highest port ($S66_PROBE_PORT): the sort is the
+# dst-port value (S34 leans on the same order to put its sample rule in the
+# table's last slot), so the sample rule evaluates last and every walked
+# packet reads the whole bucket before it matches. Leaves the sample rule's id
+# in s66_sample and a rejection note in s66_reject.
+s66_probe_bucket() {
+    first=$1
+    last=$2
+    port=$first
+    while [ "$port" -le "$last" ]; do
+        if [ "$port" -eq "$S66_PROBE_PORT" ]; then
+            action='[{"kind":"traffic-action","sample":true}]'
+        else
+            action='[{"kind":"discard"}]'
+        fi
+        match='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":'"$port"'}]'
+        rid=$(ctl add --match "$match" --action "$action" 2>/tmp/s66-probe.err |
+            sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p')
+        if [ -z "$rid" ]; then
+            s66_reject="dst-port $port: $(cat /tmp/s66-probe.err)"
+            return 1
+        fi
+        if [ "$port" -eq "$S66_PROBE_PORT" ]; then
+            s66_sample=$rid
+        fi
+        port=$((port + 1))
+    done
+    return 0
+}
+
+scenario_s66() {
+    name="S66 containment-fast-path-rate"
+    if ! start_metrics; then
+        fail "$name" "the metrics endpoint never reported a successful poll: $(tail -1 /tmp/contain-metrics.log 2>/dev/null)"
+        return
+    fi
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    staged=0
+    net=0
+    while [ "$net" -lt "$S66_FILL_NETS" ]; do
+        addr=$((64 + net))
+        base_port=$((2000 + net * S66_FILL_PER_NET))
+        per=0
+        while [ "$per" -lt "$S66_FILL_PER_NET" ]; do
+            port=$((base_port + per))
+            match='[{"type":"dst-prefix","addr":"10.'"$addr"'.0.1","prefix_len":32},{"type":"dst-port","op":"eq","value":'"$port"'}]'
+            id=$(ctl add --match "$match" --action '[{"kind":"discard"}]' 2>/tmp/s66-add.err |
+                sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p')
+            if [ -z "$id" ]; then
+                stop_metrics
+                fail "$name" "the agent rejected fill rule $staged (10.$addr.0.1 dst-port $port): $(cat /tmp/s66-add.err)"
+                ctl flush >/dev/null 2>&1
+                ctl commit >/dev/null 2>&1
+                return
+            fi
+            staged=$((staged + 1))
+            per=$((per + 1))
+        done
+        net=$((net + 1))
+    done
+    ctl commit >/dev/null 2>&1
+    installed=$(dump_count)
+
+    reason=""
+    [ "$staged" = "$S66_FILL_RULES" ] || reason="$reason fill-staged=$staged-want=$S66_FILL_RULES"
+    [ "$installed" = "$S66_FILL_RULES" ] || reason="$reason fill-installed=$installed-want=$S66_FILL_RULES"
+
+    # The probe rules are grown in ascending order on the one bucket the plan
+    # reads for $B_IP, so each point adds only what the next candidate count
+    # needs and the sample rule's id and counter survive across the points:
+    # 1 candidate is the sample rule alone, 16 adds 34049..34063, 64 adds the
+    # rest of 34001..34048 (the cap S59 proves inclusive).
+    probe_base=$((S66_PROBE_PORT - 63))
+    s66_sample=""
+    for cand in 1 16 64; do
+        case "$cand" in
+        1)
+            first_port=$S66_PROBE_PORT
+            last_port=$S66_PROBE_PORT
+            ;;
+        16)
+            first_port=$((S66_PROBE_PORT - 15))
+            last_port=$((S66_PROBE_PORT - 1))
+            ;;
+        64)
+            first_port=$probe_base
+            last_port=$((S66_PROBE_PORT - 16))
+            ;;
+        esac
+        if ! s66_probe_bucket "$first_port" "$last_port"; then
+            reason="$reason probe-rule-rejected-at-$cand:$s66_reject"
+            break
+        fi
+        ctl commit >/dev/null 2>&1
+        installed=$(dump_count)
+        [ "$installed" = "$((S66_FILL_RULES + cand))" ] ||
+            reason="$reason installed-at-$cand=$installed-want=$((S66_FILL_RULES + cand))"
+
+        # Warm the flow: the first packet of a burst pays the neighbour and
+        # socket setup the walk never sees, and the base counters must not
+        # carry it.
+        send_flow --port "$S66_PROBE_PORT" --count 10 --pps 100 >/dev/null 2>&1
+        # The exporter polls once a second, so a scrape taken right after the
+        # warm burst can still be the previous poll: read until two scrapes
+        # agree, which is the counter state the measured window starts from.
+        base=""
+        prev=""
+        tries=0
+        while [ "$tries" -lt 6 ]; do
+            base=$(contain_counters) || base=""
+            if [ -n "$base" ] && [ "$base" = "$prev" ]; then
+                break
+            fi
+            prev=$base
+            sleep 1
+            tries=$((tries + 1))
+        done
+        if [ -z "$base" ]; then
+            reason="$reason containment-series-missing-at-$cand"
+            break
+        fi
+        sample_base=$(rule_stat "$s66_sample" 4)
+
+        recv_in_netns --bind "$B_IP" --port "$S66_PROBE_PORT" --timeout 3 \
+            --expect $((S66_OFFER + 1)) >/tmp/s66-recv-"$cand".log 2>&1 &
+        recv_pid=$!
+        sleep 1
+        # The offer is paced so the window's input rate is known: the walk, not
+        # a free-running burst, is what the qdisc sheds, so what it absorbs is
+        # the number the counters show. The shape is S34's -- a receiver whose
+        # expectation exceeds the offer (qa-scenarios.sh:1823), a paced send
+        # (:1835), the counter read (:1840), pps (:1844) and the walk and
+        # delivery floors (:1848-1849) -- except that the divisor is the
+        # measured send duration instead of S34's nominal 5 s: the sender prints
+        # no elapsed time, the gap study F4 records.
+        t0=$(s66_uptime_ms)
+        send_flow --port "$S66_PROBE_PORT" --count "$S66_OFFER" --pps "$S66_OFFER_PPS" \
+            >/tmp/s66-send-"$cand".log 2>&1
+        t1=$(s66_uptime_ms)
+        # The expectation exceeds the offer, so the receiver runs its full
+        # silence window and reports the delivered count at exit (S34).
+        wait "$recv_pid" 2>/dev/null || true
+        elapsed_ms=$((t1 - t0))
+        delivered=$(last_recv /tmp/s66-recv-"$cand".log | sed -n 's/^RECV count=\([0-9][0-9]*\).*$/\1/p')
+        after=$(contain_counters) || after=""
+        deltas=$(contain_deltas "$base" "$after") || true
+        walked=$(counter_at "$deltas" 1)
+        fallbacks=$(counter_at "$deltas" 2)
+        candidate_total=$(counter_at "$deltas" 3)
+        sample_after=$(rule_stat "$s66_sample" 4)
+        sampled=""
+        case "$sample_base$sample_after" in
+        *[!0-9]* | '') ;;
+        *) sampled=$((sample_after - sample_base)) ;;
+        esac
+
+        case "$walked$fallbacks$candidate_total" in
+        *[!0-9]* | '')
+            reason="$reason counters-at-$cand-missing:[$deltas]"
+            ;;
+        *)
+            [ "$elapsed_ms" -gt 0 ] || elapsed_ms=1
+            pps=$((walked * 1000 / elapsed_ms))
+            hint "S66 counters: candidates=$cand pps=$pps"
+            hint "S66 window: walked=$walked fallbacks=$fallbacks candidate_total=$candidate_total delivered=$delivered sampled=${sampled:-none} offer=$S66_OFFER@$S66_OFFER_PPS elapsed=${elapsed_ms}ms"
+            [ "$walked" -ge 1000 ] 2>/dev/null ||
+                reason="$reason walked-at-$cand=$walked below the 1,000-packet floor for the measured window"
+            [ "$fallbacks" = 0 ] ||
+                reason="$reason fallbacks-at-$cand=$fallbacks-want=0 (the bucket is the fast path, not the tier chain)"
+            [ "$candidate_total" = "$((cand * walked))" ] ||
+                reason="$reason candidate-total-at-$cand=$candidate_total-want=$((cand * walked)) (the plan carried $cand candidates per packet)"
+            [ "$sampled" = "$walked" ] ||
+                reason="$reason sampled-at-$cand=${sampled:-none}-want=$walked (the last-port sample rule sees every walked packet)"
+            ;;
+        esac
+        [ "$delivered" -ge 1000 ] 2>/dev/null ||
+            reason="$reason delivered-at-$cand=${delivered:-none} below the receiver sanity floor:$(last_recv /tmp/s66-recv-"$cand".log)"
+    done
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    stop_metrics
+
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
 # --- S67: the restart era of a VPN rule (F080-29/F080-30). The pinned maps
 # carry neither rule ids nor route distinguishers, so the rehydrated rule
 # enforces without its RD until the adapter re-states the policy and the store
