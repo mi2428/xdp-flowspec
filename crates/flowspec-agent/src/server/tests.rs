@@ -821,18 +821,40 @@ async fn a_conflicting_action_is_refused_under_its_own_code() {
         .await;
     assert_eq!(added.rule_id, Some(1));
 
+    // The staged working area accepts the second rule transiently; the
+    // ambiguity must never publish, so the refusal surfaces on the commit
+    // that would publish both, under its own error code.
     let mut conflicting = prefix_rule("192.0.2.0", 24, 25);
     conflicting.actions = vec![redirect(5, 2)];
-    let refused = client.send(&add(conflicting, false)).await;
+    let staged = client.send(&add(conflicting, false)).await;
+    assert!(staged.ok, "{staged:?}");
+    assert_eq!(staged.rule_id, Some(2));
+
+    let refused = client
+        .send(&Request::Commit {
+            vrf: None,
+            rd: None,
+        })
+        .await;
     assert!(!refused.ok, "{refused:?}");
     assert_eq!(refused.error.as_deref(), Some("conflicting_action"));
-    assert_eq!(refused.rule_id, None, "no rule was staged for this add");
     assert!(
         refused
             .message
             .as_deref()
-            .is_some_and(|message| message.contains("rule 1")),
+            .is_some_and(|message| message.contains("rules 1, 2")),
         "{refused:?}"
+    );
+
+    // the ambiguous set never published: the dump still serves rule 1 only
+    let dumped = client.send(&dump()).await;
+    assert!(dumped.ok, "{dumped:?}");
+    assert!(
+        !dumped
+            .message
+            .as_deref()
+            .is_some_and(|message| message.contains("rule 2")),
+        "the refused rule never published: {dumped:?}"
     );
 
     control.abort();
