@@ -1158,20 +1158,30 @@ mod tests {
         }
     }
 
-    // RFC 8955 §4.2.1.2 Figure 3: the second reserved zero bit (0x04, the
-    // numeric lt position) is ignored on decoding and re-encoded as 0, so the
-    // canonical form wins the RFC 8955 §5.1 memcmp ordering.
+    // RFC 8955 §4.2.2.9/§4.2.2.12: types 9 and 12 take bitmask_op only, so the
+    // second reserved-zero bit (0x04, numeric_op's lt) marks a numeric
+    // comparison this component cannot carry. Reinterpreting it as a mask test
+    // would change the meaning the peer encoded, so decode refuses it.
     #[test]
-    fn bitmask_reserved_bit_is_dropped() {
+    fn bitmask_lt_position_is_rejected() {
         let framed = [0x03, 0x09, 0x84, 0x02];
-        let (fs, consumed) = parse_nlri_frame(&framed, Family::Ipv4).unwrap();
-        assert_eq!(consumed, framed.len());
-        let pair = fs.components[0].pairs[0];
-        assert_eq!(pair.op, OP_END);
-        assert_eq!(pair.value, 0x02);
-        let mut out = [0u8; 16];
-        let n = write_nlri_frame(&fs, &mut out).unwrap();
-        assert_eq!(&out[..n], &[0x03, 0x09, 0x80, 0x02]);
+        assert_eq!(
+            parse_nlri_frame(&framed, Family::Ipv4).unwrap_err(),
+            NlriError::BadValue
+        );
+        // the same bit on the fragment component, and combined with the NOT
+        // bit so only 0x04 separates it from a legal bitmask op
+        for framed in [[0x03, 0x0c, 0x84, 0x02], [0x03, 0x0c, 0x86, 0x02]] {
+            assert_eq!(
+                parse_nlri_frame(&framed, Family::Ipv4).unwrap_err(),
+                NlriError::BadValue,
+                "framed={framed:02x?}"
+            );
+        }
+        // the bitmask NOT+M shape with the same operand still decodes
+        let (fs, _) = parse_nlri_frame(&[0x03, 0x0c, 0x83, 0x02], Family::Ipv4).unwrap();
+        assert_eq!(fs.components[0].pairs[0].op, OP_END | OP_NOT | OP_MATCH);
+        assert_eq!(fs.components[0].pairs[0].value, 0x02);
     }
 
     // RFC 8956 §3.1: padding bits MUST be 0 on encoding and are ignored on

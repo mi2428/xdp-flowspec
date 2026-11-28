@@ -32,7 +32,8 @@ pub const OP_LEN_SHIFT: u8 = 4;
 pub const OP_RESERVED: u8 = 0x08;
 /// The second reserved zero bit of `bitmask_op` (the `lt` position of
 /// `numeric_op`, 0x04): MUST be 0 on encoding and ignored on decoding, so
-/// bitmask components clear it during canonicalization.
+/// bitmask components reject it during canonicalization — a set bit is a
+/// numeric comparison the bitmask-only types 9 and 12 cannot carry.
 pub const OP_BITMASK_RESERVED: u8 = 0x04;
 /// Bitmask NOT bit (0x02): inverts the match result (RFC 8955 §4.2.1.2).
 pub const OP_NOT: u8 = 0x02;
@@ -307,8 +308,10 @@ impl ComponentSpec {
     }
 
     /// Build a pair component from `pairs`, canonicalising the operator
-    /// octets (dropping reserved bits and a leading AND) and rejecting
-    /// more than [`MAX_PAIRS`] entries.
+    /// octets (dropping reserved bits and a leading AND) and rejecting more
+    /// than [`MAX_PAIRS`] entries. A type that encodes bitmask_op only
+    /// (TCP flags, fragment) also rejects a set numeric `lt` bit, which its
+    /// operator format leaves reserved.
     pub fn pairs(typ: u8, pairs: &[Pair]) -> Result<Self, NlriError> {
         if pairs.len() > MAX_PAIRS {
             return Err(NlriError::TooManyPairs);
@@ -318,13 +321,14 @@ impl ComponentSpec {
         // Canonical operator bytes: the reserved bit is dropped ("MUST be
         // ignored during decoding", §4.2.1.1/§4.2.1.2) and the first pair
         // never carries the AND bit, so stored entries, re-encoded NLRI and
-        // the memcmp ordering all stay normalized. Bitmask components also
-        // drop their second reserved zero bit (0x04), which numeric
-        // components use for `lt`.
+        // the memcmp ordering all stay normalized. Types 9 and 12 are
+        // bitmask_op-only (§4.2.2.9/§4.2.2.12), so a set `lt` position there
+        // is a numeric operator they cannot carry and is rejected rather
+        // than reinterpreted by the bitmask matcher.
         for (i, pair) in out[..pairs.len()].iter_mut().enumerate() {
             pair.op &= !OP_RESERVED;
-            if typ == T_TCP_FLAGS || typ == T_FRAGMENT {
-                pair.op &= !OP_BITMASK_RESERVED;
+            if (typ == T_TCP_FLAGS || typ == T_FRAGMENT) && pair.op & OP_BITMASK_RESERVED != 0 {
+                return Err(NlriError::BadValue);
             }
             if i == 0 {
                 pair.op &= !OP_AND;
@@ -900,6 +904,91 @@ mod tests {
         assert!(bitmask_pair_matches(OP_MATCH | OP_NOT, 0b1000, 0b0010));
         assert!(bitmask_pair_matches(OP_NOT, 0b0000, 0b0010));
         assert!(!bitmask_pair_matches(OP_NOT, 0b1010, 0b0010));
+    }
+
+    // RFC 8955 §4.2.2.9/§4.2.2.12 define types 9 and 12 as bitmask_op-only, so
+    // bit 0x04 — numeric_op's `lt` and bitmask_op's second reserved-zero bit —
+    // cannot belong to a conforming pair. The evaluator reads these types with
+    // the bitmask matcher, which has no `lt` at all, so accepting the bit would
+    // silently turn a numeric comparison into a different mask test; the
+    // decode refuses it instead. Bits 0x02 and 0x01 are not refused: bitmask_op
+    // defines those same positions as NOT and M, so their bytes are legal
+    // bitmask encodings and a numeric intent cannot be told from them.
+    #[test]
+    fn bitmask_components_refuse_the_numeric_lt_bit() {
+        for typ in [T_TCP_FLAGS, T_FRAGMENT] {
+            for op in [0x04u8, 0x05, 0x06, 0x07, 0x84, 0x85, 0xc5, 0x97] {
+                assert_eq!(
+                    ComponentSpec::pairs(typ, &[Pair { op, value: 0x02 }]).unwrap_err(),
+                    NlriError::BadValue,
+                    "typ={typ} op={op:#04x} must be refused, not reinterpreted"
+                );
+            }
+        }
+        // the same operator octets reach the same verdict through the wire
+        // decode of a one-pair fragment and a one-pair TCP flags component
+        for framed in [
+            &[0x03u8, 0x0c, 0x84, 0x02][..],
+            &[0x03, 0x09, 0x84, 0x02][..],
+            &[0x04, 0x09, 0x97, 0x02, 0x01][..],
+        ] {
+            assert_eq!(
+                crate::nlri::parse_nlri_frame(framed, Family::Ipv4).unwrap_err(),
+                NlriError::BadValue,
+                "framed={framed:02x?}"
+            );
+        }
+    }
+
+    // The bitmask_op shapes RFC 8955 §4.2.1.2 defines still decode for types 9
+    // and 12 — any-of (m=0), match-all (m=1) and both NOT forms — and the
+    // matcher keeps reading them as the sender wrote them.
+    #[test]
+    fn bitmask_components_still_decode_bitmask_shapes() {
+        use crate::nlri::parse_nlri_frame;
+        // {type 12, op, mask 0x02}: every not/m combination, with END set
+        for (op, data, want) in [
+            (0x80u8, 0x02u8, true), // m=0: any bit of the mask set
+            (0x80, 0x01, false),
+            (0x81, 0x02, true), // m=1: every mask bit set
+            (0x81, 0x03, true),
+            (0x81, 0x01, false),
+            (0x82, 0x01, true), // NOT of m=0
+            (0x82, 0x02, false),
+            (0x83, 0x01, true), // NOT of m=1
+            (0x83, 0x03, false),
+        ] {
+            let framed = [0x03, 0x0c, op, 0x02];
+            let (fs, consumed) = parse_nlri_frame(&framed, Family::Ipv4).unwrap();
+            assert_eq!(consumed, framed.len());
+            let pair = fs.components[0].pairs[0];
+            assert_eq!(pair.op, op, "op={op:#04x}");
+            assert_eq!(pair.value, 0x02);
+            assert_eq!(
+                bitmask_pair_matches(pair.op, u64::from(data), pair.value),
+                want,
+                "op={op:#04x} data={data:#04x}"
+            );
+        }
+        // the two-octet TCP flag form (len=01) stays available
+        let framed = [0x04, 0x09, 0x91, 0x01, 0x02];
+        let (fs, consumed) = parse_nlri_frame(&framed, Family::Ipv4).unwrap();
+        assert_eq!(consumed, framed.len());
+        assert_eq!(fs.components[0].pairs[0].op, 0x91);
+        assert_eq!(ComponentSpec::pair_value_len(0x91), 2);
+        // an AND-joined second pair keeps its join bit (the first pair has no
+        // END, the last one carries it with the join)
+        let framed = [0x05, 0x09, 0x01, 0x02, 0xc1, 0x10];
+        let (fs, consumed) = parse_nlri_frame(&framed, Family::Ipv4).unwrap();
+        assert_eq!(consumed, framed.len());
+        assert_eq!(fs.components[0].pair_count, 2);
+        assert_eq!(fs.components[0].pairs[0].op, OP_MATCH);
+        assert_eq!(fs.components[0].pairs[1].op, OP_END | OP_AND | OP_MATCH);
+        // the reserved bit shared with numeric_op (0x08) is still ignored
+        let framed = [0x03, 0x09, 0x88, 0x02];
+        let (fs, consumed) = parse_nlri_frame(&framed, Family::Ipv4).unwrap();
+        assert_eq!(consumed, framed.len());
+        assert_eq!(fs.components[0].pairs[0].op, OP_END);
     }
 
     // RFC 8955 §4.2.1.1: "The AND operator has higher priority than OR".
