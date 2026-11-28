@@ -151,7 +151,8 @@ fn validate_pair_constraints(
 /// Apply the RFC decode rules that transform (not reject) an operand: DSCP
 /// values beyond the 6 code points are treated as 0 (§4.2.2.11), and the
 /// fragment bitmask's undefined bits are ignored (§4.2.2.12 Figure 4; the
-/// IPv6 operand has no DF bit, RFC 8956 §3.6 Figure 1).
+/// IPv6 operand has no DF bit, RFC 8956 §3.6 Figure 1) — except that a mask
+/// left empty is rejected as malformed for either family.
 fn normalize_pair_values(
     typ: u8,
     comp: &mut ComponentSpec,
@@ -165,11 +166,13 @@ fn normalize_pair_values(
                     Family::Ipv4 => u64::from(FRAG_DF | FRAG_ISF | FRAG_FF | FRAG_LF),
                     Family::Ipv6 => u64::from(FRAG_ISF | FRAG_FF | FRAG_LF),
                 };
-                // RFC 8956 §3.6 Figure 1 reserves bit 0. A fragment operand
-                // that normalizes to an empty mask would match every packet
-                // (m=1) or none (m=0) instead of the fragment class it meant,
-                // so it is malformed rather than an always-true component.
-                if family == Family::Ipv6 && pair.value == 0 {
+                // Reserved bits are ignored on decode — 4-7 for IPv4
+                // (§4.2.2.12 Figure 4) and bit 0 for IPv6 (§3.6 Figure 1) —
+                // but a mask left empty names no fragment class, so m=1
+                // would match every packet and m=0 none. That is malformed
+                // rather than an always-true component, and the JSON ingest
+                // path refuses the same operands.
+                if pair.value == 0 {
                     return Err(NlriError::BadValue);
                 }
             }
@@ -1223,6 +1226,47 @@ mod tests {
         let composite = [0x03, 0x0c, 0x81, 0x05];
         let (fs, _) = parse_nlri_frame(&composite, Family::Ipv6).unwrap();
         assert_eq!(fs.components[0].pairs[0].value, u64::from(FRAG_FF));
+    }
+
+    // RFC 8955 §4.2.2.12 Figure 4 reserves bits 4-7 of the IPv4 fragment
+    // mask, so an operand built only from them normalizes to an empty mask:
+    // m=1 then matches every packet and m=0 matches none. Both are refused
+    // for IPv4 exactly as for IPv6, matching the JSON ingest rules.
+    #[test]
+    fn v4_fragment_mask_normalization() {
+        // m=1 over an empty mask matches every packet of the family
+        let only_reserved = [0x03, 0x0c, 0x81, 0x10];
+        assert_eq!(
+            parse_nlri_frame(&only_reserved, Family::Ipv4).unwrap_err(),
+            NlriError::BadValue
+        );
+        // m=0 over an empty mask matches no packet
+        let empty_not_match = [0x03, 0x0c, 0x80, 0x00];
+        assert_eq!(
+            parse_nlri_frame(&empty_not_match, Family::Ipv4).unwrap_err(),
+            NlriError::BadValue
+        );
+        // the same operands stay refused under IPv6
+        assert_eq!(
+            parse_nlri_frame(&only_reserved, Family::Ipv6).unwrap_err(),
+            NlriError::BadValue
+        );
+        assert_eq!(
+            parse_nlri_frame(&empty_not_match, Family::Ipv6).unwrap_err(),
+            NlriError::BadValue
+        );
+        // every bit the IPv4 operand can express still decodes
+        for (operand, want) in [
+            (0x01u8, FRAG_DF),
+            (0x02, FRAG_ISF),
+            (0x04, FRAG_FF),
+            (0x08, FRAG_LF),
+            (0x0f, FRAG_DF | FRAG_ISF | FRAG_FF | FRAG_LF),
+        ] {
+            let framed = [0x03, 0x0c, 0x81, operand];
+            let (fs, _) = parse_nlri_frame(&framed, Family::Ipv4).unwrap();
+            assert_eq!(fs.components[0].pairs[0].value, u64::from(want));
+        }
     }
 
     // RFC 8956 §3.7: the flow label is a 20-bit field; decode keeps accepting
