@@ -2861,20 +2861,21 @@ scenario_s40() {
             reason="$reason $encap-rule-not-installed"
             continue
         fi
+        # The verdict receiver covers the whole burst: a classified frame is
+        # dropped at tc egress and never reaches it.
+        recv_in_netns --bind "$B_IP" --port "$port" --timeout 4 --expect 0 >/tmp/s40-$encap-verdict.log 2>&1 &
+        recv_pid=$!
+        sleep 1
         if ! forge_send --port "$port" --count 20 --pps 100 --encap "$encap" >/tmp/s40-$encap-send.log 2>&1; then
             # A non-zero forge exit is not fatal on its own: the per-rule
-            # counters below are authoritative (a frame a drop rule consumes at
-            # tc egress surfaces as ENOBUFS on the sender yet still bumps the
-            # rule), so the count decides whether the encapsulation was
+            # counters below are authoritative (a frame a drop rule consumes
+            # at tc egress surfaces as ENOBUFS on the sender yet still bumps
+            # the rule), so the count decides whether the encapsulation was
             # classified.
             forge_rc=$?
         else
             forge_rc=0
         fi
-        recv_in_netns --bind "$B_IP" --port "$port" --timeout 2 --expect 0 >/tmp/s40-$encap-verdict.log 2>&1 &
-        recv_pid=$!
-        sleep 1
-        forge_send --port "$port" --count 20 --pps 100 --encap "$encap" >/dev/null 2>&1 || true
         if wait "$recv_pid"; then verdict=ok; else verdict=bad; fi
         dropped=$(rule_stat "$id" 5)
         matched=$(rule_stat "$id" 2)
@@ -2882,12 +2883,11 @@ scenario_s40() {
         ctl del "$id" >/dev/null 2>&1
         ctl commit >/dev/null 2>&1
         [ "$verdict" = ok ] || reason="$reason $encap-verdict=$verdict (the drop rule's frames must never deliver): $(last_recv /tmp/s40-$encap-verdict.log)"
-        dropped=$(rule_stat "$id" 5)
-        matched=$(rule_stat "$id" 2)
         [ "$dropped" = 20 ] || reason="$reason $encap-dropped=$dropped-want=20(forge_rc=$forge_rc log=$(tail -1 /tmp/s40-$encap-send.log))"
         [ "$matched" = 20 ] || reason="$reason $encap-matched=$matched-want=20(forge_rc=$forge_rc)"
         [ "$neg_dropped" = 0 ] || reason="$reason $encap-negative-control-leaked=$neg_dropped-want=0"
     done
+
     ctl del "$id_neg" >/dev/null 2>&1
     ctl commit >/dev/null 2>&1
     if [ -z "$reason" ]; then
