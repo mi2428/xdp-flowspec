@@ -4888,6 +4888,167 @@ scenario_s67() {
     fi
 }
 
+# --- S70: hook liveness (T080-08, finding F080-32). A deleted-and-recreated
+# veth detaches the XDP program and the TCX links while the agent keeps
+# serving its maps, so flowspec_agent_up stays 1 over hooks that police
+# nothing. The hook watchdog re-resolves the ifindex on a timer, drops
+# flowspec_hooks_attached{vrf,iface} to 0, and exits non-zero so the
+# supervisor's restart re-runs the all-or-nothing attach on the new ifindex;
+# this batch has no systemd, so the scenario plays the supervisor with
+# start_agent. Run it last: the recreated fs-a has a new ifindex for the rest
+# of the batch. ---
+
+# The value of the hooks gauge for one vrf/iface pair, in either label order.
+s70_hooks_gauge() { # <scrape-file> <vrf> <iface>
+    awk -v vrf="$2" -v iface="$3" '
+        index($1, "flowspec_hooks_attached{") == 1 &&
+            index($1, "vrf=\"" vrf "\"") && index($1, "iface=\"" iface "\"") { print $2; exit }
+    ' "$1"
+}
+
+scenario_s70() {
+    name="S70 hook-watch-veth-recreate"
+    if ! restart_agent --hook-watch-secs 1; then
+        fail "$name" "the agent with the hook watchdog never came up: $(tail -2 "$AGENT_LOG")"
+        return
+    fi
+    if ! start_metrics; then
+        fail "$name" "the metrics exporter never came up: $(tail -2 /tmp/contain-metrics.log)"
+        return
+    fi
+    match='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32}]'
+    rule=$(add_rule "$match" '[{"kind":"discard"}]') || {
+        fail "$name" "the agent rejected the discard rule: $(ctl dump 2>&1 | tail -1)"
+        return
+    }
+    recv_in_netns --port 9993 --timeout 3 --expect 0 >/tmp/s70-blocked.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 9993 --count 20 >/dev/null 2>&1
+    if wait "$recv_pid"; then blocked=ok; else blocked=bad; fi
+    blocked_drops=$(rule_stat "$rule" 5)
+
+    wget -q -O /tmp/s70-scrape1 http://127.0.0.1:9106/metrics 2>/dev/null
+    hooks_before=$(s70_hooks_gauge /tmp/s70-scrape1 default fs-a)
+
+    # Delete and recreate the watched pair: the fresh fs-a carries a new
+    # ifindex, which detaches the old XDP program and TCX links.
+    recreated=ok
+    $IP link del fs-a 2>/dev/null
+    $IP link add fs-a type veth peer name fs-b 2>/dev/null || recreated=bad
+    $IP addr add "$A_IP/24" dev fs-a 2>/dev/null || recreated=bad
+    $IP link set fs-a up 2>/dev/null || recreated=bad
+    $IP link set fs-b netns "$NETNS" 2>/dev/null || recreated=bad
+    $IP netns exec "$NETNS" "$IP" addr add "$B_IP/24" dev fs-b 2>/dev/null || recreated=bad
+    $IP netns exec "$NETNS" "$IP" link set fs-b up 2>/dev/null || recreated=bad
+
+    # The watchdog notices within one interval — whether it ticks on the gone
+    # interface or on the reindexed one — publishes the detached verdict, and
+    # the process exits non-zero.
+    exited=no
+    rc=""
+    tries=0
+    while [ "$tries" -lt 15 ]; do
+        if ! kill -0 "$AGENT_PID" 2>/dev/null; then
+            wait "$AGENT_PID"
+            rc=$?
+            exited=yes
+            break
+        fi
+        tries=$((tries + 1))
+        sleep 1
+    done
+
+    # The exporter serves 0 for the detached interface while the process is
+    # gone: the verdict file outlives the agent that wrote it.
+    dropped=no
+    tries=0
+    while [ "$tries" -lt 10 ]; do
+        wget -q -O /tmp/s70-scrape0 http://127.0.0.1:9106/metrics 2>/dev/null
+        if [ "$(s70_hooks_gauge /tmp/s70-scrape0 default fs-a)" = "0" ]; then
+            dropped=yes
+            break
+        fi
+        tries=$((tries + 1))
+        sleep 1
+    done
+
+    # The supervisor's job, played here: re-run the attach path on the new
+    # ifindex. The pinned rule set is rehydrated by the restart, so the same
+    # discard rule comes back without a re-add.
+    if ! start_agent --hook-watch-secs 1; then
+        fail "$name" "the restarted agent never came up: $(tail -2 "$AGENT_LOG")"
+        return
+    fi
+    tries=0
+    while [ "$tries" -lt 15 ]; do
+        ctl stats >/dev/null 2>&1 && break
+        tries=$((tries + 1))
+        sleep 1
+    done
+
+    reinstated=no
+    tries=0
+    while [ "$tries" -lt 15 ]; do
+        wget -q -O /tmp/s70-scrape2 http://127.0.0.1:9106/metrics 2>/dev/null
+        if [ "$(s70_hooks_gauge /tmp/s70-scrape2 default fs-a)" = "1" ]; then
+            reinstated=yes
+            break
+        fi
+        tries=$((tries + 1))
+        sleep 1
+    done
+    still_published=no
+    tries=0
+    while [ "$tries" -lt 10 ]; do
+        if ctl dump 2>/dev/null | grep -q "\"$B_IP\""; then
+            still_published=yes
+            break
+        fi
+        tries=$((tries + 1))
+        sleep 1
+    done
+
+    # Policing resumed on the fresh hooks: the same rule drops again, and the
+    # drops counter proves the drop came from the rule, not from a flow that
+    # never left the sender.
+    warm_arp >/dev/null 2>&1
+    drops_before=$(rule_stat "$rule" 5)
+    recv_in_netns --port 9993 --timeout 3 --expect 0 >/tmp/s70-resumed.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 9993 --count 20 >/dev/null 2>&1
+    if wait "$recv_pid"; then resumed=ok; else resumed=bad; fi
+    drops_after=$(rule_stat "$rule" 5)
+
+    reason=""
+    [ "$recreated" = ok ] || reason="$reason the-veth-pair-did-not-come-back"
+    [ "$blocked" = ok ] ||
+        reason="$reason the-discard-rule-did-not-block-before-the-recreate:$(last_recv /tmp/s70-blocked.log)"
+    [ "${blocked_drops:-0}" -ge 1 ] 2>/dev/null ||
+        reason="$reason the-drops-counter-never-moved-before-the-recreate:$blocked_drops"
+    [ "$hooks_before" = "1" ] ||
+        reason="$reason the-gauge-did-not-read-1-while-attached:$hooks_before"
+    [ "$exited" = yes ] || reason="$reason the-agent-never-exited-after-the-recreate"
+    if [ "$exited" = yes ]; then
+        [ "${rc:-1}" -ne 0 ] 2>/dev/null ||
+            reason="$reason the-agent-exited-with-rc-$rc-want-non-zero"
+    fi
+    [ "$dropped" = yes ] || reason="$reason the-gauge-never-dropped-to-0"
+    [ "$reinstated" = yes ] || reason="$reason the-gauge-never-returned-to-1"
+    [ "$still_published" = yes ] ||
+        reason="$reason the-restarted-agent-lost-the-published-rule"
+    [ "$resumed" = ok ] ||
+        reason="$reason policing-did-not-resume-after-the-restart:$(last_recv /tmp/s70-resumed.log)"
+    [ "${drops_after:-0}" -gt "${drops_before:-0}" ] 2>/dev/null ||
+        reason="$reason the-drops-counter-never-moved-after-the-restart:$drops_before-$drops_after"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
 scenario_s68() {
     name="S68 adapter-restart-safi133-sweep"
     # test F080-08: a SAFI-133 route withdrawn from BGP while the adapter was
