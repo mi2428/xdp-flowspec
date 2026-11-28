@@ -82,6 +82,15 @@ use crate::agent_client::{AddOutcome, AgentClient, RdState};
 use crate::api;
 use crate::convert::{self, ConvertedRule, Safi};
 
+/// An old rule id a VPN replacement left enforcing because its withdrawal
+/// could not be confirmed, with the instance and RD its del is scoped to.
+#[derive(Clone)]
+struct StaleRemoval {
+    vrf: String,
+    rule_id: u32,
+    rd: Option<String>,
+}
+
 /// One NLRI the adapter has satisfied, in the instance that enforces it.
 struct Installed {
     /// The instance the rule was installed in, as the agent resolved it: the
@@ -145,6 +154,12 @@ pub struct Reconciler {
     /// NLRI identities the adapter could not satisfy, with the reason; logged
     /// on transition so a capacity overrun stays visible without log spam.
     unsatisfied: HashMap<String, String>,
+    /// Old rule ids a VPN replacement could not withdraw (their del was
+    /// refused, or a dump still listed them), keyed by the NLRI hex whose
+    /// replacement they belong to. Each later poll retries the removal; while
+    /// one is pending the replacement is not reported as landed, because both
+    /// policies enforce.
+    stale_removals: HashMap<String, Vec<StaleRemoval>>,
     /// Where redirect actions are applied; None refuses redirect rules.
     redirect_ifindex: Option<u32>,
     /// Instances whose staged set a cycle left unpublished (a failed commit or
@@ -165,6 +180,7 @@ impl Reconciler {
         Self {
             installed: HashMap::new(),
             unsatisfied: HashMap::new(),
+            stale_removals: HashMap::new(),
             redirect_ifindex,
             pending_commits: BTreeSet::new(),
             orphaned_stages: BTreeSet::new(),
@@ -252,8 +268,14 @@ impl Reconciler {
         if !self.publish_before_reconcile(agent).await {
             return;
         }
-        if safi == Safi::FlowSpecVpn && !self.swept {
-            self.startup_sweep(agent, paths, family).await;
+        if safi == Safi::FlowSpecVpn {
+            // a replacement whose old id outlived its withdrawal retries
+            // before this poll reconciles, so the retry is never queued
+            // behind a fresh state read
+            self.retry_stale_removals(agent).await;
+            if !self.swept {
+                self.startup_sweep(agent, paths, family).await;
+            }
         }
         // one view per instance this poll addresses: `default` for SAFI-133,
         // the RD's mapped instance for a VPN rule
@@ -372,7 +394,12 @@ impl Reconciler {
             };
             if state.family == converted.rule.family && state.actions == converted.rule.actions {
                 self.record(&hex, &view.vrf, state.rule_id, rd.as_deref());
-                self.mark_satisfied(&hex);
+                // an old id whose withdrawal is still pending means the
+                // replacement has not landed, whatever the newest rule's
+                // policy says
+                if !self.stale_removals.contains_key(&hex) {
+                    self.mark_satisfied(&hex);
+                }
                 continue;
             }
             let old_ids = state.all_ids();
@@ -563,6 +590,79 @@ impl Reconciler {
             if let Some(entry) = self.installed.get_mut(hex) {
                 entry.rule_id = state.rule_id;
                 entry.vrf = view.vrf.clone();
+            }
+        }
+    }
+
+    /// Retry the old-id withdrawals a VPN replacement could not confirm: each
+    /// is re-sent with its own commit, and one all-instances dump decides
+    /// whether the id is really gone. A hex whose removals are all confirmed
+    /// has its replacement reported as landed at last.
+    async fn retry_stale_removals(&mut self, agent: &AgentClient) {
+        if self.stale_removals.is_empty() {
+            return;
+        }
+        let hexes: Vec<String> = self.stale_removals.keys().cloned().collect();
+        for hex in hexes {
+            let removals = self
+                .stale_removals
+                .get(&hex)
+                .cloned()
+                .expect("the key was just read");
+            let mut pending: Vec<StaleRemoval> = Vec::new();
+            for removal in &removals {
+                match agent
+                    .del_rule_in(&removal.vrf, removal.rule_id, removal.rd.as_deref(), true)
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            nlri_hex = %hex,
+                            vrf = %removal.vrf,
+                            rule_id = removal.rule_id,
+                            %err,
+                            "the retried vpn withdrawal failed; the next poll retries again"
+                        );
+                        pending.push(removal.clone());
+                    }
+                }
+            }
+            if !pending.is_empty() {
+                self.stale_removals.insert(hex, pending);
+                continue;
+            }
+            // every del was accepted, but acceptance is not proof: the ids
+            // have to be gone from a dump before the success is claimed
+            match agent.dump_all().await {
+                Ok(rows) => {
+                    let still_there: Vec<StaleRemoval> = removals
+                        .iter()
+                        .filter(|removal| {
+                            rows.iter()
+                                .any(|row| row.rule_id == removal.rule_id && row.vrf == removal.vrf)
+                        })
+                        .cloned()
+                        .collect();
+                    if still_there.is_empty() {
+                        self.stale_removals.remove(&hex);
+                        tracing::info!(
+                            nlri_hex = %hex,
+                            "the replaced vpn flowspec rule's old ids are withdrawn; the replacement is landed"
+                        );
+                        self.mark_satisfied(&hex);
+                    } else {
+                        self.stale_removals.insert(hex, still_there);
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        nlri_hex = %hex,
+                        %err,
+                        "the retried vpn withdrawal could not be verified; the next poll retries"
+                    );
+                    self.stale_removals.insert(hex, removals);
+                }
             }
         }
     }
@@ -960,30 +1060,95 @@ impl Reconciler {
             Ok(AddOutcome::Installed { rule_id, vrf }) => {
                 let vrf = vrf.unwrap_or_else(|| old_vrf.clone());
                 self.record(&hex, &vrf, rule_id, rd);
-                self.mark_satisfied(&hex);
-                tracing::info!(
-                    nlri_hex = %hex,
-                    vrf = %vrf,
-                    rule_id,
-                    actions = ?converted.actions,
-                    "vpn flowspec rule replaced"
-                );
-                for old_id in old_ids.iter().filter(|old_id| **old_id != rule_id) {
+                // The new policy enforces from here; the replacement has only
+                // landed when every old id is gone from the instance, so each
+                // withdrawal is verified against a dump before the log line
+                // claims it (F080-30). An old id that survives is retried on
+                // later polls, with the identity reported as unenforced until
+                // then.
+                let stale: Vec<u32> = old_ids
+                    .iter()
+                    .filter(|old_id| **old_id != rule_id)
+                    .copied()
+                    .collect();
+                let mut leftovers: Vec<u32> = Vec::new();
+                for old_id in &stale {
                     match agent.del_rule_in(&old_vrf, *old_id, rd, true).await {
-                        Ok(()) => tracing::info!(
-                            nlri_hex = %hex,
-                            vrf = %old_vrf,
-                            rule_id = *old_id,
-                            "withdrew the replaced vpn flowspec rule"
-                        ),
-                        Err(err) => tracing::warn!(
-                            nlri_hex = %hex,
-                            vrf = %old_vrf,
-                            rule_id = *old_id,
-                            %err,
-                            "withdrawing the replaced vpn flowspec rule failed; the next poll retries"
-                        ),
+                        Ok(()) => {}
+                        Err(err) => {
+                            tracing::warn!(
+                                nlri_hex = %hex,
+                                vrf = %old_vrf,
+                                rule_id = *old_id,
+                                %err,
+                                "withdrawing the replaced vpn flowspec rule failed; the next poll retries"
+                            );
+                            leftovers.push(*old_id);
+                        }
                     }
+                }
+                match agent.dump_vrf(&old_vrf).await {
+                    Ok(rows) => {
+                        for old_id in &stale {
+                            if rows.iter().any(|row| row.rule_id == *old_id)
+                                && !leftovers.contains(old_id)
+                            {
+                                tracing::warn!(
+                                    nlri_hex = %hex,
+                                    vrf = %old_vrf,
+                                    rule_id = *old_id,
+                                    "the agent answered the withdrawal but its dump still lists the rule; the next poll retries"
+                                );
+                                leftovers.push(*old_id);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            nlri_hex = %hex,
+                            vrf = %old_vrf,
+                            %err,
+                            "the replacement's withdrawals could not be verified against a dump; the next poll retries"
+                        );
+                        // nothing is confirmed gone, so every old id is
+                        // retried; a del of an already-gone rule is a
+                        // withdrawal all the same
+                        leftovers = stale;
+                    }
+                }
+                if leftovers.is_empty() {
+                    tracing::info!(
+                        nlri_hex = %hex,
+                        vrf = %vrf,
+                        rule_id,
+                        actions = ?converted.actions,
+                        "vpn flowspec rule replaced"
+                    );
+                    self.mark_satisfied(&hex);
+                    self.stale_removals.remove(&hex);
+                } else {
+                    self.stale_removals.insert(
+                        hex.clone(),
+                        leftovers
+                            .iter()
+                            .map(|rule_id| StaleRemoval {
+                                vrf: old_vrf.clone(),
+                                rule_id: *rule_id,
+                                rd: rd.map(str::to_owned),
+                            })
+                            .collect(),
+                    );
+                    self.mark_unsatisfied(
+                        &hex,
+                        &format!(
+                            "the replaced vpn rule's old id(s) {} still enforce in {old_vrf} alongside the replacement; their withdrawal is retried on a later poll",
+                            leftovers
+                                .iter()
+                                .map(u32::to_string)
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                    );
                 }
             }
             Ok(AddOutcome::Duplicate(holding)) => self.mark_duplicate(&hex, holding, view, rd),

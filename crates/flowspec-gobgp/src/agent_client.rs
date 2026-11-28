@@ -14,6 +14,9 @@ const UNKNOWN_RULE: &str = "unknown_rule";
 const RULE_TABLE_FULL: &str = "rule_table_full";
 const INVALID_RULE: &str = "invalid_rule";
 const VPN_RD_UNMAPPED: &str = "vpn_rd_unmapped";
+/// The rule exists but does not enforce the requested route distinguisher: a
+/// withdrawal that gets this answer removed nothing, so it is never a success.
+const RD_NOT_BOUND: &str = "rd_not_bound";
 /// The agent answers a rule it already holds with `invalid_rule`, the code a
 /// malformed rule also gets; this message fragment is the only discriminator.
 const DUPLICATE_MESSAGE: &str = "duplicates rule";
@@ -161,8 +164,11 @@ impl AgentClient {
     /// coverage when the rule enforces several RDs (one rule, several VPNs):
     /// naming it drops that RD's enforcement and leaves the rest. Deleting a
     /// rule the agent no longer holds is a withdrawal all the same, so an
-    /// `unknown_rule` rejection is reported as success. With `commit` the
-    /// removal is published to the data plane right away.
+    /// `unknown_rule` rejection is reported as success. An `rd_not_bound`
+    /// rejection is the opposite: the rule still exists but does not enforce
+    /// the named route distinguisher, so nothing was withdrawn and the
+    /// answer stays a retryable failure. With `commit` the removal is
+    /// published to the data plane right away.
     pub async fn del_rule_in(
         &self,
         vrf: &str,
@@ -181,6 +187,15 @@ impl AgentClient {
             .await?;
         if response.ok || response.error.as_deref() == Some(UNKNOWN_RULE) {
             return Ok(());
+        }
+        if response.error.as_deref() == Some(RD_NOT_BOUND) {
+            // reporting this as a withdrawal is how a restart-era VPN rule
+            // kept policing after its del was logged as landed: the rule is
+            // still there, so the caller has to retry, never succeed
+            bail!(
+                "rule {rule_id} in {vrf} does not enforce the requested route distinguisher: {}",
+                describe(&response)
+            );
         }
         bail!(
             "the agent refused to delete rule {rule_id} in {vrf}: {}",
@@ -201,6 +216,28 @@ impl AgentClient {
             .await?;
         if !response.ok {
             bail!("the agent refused to dump: {}", describe(&response));
+        }
+        response
+            .rules
+            .ok_or_else(|| anyhow::anyhow!("the dump response carries no rules"))
+    }
+
+    /// The rules of one named instance, for verifying that a replacement's
+    /// old ids are really gone before the replacement is reported as landed:
+    /// a del that answers ok is not proof the removal took effect.
+    pub async fn dump_vrf(&self, vrf: &str) -> Result<Vec<DumpedRule>> {
+        let response = self
+            .request(&Request::Dump {
+                vrf: Some(vrf.to_owned()),
+                rd: None,
+                all: false,
+            })
+            .await?;
+        if !response.ok {
+            bail!(
+                "the agent refused to dump instance {vrf}: {}",
+                describe(&response)
+            );
         }
         response
             .rules
@@ -483,6 +520,26 @@ mod tests {
         server.await.expect("the server task completes");
         std::fs::remove_file(&path).ok();
         assert!(err.to_string().contains("rd_in_use"), "{err}");
+    }
+
+    // An `rd_not_bound` answer means the rule still exists but does not enforce
+    // the named route distinguisher: reading it as a withdrawal is exactly how
+    // a restart-era VPN rule kept policing after its withdrawal was logged as
+    // landed, so the answer has to stay a retryable failure.
+    #[tokio::test]
+    async fn an_rd_not_bound_answer_is_a_failure_not_a_withdrawal() {
+        let path = socket_path();
+        let server = serve_once(
+            &path,
+            "{\"ok\":false,\"error\":\"rd_not_bound\",\"message\":\"rule 9 does not enforce route distinguisher 65000:1\"}\n",
+        );
+        let err = AgentClient::new(&path)
+            .del_rule_in("blue", 9, Some("65000:1"), true)
+            .await
+            .expect_err("an rd_not_bound answer must be retried, never read as withdrawn");
+        server.await.expect("the server task completes");
+        std::fs::remove_file(&path).ok();
+        assert!(err.to_string().contains("rd_not_bound"), "{err}");
     }
 
     #[tokio::test]

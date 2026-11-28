@@ -118,6 +118,10 @@ struct FakeAgent {
     rds: Arc<Mutex<HashMap<String, String>>>,
     /// Commits to refuse before accepting one (an unwritable data plane).
     fail_commits: Arc<AtomicUsize>,
+    /// Dels to refuse before accepting one (an agent that will not take the
+    /// removal); the refusal carries `rd_not_bound`, the wire code a rule that
+    /// exists without the named RD coverage gets.
+    fail_dels: Arc<AtomicUsize>,
     /// While set, every dump is refused (an agent that cannot answer a read).
     fail_dumps: Arc<AtomicBool>,
     /// The `default` instance's staged set after every non-dump request: a
@@ -159,12 +163,14 @@ impl FakeAgent {
         let instances: Instances = Arc::new(Mutex::new(instances));
         let rds: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(rds));
         let fail_commits = Arc::new(AtomicUsize::new(0));
+        let fail_dels = Arc::new(AtomicUsize::new(0));
         let fail_dumps = Arc::new(AtomicBool::new(false));
         let staged_log: Arc<Mutex<Vec<Vec<RuleJson>>>> = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&requests);
         let shared_instances = Arc::clone(&instances);
         let shared_rds = Arc::clone(&rds);
         let shared_fail_commits = Arc::clone(&fail_commits);
+        let shared_fail_dels = Arc::clone(&fail_dels);
         let shared_fail_dumps = Arc::clone(&fail_dumps);
         let shared_staged_log = Arc::clone(&staged_log);
         let server = tokio::spawn(async move {
@@ -202,6 +208,7 @@ impl FakeAgent {
                         answer_del(
                             &shared_instances,
                             &shared_rds,
+                            &shared_fail_dels,
                             *rule_id,
                             vrf.as_deref(),
                             rd.as_deref(),
@@ -261,6 +268,7 @@ impl FakeAgent {
             instances,
             rds,
             fail_commits,
+            fail_dels,
             fail_dumps,
             staged_log,
             server,
@@ -338,6 +346,10 @@ impl FakeAgent {
 
     fn fail_next_commit(&self) {
         self.fail_commits.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn fail_next_del(&self) {
+        self.fail_dels.fetch_add(1, Ordering::SeqCst);
     }
 
     async fn break_dumps(&self) {
@@ -450,9 +462,11 @@ async fn answer_add(
     Response::ok_with_rule_id(rule_id).with_vrf(&target)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn answer_del(
     instances: &Instances,
     rds: &Arc<Mutex<HashMap<String, String>>>,
+    fail_dels: &AtomicUsize,
     rule_id: u32,
     vrf: Option<&str>,
     rd: Option<&str>,
@@ -468,6 +482,10 @@ async fn answer_del(
     let Some(instance) = instances.get_mut(&target) else {
         return Response::err("unknown_vrf", format!("no VRF instance named {target:?}"));
     };
+    if fail_dels.load(Ordering::SeqCst) > 0 {
+        fail_dels.fetch_sub(1, Ordering::SeqCst);
+        return Response::err("rd_not_bound", "injected removal failure").with_vrf(&target);
+    }
     let Some(staged) = instance.staged.get(&rule_id) else {
         return Response::err(
             "unknown_rule",
@@ -479,11 +497,14 @@ async fn answer_del(
         Some(rd) => {
             let covered = instance.staged_rds.get_mut(&rule_id);
             let Some(covered) = covered else {
-                return Response::err("unknown_rule", format!("rule {rule_id} covers no RD"));
+                return Response::err(
+                    "rd_not_bound",
+                    format!("rule {rule_id} covers no route distinguisher"),
+                );
             };
             let Some(position) = covered.iter().position(|bound| bound == rd) else {
                 return Response::err(
-                    "unknown_rule",
+                    "rd_not_bound",
                     format!("rule {rule_id} does not cover route distinguisher {rd}"),
                 );
             };
@@ -1819,4 +1840,73 @@ async fn a_failed_dump_withdraws_nothing() {
         "the healed poll finds the rule unchanged"
     );
     assert!(reconciler.unsatisfied.is_empty());
+}
+
+// F080-30: a replacement has only landed when the old id is really gone. The
+// new rule commits first, so a refusal of the old rule's withdrawal (or a
+// dump that still lists it) means both policies enforce — the replacement
+// must report that unenforced state and retry on later polls instead of
+// logging the replacement as landed.
+#[tokio::test]
+async fn a_vpn_replacement_is_landed_only_when_the_old_id_is_verified_gone() {
+    let agent = vpn_agent(0);
+    let mut reconciler = Reconciler::new(None);
+    let prefix = "192.168.100.0";
+
+    poll_vpn(
+        &mut reconciler,
+        &agent,
+        std::slice::from_ref(&vpn_route(1, prefix)),
+    )
+    .await;
+    assert_eq!(agent.published_in("blue").await.len(), 1);
+    agent.requests().await;
+
+    let replacement = vpn_route_with_rate(1, prefix, 1_000.0);
+    let replacement_rule = vpn_rule_of(&replacement);
+    let hex = replacement_rule.nlri_hex.clone().expect("a hex");
+    agent.fail_next_del();
+    poll_vpn(&mut reconciler, &agent, std::slice::from_ref(&replacement)).await;
+
+    assert_eq!(
+        agent.requests().await,
+        vec![
+            committed_add_rule(replacement_rule.clone()),
+            del_vpn_rule(1, "blue", "as2:65000:1"),
+        ],
+        "the new rule commits and the old withdrawal is attempted, scoped to blue"
+    );
+    assert_eq!(
+        agent.published_in("blue").await.len(),
+        2,
+        "the refused withdrawal leaves the old rule policing alongside the replacement"
+    );
+    let reason = reconciler
+        .unsatisfied
+        .get(&hex)
+        .expect("the unlanded replacement is reported");
+    assert!(
+        reason.contains("still enforce"),
+        "the reason names the old rule still enforcing: {reason}"
+    );
+
+    // the next poll retries the withdrawal and only then reports the
+    // replacement as landed
+    poll_vpn(&mut reconciler, &agent, std::slice::from_ref(&replacement)).await;
+    assert_eq!(
+        agent.requests().await,
+        vec![del_vpn_rule(1, "blue", "as2:65000:1")],
+        "the retried withdrawal names the same instance and RD"
+    );
+    let published = agent.published_in("blue").await;
+    assert_eq!(
+        published,
+        vec![replacement_rule],
+        "the old id is gone and only the replacement enforces"
+    );
+    assert!(
+        reconciler.unsatisfied.is_empty(),
+        "the replacement is landed after the retry: {:?}",
+        reconciler.unsatisfied
+    );
 }
