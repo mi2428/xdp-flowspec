@@ -1910,3 +1910,49 @@ async fn a_vpn_replacement_is_landed_only_when_the_old_id_is_verified_gone() {
         reconciler.unsatisfied
     );
 }
+
+/// A SAFI-134 path whose route distinguisher cannot be read: the NLRI is a
+/// VpnFlowSpec carrying no RD, so `rd_from_api` refuses it.
+fn vpn_route_without_rd(prefix: &str) -> api::Path {
+    api::Path {
+        nlri: Some(api::Nlri {
+            nlri: Some(api::nlri::Nlri::VpnFlowSpec(api::VpnFlowSpecNlri {
+                rd: None,
+                rules: vec![prefix_rule(1, prefix, 24, 0)],
+            })),
+        }),
+        ..api::Path::default()
+    }
+}
+
+// given: an unadvertised VPN rule, next to a readable path and one path whose
+//        route distinguisher cannot be read
+// when: the first poll runs
+// then: the sweep stays off for the whole poll: the unadvertised rule keeps
+//       enforcing and the readable path installs
+#[tokio::test]
+async fn an_unreadable_rd_keeps_the_startup_sweep_off() {
+    let agent = vpn_agent(0);
+    let stale = vpn_rule_of(&vpn_route(9, "198.51.100.0"));
+    agent.install_as_other_client("blue", &stale).await;
+    let mut reconciler = Reconciler::new(None);
+
+    let advertised = vpn_route(1, "192.168.100.0");
+    let unreadable = vpn_route_without_rd("203.0.113.0");
+    poll_vpn(&mut reconciler, &agent, &[advertised, unreadable]).await;
+
+    let requests = agent.requests().await;
+    assert!(
+        !requests.iter().any(|request| matches!(
+            request,
+            Request::DelRule { vrf, .. } if vrf.as_deref() == Some("blue")
+        )),
+        "one unreadable RD must keep the sweep off the whole poll: {requests:?}"
+    );
+    let published = agent.published_in("blue").await;
+    assert_eq!(
+        published.len(),
+        2,
+        "the unadvertised rule keeps enforcing and the readable path installs: {published:?}"
+    );
+}

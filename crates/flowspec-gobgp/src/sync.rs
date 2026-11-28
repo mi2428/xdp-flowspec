@@ -1339,9 +1339,8 @@ impl View {
 fn advertised_rds(paths: &[api::Path]) -> Option<HashSet<String>> {
     let mut out = HashSet::new();
     for path in paths {
-        if let Some(rd) = vpn_rd(path) {
-            out.insert(rd_text(&rd));
-        }
+        let rd = vpn_rd(path)?;
+        out.insert(rd_text(&rd));
     }
     Some(out)
 }
