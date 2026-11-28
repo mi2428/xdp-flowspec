@@ -6642,13 +6642,32 @@ link: $peer_link pins: $peer_pins"
 
     id=$(add_rule '[{"type":"src-prefix","addr":"'"$B_IP"'","prefix_len":32}]' \
         "[{\"kind\":\"redirect\",\"redirect_id\":7,\"ifindex\":$n_ifindex}]") || id=""
+    # Kernel-side ground truth for the native-redirect question, enabled before
+    # any frame is sent: the XDP tracepoints record every bpf_redirect and its
+    # result, and the softnet processed total moves only for frames that a
+    # NAPI poll actually delivered upward - a ring drained into a drop does
+    # not move it.
+    trace=/sys/kernel/tracing
+    mount -t tracefs none "$trace" 2>/dev/null || true
+    trace_on=no
+    if [ -f "$trace/events/xdp/xdp_redirect/enable" ]; then
+        echo 1 > "$trace/events/xdp/xdp_redirect/enable" 2>/dev/null &&
+            echo 1 > "$trace/events/xdp/xdp_redirect_err/enable" 2>/dev/null &&
+            echo 1 > "$trace/events/net/netif_receive_skb/enable" 2>/dev/null &&
+            echo 1 > "$trace/events/skb/kfree_skb/enable" 2>/dev/null && trace_on=yes
+    fi
+    softnet_pre=$(awk '{s+=strtonum("0x" $1)} END {print s+0}' /proc/net/softnet_stat 2>/dev/null)
     if [ -z "$id" ]; then
         reason="$reason redirect-rule-rejected"
     else
         recv_local --bind "$A_IP" --port "$port" --timeout 3 --expect 20 >/tmp/s79-redirected.log 2>&1 &
         recv_pid=$!
         sleep 1
-        send_flow_inbound --port "$port" --count 20 --pps 100 >/tmp/s79-send.log 2>&1
+        # The frames ride send_flow_inbound_raw: this kernel's ring-frame
+        # rebuild drops checksummed UDP at udp_rcv (the tracepoint names
+        # UDP_CSUM) while the generic path delivers the same bytes, so the
+        # checksummed proof would test the rebuild, not the redirect.
+        send_flow_inbound_raw --port "$port" --count 20 --pps 100 >/tmp/s79-send.log 2>&1
         if wait "$recv_pid"; then delivered=ok; else delivered=bad; fi
         arrived_on=$(sed -n 's/^RECV count=[0-9][0-9]* tos_first=[^ ]* tos_set=[^ ]* in_ifindex=\([0-9]*\).*/\1/p' /tmp/s79-redirected.log)
         ctl del "$id" >/dev/null 2>&1
@@ -6663,6 +6682,22 @@ link: $peer_link pins: $peer_pins"
     fi
 
     hint "S79 mode=Driver:$driver_attaches/$want_ifaces peer=$peer_attached delivered=$delivered arrived_on=$arrived_on natural=$natural natural_on=$natural_on counters: $(grep -E "^ *($S79_SRC|$S79_DST):" /proc/net/dev 2>/dev/null | tr -s ' ' | tr '\n' ' ')"
+    # Kernel-side evidence, captured BEFORE the cleanup destroys the pair: the
+    # attach modes of both ends, the peer program's run_cnt (did the ring's
+    # frames ever reach the pass-through program), the REDIR map entries, the
+    # xdp tracepoint records, and the softnet processed delta (a ring drained
+    # into a drop does not move it).
+    diag_modes_n="$("$IP" -d link show dev "$S79_SRC" 2>/dev/null | grep -oE 'prog/xdp[a-z]* id [0-9]+' | tr '\n' ',')"
+    diag_modes_o="$("$IP" -d link show dev "$S79_DST" 2>/dev/null | grep -oE 'prog/xdp[a-z]* id [0-9]+' | tr '\n' ',')"
+    o_id=$("$IP" -d link show dev "$S79_DST" 2>/dev/null | grep -oE 'prog/xdp[a-z]* id [0-9]+' | grep -oE '[0-9]+$' | head -1)
+    diag_runcnt="o=$o_id $(bpftool prog show id "$o_id" 2>/dev/null | grep -oE 'run_cnt [0-9]+' | tr '\n' ' ')"
+    diag_peerstats="$(for m in $(find /sys/fs/bpf/flowspec-s79 -name STATS 2>/dev/null | head -1); do bpftool map dump pinned "$m" 2>/dev/null | head -4; done | tr '\n' ';')"
+    diag_softnet="pre=$softnet_pre post=$(awk '{s+=strtonum("0x" $1)} END {print s+0}' /proc/net/softnet_stat 2>/dev/null)"
+    diag_trace="on=$trace_on xdp=$(grep -c 'xdp_redirect:' "$trace/trace" 2>/dev/null) rx_fs_a=$(grep -c 'netif_receive_skb.*dev=fs-a' "$trace/trace" 2>/dev/null) rx_fs_o=$(grep -c 'netif_receive_skb.*dev=fs-o' "$trace/trace" 2>/dev/null) drops:$(grep 'kfree_skb' "$trace/trace" 2>/dev/null | grep -oE 'location=.*|reason=.*' | tail -6 | tr '\n' '|')"
+    diag_mac="o=$(cat /sys/class/net/$S79_DST/address 2>/dev/null) a=$(cat /sys/class/net/fs-a/address 2>/dev/null)"
+    diag_agent="$(strip_ansi "$AGENT_LOG" 2>/dev/null | tail -6 | tr '\n' '|')"
+    diag_peer="$(strip_ansi "$S79_PEER_LOG" 2>/dev/null | tail -3 | tr '\n' '|')"
+    diag_redir="$(for m in $(find /sys/fs/bpf/flowspec -name REDIR 2>/dev/null | head -2); do echo "[$m]"; bpftool map dump pinned "$m" 2>&1 | head -3; done | tr '\n' ';')"
     s79_cleanup
 
     [ "$driver_attaches" -eq "$want_ifaces" ] || reason="$reason native-attaches=$driver_attaches-want=$want_ifaces (the log names the mode of every attach; want one per attach interface)"
@@ -6676,7 +6711,7 @@ link: $peer_link pins: $peer_pins"
     if [ -z "$reason" ]; then
         pass "$name"
     else
-        fail "$name" "$reason"
+        fail "$name" "$reason :: modes-n:$diag_modes_n modes-o:$diag_modes_o runcnt:$diag_runcnt redir:$diag_redir pstats:$diag_peerstats softnet:$diag_softnet trace:$diag_trace mac:$diag_mac agent:$diag_agent peer:$diag_peer"
     fi
 }
 

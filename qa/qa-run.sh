@@ -54,6 +54,12 @@ send_flow() { "$QA" send --dst "$B_IP" --bind "$A_IP" "$@"; }
 # The receive direction: the packet enters fs-a on the XDP hook, so a rule that
 # matches its source decides whether the local stack ever sees it.
 send_flow_inbound() { "$IP" netns exec "$NETNS" "$QA" send --dst "$A_IP" --bind "$B_IP" "$@"; }
+# The checksumless variant of the same flow: raw-send leaves the UDP checksum
+# field zero (RFC 9293 4.1.1), which udp_rcv accepts unconditionally. The S79
+# native redirect proof rides it because this kernel's ring-frame rebuild
+# drops checksummed UDP frames at udp_rcv (the tracepoint names UDP_CSUM)
+# while the same bytes deliver over the generic path.
+send_flow_inbound_raw() { "$IP" netns exec "$NETNS" "$QA" raw-send --dst "$A_IP" --bind "$B_IP" "$@"; }
 # The two blue paths of the Phase C topology (design 7.3): the same inner
 # destination ($B_IP) reached through fs-e, and $B3_IP reached through fs-g,
 # each from its own source address so the source-based rule picks the pair.
