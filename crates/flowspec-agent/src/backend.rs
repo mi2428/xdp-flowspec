@@ -356,7 +356,8 @@ pub(crate) struct PinnedImage {
 /// reconcile re-derives them from the read-back instead of trusting a memory of
 /// the previous process. The ACTIVE buffer is what the walk reads the instant an
 /// interface attaches, so it is rebuilt strictly: a buffer that cannot be read
-/// back, or that holds entries this agent could not have written, is an error
+/// back (a gapped rule buffer among them, refused by [`read_rules`]), or that
+/// holds entries this agent could not have written, is an error
 /// and the caller refuses to start. When its tables already are the ones its
 /// slots imply — an ordinary 0.6.0 restart — the writes are idempotent, because
 /// the plan carries the same buckets and boundaries the previous commit derived.
@@ -436,10 +437,11 @@ fn rules_name(buffer: u32) -> &'static str {
 /// One rule buffer's published entries: the contiguous run of enabled slots a
 /// commit writes from slot 0, its tail cleared to [`FsRuleEntry::EMPTY`].
 ///
-/// The read stops at the first disabled slot. A run that continues past one is
-/// not a set this agent writes, and [`validate_pinned`] cannot see it from here;
-/// the store's rehydrate would then take a shorter set than the buffer holds,
-/// which is why a commit's write path is the only writer of these maps.
+/// The whole buffer is read, because the tail is how a gap shows itself: see
+/// [`published_run`], which refuses a run that continues past one. The retired
+/// buffer's read is already lenient — [`reconcile_pinned`] warns and leaves that
+/// generation's containment tables to the next commit — so the refusal decides
+/// the ACTIVE read, which the caller refuses to start on.
 fn read_rules(bpf: &mut Ebpf, buffer: u32) -> Result<Vec<FsRuleEntry>> {
     let name = rule_buffer_name(buffer)?;
     let map = bpf
@@ -447,15 +449,45 @@ fn read_rules(bpf: &mut Ebpf, buffer: u32) -> Result<Vec<FsRuleEntry>> {
         .ok_or_else(|| anyhow!("the eBPF object has no {name} map"))?;
     let rules: Array<_, MapRuleEntry> =
         Array::try_from(map).with_context(|| format!("{name} does not hold FsRuleEntry values"))?;
-    let mut entries = Vec::new();
-    for slot in 0..MAX_RULES {
+    let slots = (0..MAX_RULES).map(|slot| -> Result<FsRuleEntry> {
         let slot = u32::try_from(slot).context("rule slot index exceeds u32")?;
-        let entry = rules
+        Ok(rules
             .get(&slot, 0)
             .with_context(|| format!("reading {name}[{slot}]"))?
-            .0;
+            .0)
+    });
+    published_run(name, slots)
+}
+
+/// The one run of enabled slots a commit writes at the head of a rule buffer,
+/// given the buffer's slots in slot order.
+///
+/// A commit writes the run and then clears every slot after it to
+/// [`FsRuleEntry::EMPTY`], so a disabled slot ends the published set. An enabled
+/// slot past a disabled one is therefore not a buffer this agent writes: the run
+/// before the gap is a strict prefix of the set the buffer holds, so reading up
+/// to the gap hands [`validate_pinned`] a contiguous run that passes while the
+/// containment tables are rebuilt from fewer rules than the walk's own buffer
+/// carries, and every rule past the gap is dropped without a word. The read
+/// therefore scans the whole buffer and refuses, naming the enabled slot and the
+/// gap. A tail that stays empty is the ordinary buffer — full, empty or
+/// retired — and still reads back as its run.
+fn published_run(
+    name: &str,
+    slots: impl IntoIterator<Item = Result<FsRuleEntry>>,
+) -> Result<Vec<FsRuleEntry>> {
+    let mut entries = Vec::new();
+    let mut gap = None;
+    for (slot, entry) in slots.into_iter().enumerate() {
+        let entry = entry.with_context(|| format!("reading {name}[{slot}]"))?;
         if entry.enabled == 0 {
-            break;
+            gap.get_or_insert(slot);
+            continue;
+        }
+        if let Some(gap) = gap {
+            return Err(anyhow!(
+                "{name} holds an enabled rule in slot {slot} after the disabled slot {gap}: the rule buffer is not one contiguous run"
+            ));
         }
         entries.push(entry);
     }
@@ -605,4 +637,49 @@ fn write_contain_cfg(bpf: &mut Ebpf, buffer: u32, cfg: ContainCfg) -> Result<()>
     table
         .set(buffer, &MapContainCfg(cfg), 0)
         .with_context(|| format!("writing {MAP_CONTAIN_CFG}[{buffer}]"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn enabled() -> FsRuleEntry {
+        FsRuleEntry {
+            enabled: 1,
+            ..FsRuleEntry::EMPTY
+        }
+    }
+
+    fn slots(entries: &[FsRuleEntry]) -> impl IntoIterator<Item = Result<FsRuleEntry>> + '_ {
+        entries.iter().copied().map(Ok)
+    }
+
+    #[test]
+    fn a_run_that_continues_past_a_gap_is_refused() {
+        let buffer = [enabled(), FsRuleEntry::EMPTY, enabled()];
+
+        let err = published_run(MAP_RULES0, slots(&buffer)).unwrap_err();
+        let message = format!("{err}");
+        assert!(
+            message.contains("slot 2") && message.contains("slot 1"),
+            "the refusal must name the enabled slot past the gap and the gap: {message}"
+        );
+    }
+
+    #[test]
+    fn a_run_whose_tail_is_empty_is_the_published_set() {
+        let buffer = [enabled(), enabled(), FsRuleEntry::EMPTY, FsRuleEntry::EMPTY];
+
+        let entries = published_run(MAP_RULES1, slots(&buffer)).unwrap();
+        assert_eq!(entries.len(), 2, "the run ends at the first empty slot");
+    }
+
+    #[test]
+    fn an_empty_buffer_holds_no_rules() {
+        let buffer = [FsRuleEntry::EMPTY, FsRuleEntry::EMPTY];
+
+        assert!(published_run(MAP_RULES0, slots(&buffer))
+            .unwrap()
+            .is_empty());
+    }
 }
