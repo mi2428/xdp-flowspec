@@ -2272,12 +2272,12 @@ EOF
         fail "$name" "the reset restart (without --redirect-table) failed: $(tail -2 \"$AGENT_LOG\")"
         return
     fi
-    id_reset=$(add_rule '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":7364}]' '[{"kind":"redirect","redirect_id":9,"ifindex":1}]' 2>/tmp/s37-reset.err) || id_reset=""
+    id_reset=$(add_rule '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":7364}]' '[{"kind":"redirect","redirect_id":9}]' 2>/tmp/s37-reset.err) || id_reset=""
     ctl commit >/tmp/s37-reset-commit.log 2>&1
     # The published-section-only read: the grep must not count the staged row
     # the commit skipped (the dump's staged: section carries it too).
     published_reset=$(ctl dump 2>/dev/null | sed -n '1,/^staged:$/p' | grep -c '7364' || true)
-    warned_reset=$(log_count 'cannot resolve' "$AGENT_LOG" 2>/dev/null)
+    warned_reset=$(log_count 'skipping a staged rule' "$AGENT_LOG" 2>/dev/null)
     ctl del "${id_reset:-0}" >/dev/null 2>&1
     ctl flush >/dev/null 2>&1
     ctl commit >/dev/null 2>&1
@@ -6838,10 +6838,10 @@ start_gobgpd_v6() {
     return 1
 }
 
-# The framed IPv6 FlowSpec NLRI: [len=0x15][type 01 = dst-prefix][plen 0x80]
-# [fd00:100::2][type 03 = IP protocol][op 0x81 = end + len-1][17 = UDP]. The
-# v4 twin is S7's 060120c0a86402.
-S81_V6_NLRI=16018000fd0001000000000000000000000002038111
+# The framed IPv6 FlowSpec NLRI: [len=0x16 = 22][type 01 = dst-prefix]
+# [plen 0x80][offset 00][fd00:100::2 (16 bytes)][type 03 = IP protocol]
+# [op 0x81 = end + len-1][17 = UDP]. The v4 twin is S7's 060120c0a86402.
+S81_V6_NLRI=16018000fd000100000000000000000000000002038111
 
 scenario_s81() {
     name="S81 ipv6-flowspec-family"
@@ -6943,10 +6943,11 @@ start_gobgpd_vpn6() {
     return 1
 }
 
-# The framed VPN IPv6 FlowSpec NLRI: [len=0x1d][RD 0002:fde8:1 = as2:65000:1,
-# the blue mapping][type 01][plen 0x80][fd00:100::2][type 03][op 0x81][17].
+# The framed VPN IPv6 FlowSpec NLRI: [len=0x1e = 30][RD 0000:fde8:1 =
+# as2:65000:1, the blue mapping][type 01][plen 0x80][offset 00]
+# [fd00:100::2][type 03][op 0x81][17].
 # The v4 twin is S39's 110000fde8000000010120c0a86402038111.
-S82_VPN6_NLRI=1e0002fde800000001018000fd000100000000000000000000000002038111
+S82_VPN6_NLRI=1e0000fde800000001018000fd000100000000000000000000000002038111
 
 scenario_s82() {
     name="S82 vpn-v6-rd-control-plane"
