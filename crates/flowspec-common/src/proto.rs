@@ -49,7 +49,9 @@
 //! that rule enforces. A `del_rule` that names an `rd` drops only that RD's
 //! coverage and leaves the rule enforcing for the rest; one that names no RD
 //! refuses (`rd_in_use`) to take down a rule whose other RDs the table still
-//! maps unless it carries `force`.
+//! maps unless it carries `force`. A del that names an RD the rule does not
+//! enforce is refused with `rd_not_bound`: the rule still exists, so the
+//! caller must retry, never report the withdrawal as done.
 //!
 //! A rule is either structured (components + actions) or raw NLRI hex with
 //! optional actions. Structured component:
