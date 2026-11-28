@@ -12,7 +12,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 
 use super::*;
-use crate::test_support::{numeric, prefix_rule, FakeFib, Faults, ManualClock};
+use crate::test_support::{numeric, prefix_rule, redirect, FakeFib, Faults, ManualClock};
 
 fn socket_path(tag: &str) -> PathBuf {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -801,6 +801,38 @@ async fn a_duplicate_rejection_names_the_holding_rule() {
             .as_deref()
             .is_some_and(|message| message.contains("duplicates rule 1")),
         "{duplicate:?}"
+    );
+
+    control.abort();
+    std::fs::remove_file(&path).ok();
+}
+
+// The same components with a different action tie in the RFC 8955 §5.1
+// precedence, so the published order would decide the action by arrival: the
+// agent refuses the second rule under its own code, and names no rule id for
+// the client to adopt.
+#[tokio::test]
+async fn a_conflicting_action_is_refused_under_its_own_code() {
+    let (path, control) = start().await;
+    let mut client = Client::connect(&path).await;
+
+    let added = client
+        .send(&add(prefix_rule("192.0.2.0", 24, 25), true))
+        .await;
+    assert_eq!(added.rule_id, Some(1));
+
+    let mut conflicting = prefix_rule("192.0.2.0", 24, 25);
+    conflicting.actions = vec![redirect(5, 2)];
+    let refused = client.send(&add(conflicting, false)).await;
+    assert!(!refused.ok, "{refused:?}");
+    assert_eq!(refused.error.as_deref(), Some("conflicting_action"));
+    assert_eq!(refused.rule_id, None, "no rule was staged for this add");
+    assert!(
+        refused
+            .message
+            .as_deref()
+            .is_some_and(|message| message.contains("rule 1")),
+        "{refused:?}"
     );
 
     control.abort();

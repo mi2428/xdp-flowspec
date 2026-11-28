@@ -1353,6 +1353,10 @@ scenario_s25() {
     ctl add --match '[{"type":"fragment","op":"match","mask":16}]' --action '[{"kind":"discard"}]' 2>/tmp/s25-9.log && reason="$reason fragment-mask-16-accepted"
     ctl add --match '[{"type":"dst-prefix","addr":"192.0.2.13","prefix_len":32}]' --action '[{"kind":"discard"}]' --commit >/dev/null 2>&1
     dup=$(ctl add --match '[{"type":"dst-prefix","addr":"192.0.2.13","prefix_len":32}]' --action '[{"kind":"discard"}]' 2>&1) && reason="$reason duplicate-accepted"
+    # The same components with another action would tie in the RFC 8955 §5.1
+    # precedence, leaving the effective action to arrival order, so the agent
+    # refuses it under its own error code.
+    conflict=$(ctl add --match '[{"type":"dst-prefix","addr":"192.0.2.13","prefix_len":32}]' --action '[{"kind":"rate-limit","bytes_per_sec":1000000.0}]' 2>&1) && reason="$reason conflicting-action-accepted"
     ctl flush >/dev/null 2>&1
     ctl commit >/dev/null 2>&1
     after=$(dump_count)
@@ -1361,6 +1365,10 @@ scenario_s25() {
     case "$dup" in
     *"error: invalid_rule"*) ;;
     '' | *error*) reason="$reason duplicate-refused-without-invalid_rule:[$dup]" ;;
+    esac
+    case "$conflict" in
+    *"error: conflicting_action"*) ;;
+    '' | *error*) reason="$reason conflicting-action-refused-without-its-code:[$conflict]" ;;
     esac
     if [ -z "$reason" ]; then
         pass "$name"

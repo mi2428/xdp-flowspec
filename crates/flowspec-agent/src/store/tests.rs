@@ -662,6 +662,43 @@ async fn add_rule_rejects_a_duplicate_of_a_published_rule() {
     assert!(err.to_string().contains("duplicates rule 1"), "{err}");
 }
 
+/// Two rules with byte-identical components and different actions tie in the
+/// RFC 8955 §5.1 precedence, so the published order has nothing left to
+/// compare but the slot id: which action a packet gets would depend on which
+/// add arrived first. The store refuses the second rule instead.
+#[tokio::test]
+async fn add_rule_rejects_the_same_components_with_a_different_action() {
+    let mut store = store();
+    store.add_rule(&prefix_rule("192.0.2.0", 24, 25)).unwrap();
+
+    let err = store
+        .add_rule(&redirect_rule("192.0.2.0", 24, 25, 5, 2))
+        .unwrap_err();
+    assert_eq!(err.code(), "conflicting_action");
+    assert!(err.to_string().contains("rule 1"), "{err}");
+    assert_eq!(store.staged.len(), 1, "the refused rule is not staged");
+
+    // the refusal consumed no rule id and left the match open to a rule that
+    // differs in a component
+    let other = store.add_rule(&prefix_rule("192.0.2.0", 24, 26)).unwrap();
+    assert_eq!(other, 2);
+    assert_eq!(store.staged.len(), 2);
+}
+
+#[tokio::test]
+async fn add_rule_rejects_a_conflicting_action_against_a_published_rule() {
+    let mut store = store();
+    store.add_rule(&prefix_rule("192.0.2.0", 24, 25)).unwrap();
+    store.commit().await.unwrap();
+
+    let err = store
+        .add_rule(&redirect_rule("192.0.2.0", 24, 25, 5, 2))
+        .unwrap_err();
+    assert_eq!(err.code(), "conflicting_action");
+    assert!(err.to_string().contains("rule 1"), "{err}");
+    assert_eq!(store.staged.len(), 1, "the published rule stays staged");
+}
+
 #[tokio::test]
 async fn add_rule_accepts_a_rule_that_differs_only_in_its_redirect_ifindex() {
     let mut store = store();
