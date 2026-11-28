@@ -1292,14 +1292,57 @@ async fn a_rollback_puts_a_dropped_rd_back() {
 }
 
 #[tokio::test]
-async fn dropping_an_rd_the_rule_does_not_cover_is_unknown() {
+async fn dropping_an_rd_the_rule_does_not_cover_is_rd_not_bound() {
     let mut store = store();
     store
         .stage(prepare_rule(&vpn_rule(1)).unwrap(), None)
         .unwrap();
     let err = store.drop_rd(1, rd(9)).unwrap_err();
-    assert_eq!(err.code(), "unknown_rule", "{err}");
+    assert_eq!(err.code(), "rd_not_bound", "{err}");
     assert_eq!(store.drop_rd(99, rd(1)).unwrap_err().code(), "unknown_rule");
+
+    // a rehydrated rule covers no RD at all, and the answer names the missing
+    // coverage instead of claiming the whole rule is unknown (a fresh store:
+    // adopt_pinned insists on an empty staging set)
+    let mut rehydrated = RuleStore::new(FakeFib::default(), ManualClock::new());
+    let entries = published_entries(&[vpn_rule(1)]);
+    rehydrated.adopt_pinned(&entries, &[]).unwrap();
+    let err = rehydrated.drop_rd(1, rd(1)).unwrap_err();
+    assert_eq!(err.code(), "rd_not_bound", "{err}");
+}
+
+// The restart era of a VPN rule (F080-29): the pinned maps carry no RD, so
+// the rehydrated rule enforces without its route distinguisher and the
+// adapter re-states the policy at its next poll. That re-add arrives as a
+// duplicate of the held rule, and it has to bind the RD into it — otherwise
+// every later del --rd names a coverage the rule does not carry.
+#[tokio::test]
+async fn a_rehydrated_rule_binds_its_rd_when_the_snapshot_re_adds_it() {
+    let mut store = store();
+    let entries = published_entries(&[vpn_rule(1)]);
+    store.adopt_pinned(&entries, &[]).unwrap();
+    assert_eq!(
+        store.rule_rds(1),
+        Some(vec![]),
+        "the restart gives the rule no RD"
+    );
+
+    let held = store
+        .stage(prepare_rule(&vpn_rule(1)).unwrap(), None)
+        .unwrap();
+    assert_eq!(held, 1, "the re-add is a duplicate of the rehydrated rule");
+    assert_eq!(
+        store.rule_rds(1),
+        Some(vec![rd(1)]),
+        "the re-add binds the RD so a del --rd can name it"
+    );
+
+    store.drop_rd(1, rd(1)).unwrap();
+    assert_eq!(store.commit().await.unwrap().published, 0);
+    assert!(
+        store.dump().0.is_empty(),
+        "the withdrawal takes the rule away"
+    );
 }
 
 // A rule that is staged but not published is visible as staged, which is the

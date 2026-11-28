@@ -175,6 +175,16 @@ pub(crate) enum StoreError {
     TableFull,
     IdExhausted,
     UnknownRule(u32),
+    /// The rule exists but does not enforce this route distinguisher, so an
+    /// RD-scoped withdrawal names no coverage it removes. Distinct from
+    /// [`StoreError::UnknownRule`] on purpose: a del that answers this must
+    /// stay a retryable failure, because calling it a withdrawal (the way an
+    /// unknown rule is) would log a VPN rule as withdrawn while it keeps
+    /// policing (F080-29).
+    RdNotBound {
+        rule_id: u32,
+        rd: Rd,
+    },
     /// The rule still enforces these route distinguishers, which the VRF table
     /// maps to this instance: deleting it would take down a policy the
     /// operator's table still imports, so the caller has to say which RD it
@@ -190,6 +200,7 @@ impl StoreError {
             Self::TableFull => "rule_table_full",
             Self::IdExhausted => "rule_id_exhausted",
             Self::UnknownRule(_) => "unknown_rule",
+            Self::RdNotBound { .. } => "rd_not_bound",
             Self::RdInUse(_) => "rd_in_use",
             Self::Backend(_) => "commit_failed",
         }
@@ -207,6 +218,10 @@ impl fmt::Display for StoreError {
             Self::TableFull => write!(formatter, "the rule table already holds {MAX_RULES} rules"),
             Self::IdExhausted => formatter.write_str("the rule id space is exhausted"),
             Self::UnknownRule(rule_id) => write!(formatter, "no staged rule with id {rule_id}"),
+            Self::RdNotBound { rule_id, rd } => write!(
+                formatter,
+                "rule {rule_id} does not enforce route distinguisher {rd}"
+            ),
             Self::RdInUse(rds) => write!(
                 formatter,
                 "the rule still enforces route distinguisher(s) {}, which the VRF table still maps: delete one RD at a time, or pass force to drop them all",
@@ -520,10 +535,13 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
         // An exact duplicate of a rule that is staged, or still published and
         // not staged for removal, can never match traffic the original does
         // not match: it would only burn one of the MAX_RULES slots. The one
-        // exception is a second route distinguisher: the policy is already
+        // exception is a route distinguisher: the policy is already
         // enforced in this instance, and binding the RD records that the same
-        // rule polices both VPNs (so a dump shows both and a del can name
-        // one).
+        // rule polices those VPNs (so a dump shows the coverage and a del can
+        // name one). That also covers the restart era (F080-29): a rehydrated
+        // rule carries no RD at all, and the snapshot's re-add binds the RD
+        // into the held rule, so a later del --rd finds it instead of
+        // refusing a coverage the rule never carried.
         if let Some(duplicate) = self.duplicate_of(
             &prepared.entry,
             &prepared.redirects,
@@ -535,11 +553,9 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
                     .iter()
                     .position(|rule| rule.id == duplicate && !rule.rds.contains(&rd))
                 {
-                    if !self.staged[position].rds.is_empty() {
-                        self.staged[position].rds.push(rd);
-                        self.undo.push(StagedUndo::RdBound { id: duplicate, rd });
-                        return Ok(duplicate);
-                    }
+                    self.staged[position].rds.push(rd);
+                    self.undo.push(StagedUndo::RdBound { id: duplicate, rd });
+                    return Ok(duplicate);
                 }
             }
             return Err(StoreError::Duplicate(duplicate));
@@ -601,7 +617,7 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
             .rds
             .iter()
             .position(|bound| *bound == rd)
-            .ok_or(StoreError::UnknownRule(rule_id))?;
+            .ok_or(StoreError::RdNotBound { rule_id, rd })?;
         if self.staged[position].rds.len() == 1 {
             return self.del_rule(rule_id);
         }
