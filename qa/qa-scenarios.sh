@@ -2274,7 +2274,9 @@ EOF
     fi
     id_reset=$(add_rule '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":7364}]' '[{"kind":"redirect","redirect_id":9,"ifindex":1}]' 2>/tmp/s37-reset.err) || id_reset=""
     ctl commit >/tmp/s37-reset-commit.log 2>&1
-    published_reset=$(ctl dump 2>/dev/null | grep -c '7364' || true)
+    # The published-section-only read: the grep must not count the staged row
+    # the commit skipped (the dump's staged: section carries it too).
+    published_reset=$(ctl dump 2>/dev/null | sed -n '1,/^staged:$/p' | grep -c '7364' || true)
     warned_reset=$(log_count 'cannot resolve' "$AGENT_LOG" 2>/dev/null)
     ctl del "${id_reset:-0}" >/dev/null 2>&1
     ctl flush >/dev/null 2>&1
