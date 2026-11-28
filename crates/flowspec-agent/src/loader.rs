@@ -16,14 +16,28 @@ use crate::vrf::AttachPlan;
 
 pub(crate) static EBPF_ELF: &[u8] = aya::include_bytes_aligned!(env!("FLOWSPEC_EBPF_ELF"));
 
+/// The digest of the bytes [`EBPF_ELF`] carries, in hex: the identity this
+/// process reports at startup.
+pub(crate) fn elf_md5() -> String {
+    crate::md5::hex(EBPF_ELF)
+}
+
 pub(crate) const XDP_PROGRAM: &str = "flowspec_xdp";
 pub(crate) const TC_PROGRAM: &str = "flowspec_tc";
 
 const LOG_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
 
+/// One instance's loaded object plus what the pin probe saw before the load.
+pub(crate) struct Loaded {
+    pub(crate) bpf: Ebpf,
+    /// The pins the loader reused. Empty means a fresh boot, where the loader
+    /// created every map empty and there is nothing to reconcile.
+    pub(crate) reused: Vec<&'static str>,
+}
+
 /// Load one VRF instance: its pinned maps, its tier wiring and its entry
 /// programs, all verified before anything is attached.
-pub(crate) fn load(pin_dir: &Path, vrf: &str) -> Result<Ebpf> {
+pub(crate) fn load(pin_dir: &Path, vrf: &str) -> Result<Loaded> {
     let reused = pins::detect_pinned_maps(pin_dir);
     pins::ensure_pin_dir(pin_dir)?;
     if reused.is_empty() {
@@ -37,7 +51,7 @@ pub(crate) fn load(pin_dir: &Path, vrf: &str) -> Result<Ebpf> {
             vrf,
             dir = %pin_dir.display(),
             maps = ?reused,
-            "restart: reusing the pinned FS-FIB maps; the previously published rule set stays live until the next commit"
+            "restart: reusing the pinned FS-FIB maps; the published rule set they hold is reconciled before any interface attaches"
         );
     }
     // Log-free load: any in-verification logging (even LEVEL1) exhausts
@@ -72,7 +86,7 @@ pub(crate) fn load(pin_dir: &Path, vrf: &str) -> Result<Ebpf> {
     // instead of degrading the policy.
     wire_tiers(&mut bpf).context("wiring the tier program arrays")?;
     load_entries(&mut bpf)?;
-    Ok(bpf)
+    Ok(Loaded { bpf, reused })
 }
 
 /// Attach every instance's programs to the interfaces of its VRF.

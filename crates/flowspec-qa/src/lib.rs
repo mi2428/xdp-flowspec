@@ -29,6 +29,17 @@ pub const FRAG_ID_BASE: u16 = 0x4600;
 /// An 8-octet IPv6 hop-by-hop header (RFC 8200 §4.3): next header UDP, one
 /// header-extents word, then a PadN option (type 0x01, four value octets).
 pub const HOP_BY_HOP_PADN: [u8; 8] = [17, 0x00, 0x01, 0x04, 0x00, 0x00, 0x00, 0x00];
+/// An 8-octet IPv6 destination-options header (RFC 8200 §4.6) carrying the
+/// same PadN option; its next-header octet is rewritten by
+/// [`build_ipv6_udp_packet_chain`] so a chain of them leads to UDP.
+pub const DST_OPTS_PADN: [u8; 8] = [60, 0x00, 0x01, 0x04, 0x00, 0x00, 0x00, 0x00];
+/// The Fragment offset of [`build_ipv6_tail_fragment`], in 8-octet units: any
+/// nonzero value makes it a non-first fragment, and the first fragment of the
+/// datagram is never sent.
+pub const TAIL_FRAGMENT_OFFSET_UNITS: u16 = 16;
+/// Base identification of the IPv6 fragment pairs, 32 bits wide (RFC 8200
+/// §4.5). The pair loop rewrites the two inbound fragments and no others.
+pub const FRAG6_ID_BASE: u32 = 0x4653_0000;
 /// The 20-bit flow-label space (RFC 8200 §3): values above it cannot be
 /// encoded into the IPv6 header.
 pub const FLOW_LABEL_MAX: u32 = 0xfffff;
@@ -64,11 +75,12 @@ pub enum Command {
     /// Send hand-built IPv4+TCP datagrams carrying a flags mask over a raw
     /// socket, with the pseudo-header checksum computed.
     TcpSend(TcpSendArgs),
-    /// Send each datagram as TWO IPv4 fragments the receiving kernel must
-    /// reassemble into one UDP datagram per pair.
+    /// Send each datagram as TWO fragments the receiving kernel must
+    /// reassemble into one UDP datagram per pair: IPv4 UDP pairs, or IPv6 UDP
+    /// pairs; `--mode tail` sends only the IPv6 non-first fragment.
     FragSend(FragSendArgs),
-    /// Send complete IPv6+UDP datagrams (optionally behind a hop-by-hop
-    /// extension header) with a computed pseudo-header checksum.
+    /// Send complete IPv6+UDP datagrams (optionally behind a hop-by-hop or a
+    /// destination-options chain) with a computed pseudo-header checksum.
     Raw6Send(Raw6SendArgs),
     /// Send hand-built Ethernet frames carrying an inner IPv4/UDP datagram
     /// behind a QinQ, MPLS or PPPoE encapsulation (AF_PACKET): the encapsulations
@@ -190,10 +202,10 @@ pub struct TcpSendArgs {
 
 #[derive(Debug, Args)]
 pub struct FragSendArgs {
-    /// Destination address (IPv4).
+    /// Destination address (IPv4 or IPv6).
     #[arg(long, value_name = "IP")]
     pub dst: IpAddr,
-    /// Source address (IPv4); the address on the hooked interface.
+    /// Source address (IPv4 or IPv6); the address on the hooked interface.
     #[arg(long, value_name = "IP")]
     pub bind: IpAddr,
     /// Destination UDP port of the reassembled datagram.
@@ -205,6 +217,24 @@ pub struct FragSendArgs {
     /// Datagram pairs per second.
     #[arg(long, default_value_t = DEFAULT_PPS, value_name = "PPS")]
     pub pps: f64,
+    /// IPv6 only: send the whole pair, or only the non-first fragment.
+    #[arg(long, value_enum, default_value_t = FragMode::Pair)]
+    pub mode: FragMode,
+    /// IPv6 `--mode tail` only: the next-header value the non-first fragment's
+    /// Fragment header names (60 = destination options: a header that lives in
+    /// the first fragment, so this fragment's protocol cannot be attributed).
+    #[arg(long, default_value_t = 17, value_name = "PROTO")]
+    pub inner_next: u8,
+}
+
+/// Which fragments of each datagram `frag-send` emits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum FragMode {
+    /// Both fragments of the pair: the datagram reassembles and is delivered.
+    Pair,
+    /// Only the non-first fragment (IPv6): a tail fragment whose transport
+    /// header stays in the first fragment, which is never sent.
+    Tail,
 }
 
 #[derive(Debug, Args)]
@@ -228,8 +258,13 @@ pub struct Raw6SendArgs {
     #[arg(long, default_value_t = 0, value_name = "N")]
     pub flow_label: u32,
     /// Prepend an 8-octet hop-by-hop (PadN) extension header.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "dst_chain")]
     pub ext_hdr: bool,
+    /// Frame the UDP header behind this many 8-octet destination-options
+    /// headers instead of the hop-by-hop one; five exceed the data plane's
+    /// four-header walk budget.
+    #[arg(long, value_name = "N")]
+    pub dst_chain: Option<usize>,
 }
 
 /// The L2 encapsulation a forged frame carries in front of an inner IPv4/UDP
@@ -701,6 +736,165 @@ pub fn build_ipv6_udp_packet_ext(
     build_ipv6_udp_segment(src, dst, sport, dport, flow_label, true, payload)
 }
 
+/// An IPv6 UDP datagram behind `chain` 8-octet destination-options headers,
+/// each naming the next one and the last naming UDP. Five of them exceed the
+/// data plane's four-header walk budget, which is the shape a protocol-scoped
+/// rule cannot attribute (the documented boundary: the type-3 component is
+/// not enforced, RFC 8956 §7).
+pub fn build_ipv6_udp_packet_chain(
+    src: Ipv6Addr,
+    dst: Ipv6Addr,
+    sport: u16,
+    dport: u16,
+    chain: usize,
+    payload: &[u8],
+) -> Result<Vec<u8>, String> {
+    if chain == 0 || chain > 16 {
+        return Err(format!(
+            "the destination-options chain must hold 1..=16 headers, got {chain}"
+        ));
+    }
+    let segment = ipv6_udp_datagram(src, dst, sport, dport, payload);
+    let ext_len = chain * DST_OPTS_PADN.len();
+    let total_len = 40 + ext_len + segment.len();
+    if total_len > usize::from(u16::MAX) {
+        return Err("the datagram exceeds the 65535-octet IPv6 limit".into());
+    }
+    let mut packet = vec![0u8; total_len];
+    packet[0] = 0x60;
+    packet[4..6].copy_from_slice(&((ext_len + segment.len()) as u16).to_be_bytes());
+    packet[6] = DST_OPTS_PADN[0];
+    packet[7] = 64;
+    packet[8..24].copy_from_slice(&src.octets());
+    packet[24..40].copy_from_slice(&dst.octets());
+    for index in 0..chain {
+        let at = 40 + index * DST_OPTS_PADN.len();
+        packet[at..at + DST_OPTS_PADN.len()].copy_from_slice(&DST_OPTS_PADN);
+        // Every header but the last names the next destination-options
+        // header; the last one names the UDP header behind the chain.
+        packet[at] = if index + 1 == chain { 17 } else { 60 };
+    }
+    packet[40 + ext_len..].copy_from_slice(&segment);
+    Ok(packet)
+}
+
+/// The two IPv6 fragments of one UDP datagram: the first carries the Fragment
+/// header with offset 0 and the more-fragments bit, plus the whole UDP header
+/// and the first part of the payload; the second carries the remainder at its
+/// 8-octet-unit offset. RFC 8200 §4.5 keeps the Fragment header identical in
+/// every fragment, which is exactly what makes a non-first fragment's protocol
+/// attributable on the data plane.
+pub fn build_ipv6_udp_fragments(
+    src: Ipv6Addr,
+    dst: Ipv6Addr,
+    sport: u16,
+    dport: u16,
+    identification: u32,
+    payload: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    if payload.len() < 17 {
+        return Err("the payload must span a first part and a non-empty remainder".into());
+    }
+    let first_len = payload.len().div_ceil(2).div_ceil(8) * 8;
+    if payload.len() - first_len == 0 {
+        return Err("the second fragment would be empty".into());
+    }
+    let segment = ipv6_udp_datagram(src, dst, sport, dport, payload);
+    // The offset counts from the start of the fragmentable part, so the first
+    // fragment's data length (UDP header included) always divides by 8.
+    let first_data = 8 + first_len;
+    let (head, tail) = segment.split_at(first_data);
+    let first = ipv6_fragment(src, dst, 17, identification, 0, true, head);
+    let second = ipv6_fragment(
+        src,
+        dst,
+        17,
+        identification,
+        (first_data / 8) as u16,
+        false,
+        tail,
+    );
+    Ok((first, second))
+}
+
+/// One non-first IPv6 fragment whose Fragment header names `inner_next` and
+/// whose body is opaque filler: offset [`TAIL_FRAGMENT_OFFSET_UNITS`], the
+/// more-fragments bit clear, and the first fragment of the datagram never
+/// sent. `inner_next` 60 (destination options) is the shape whose protocol no
+/// fragment can attribute: the header it names lives in the first fragment
+/// alone.
+pub fn build_ipv6_tail_fragment(
+    src: Ipv6Addr,
+    dst: Ipv6Addr,
+    inner_next: u8,
+    identification: u32,
+    body: &[u8],
+) -> Vec<u8> {
+    ipv6_fragment(
+        src,
+        dst,
+        inner_next,
+        identification,
+        TAIL_FRAGMENT_OFFSET_UNITS,
+        false,
+        body,
+    )
+}
+
+/// The UDP datagram `src` → `dst` with the IPv6 pseudo-header checksum the
+/// receiving kernel validates after reassembly (RFC 8200 §8.1: the
+/// pseudo-header next header is the upper-layer value, 17).
+fn ipv6_udp_datagram(
+    src: Ipv6Addr,
+    dst: Ipv6Addr,
+    sport: u16,
+    dport: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    let udp_len = 8 + payload.len();
+    let mut segment = vec![0u8; udp_len];
+    segment[..2].copy_from_slice(&sport.to_be_bytes());
+    segment[2..4].copy_from_slice(&dport.to_be_bytes());
+    segment[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
+    segment[8..].copy_from_slice(payload);
+    let mut pseudo = [0u8; 40];
+    pseudo[..16].copy_from_slice(&src.octets());
+    pseudo[16..32].copy_from_slice(&dst.octets());
+    pseudo[32..36].copy_from_slice(&(udp_len as u32).to_be_bytes());
+    pseudo[39] = 17;
+    let checksum = checksum_parts(&[&pseudo, &segment]);
+    segment[6..8].copy_from_slice(&checksum.to_be_bytes());
+    segment
+}
+
+/// One IPv6 fragment: the 40-octet header naming the Fragment header (44), the
+/// 8-octet Fragment header (RFC 8200 §4.5: next header, reserved, offset and
+/// more-fragments, identification) and `data`.
+fn ipv6_fragment(
+    src: Ipv6Addr,
+    dst: Ipv6Addr,
+    inner_next: u8,
+    identification: u32,
+    offset_units: u16,
+    more: bool,
+    data: &[u8],
+) -> Vec<u8> {
+    let mut packet = vec![0u8; 40 + 8 + data.len()];
+    packet[0] = 0x60;
+    packet[4..6].copy_from_slice(&((8 + data.len()) as u16).to_be_bytes());
+    packet[6] = 44;
+    packet[7] = 64;
+    packet[8..24].copy_from_slice(&src.octets());
+    packet[24..40].copy_from_slice(&dst.octets());
+    packet[40] = inner_next;
+    // packet[41] is the reserved octet and stays zero.
+    let offset_and_more = (offset_units << 3) | u16::from(more);
+    packet[42..44].copy_from_slice(&offset_and_more.to_be_bytes());
+    packet[44..48].copy_from_slice(&identification.to_be_bytes());
+    packet[48..].copy_from_slice(data);
+    packet
+}
+
 fn build_ipv6_udp_segment(
     src: Ipv6Addr,
     dst: Ipv6Addr,
@@ -789,11 +983,12 @@ pub fn reached_expect(count: u64, expect: Option<u64>) -> bool {
 mod tests {
     use super::{
         ancillary_tos, build_encap_ipv4_udp_frame, build_ipv4_icmp_packet, build_ipv4_tcp_packet,
-        build_ipv4_udp_fragments, build_ipv4_udp_packet, build_ipv6_udp_packet,
+        build_ipv4_udp_fragments, build_ipv4_udp_packet, build_ipv6_tail_fragment,
+        build_ipv6_udp_fragments, build_ipv6_udp_packet, build_ipv6_udp_packet_chain,
         build_ipv6_udp_packet_ext, checksum_parts, icmp_type_after_ipv4, ipv4_checksum,
         packet_interval, parse_tos, reached_expect, tos_text, verdict, Cli, Command, Encap,
-        ICMP_IDENTIFIER, ICMP_SEQUENCE, RAW_NOP_OPTIONS, RAW_SOURCE_PORT, TCP_ACKNOWLEDGE,
-        TCP_SEQUENCE,
+        DST_OPTS_PADN, ICMP_IDENTIFIER, ICMP_SEQUENCE, RAW_NOP_OPTIONS, RAW_SOURCE_PORT,
+        TAIL_FRAGMENT_OFFSET_UNITS, TCP_ACKNOWLEDGE, TCP_SEQUENCE,
     };
     use clap::Parser;
     use std::net::{Ipv4Addr, Ipv6Addr};
@@ -1352,6 +1547,119 @@ mod tests {
         // 16 payload octets: offset 24 octets = 3 units (E19-era builder bug
         // used the payload split alone and overlapped the first fragment)
         assert_eq!(second[7], 3);
+    }
+
+    #[test]
+    fn ipv6_udp_fragments_reassemble_into_one_valid_datagram() {
+        let src: Ipv6Addr = "fd00:100::1".parse().unwrap();
+        let dst: Ipv6Addr = "fd00:100::2".parse().unwrap();
+        let (first, second) =
+            build_ipv6_udp_fragments(src, dst, RAW_SOURCE_PORT, 7348, 0x4653_0001, &[0x5a; 32])
+                .expect("the fragments build");
+        // Both fragments name the Fragment header in the base header and sit
+        // inside the same identification.
+        for fragment in [&first, &second] {
+            assert_eq!(fragment[0], 0x60, "version 6");
+            assert_eq!(fragment[6], 44, "next header Fragment");
+            assert_eq!(fragment[7], 64, "hop limit");
+            assert_eq!(&fragment[8..24], &src.octets());
+            assert_eq!(&fragment[24..40], &dst.octets());
+            assert_eq!(fragment[40], 17, "the Fragment header names UDP");
+            assert_eq!(
+                u32::from_be_bytes([fragment[44], fragment[45], fragment[46], fragment[47]]),
+                0x4653_0001,
+                "identification"
+            );
+        }
+        // First fragment: offset 0, more-fragments set, the UDP header and
+        // the first 16 payload octets.
+        assert_eq!(u16::from_be_bytes([first[42], first[43]]), 0x0001, "M set");
+        assert_eq!(u16::from_be_bytes([first[4], first[5]]), 8 + 8 + 16);
+        assert_eq!(first.len(), 40 + 8 + 8 + 16);
+        assert_eq!(u16::from_be_bytes([first[48 + 2], first[48 + 3]]), 7348);
+        // Second fragment: offset (8 UDP header + 16 payload)/8 = 3 units,
+        // more-fragments clear, no UDP header on the tail.
+        assert_eq!(
+            u16::from_be_bytes([second[42], second[43]]),
+            3 << 3,
+            "offset 3 units, M clear"
+        );
+        assert_eq!(u16::from_be_bytes([second[4], second[5]]), 8 + 16);
+        assert_eq!(second.len(), 40 + 8 + 16);
+        // The reassembled segment carries a checksum valid over the whole
+        // datagram; the kernel validates it only after reassembly.
+        let mut segment = first[48..].to_vec();
+        segment.extend_from_slice(&second[48..]);
+        assert_eq!(segment.len(), 8 + 32);
+        let stored = u16::from_be_bytes([segment[6], segment[7]]);
+        segment[6..8].copy_from_slice(&0u16.to_be_bytes());
+        let mut pseudo = Vec::new();
+        pseudo.extend_from_slice(&src.octets());
+        pseudo.extend_from_slice(&dst.octets());
+        pseudo.extend_from_slice(&u32::try_from(segment.len()).unwrap().to_be_bytes());
+        pseudo.extend_from_slice(&[0, 0, 0, 17]);
+        let mut bytes = pseudo;
+        bytes.extend_from_slice(&segment);
+        let mut sum = 0u32;
+        for index in (0..bytes.len()).step_by(2) {
+            sum += u32::from(u16::from_be_bytes([bytes[index], bytes[index + 1]]));
+        }
+        while sum >> 16 != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        assert_eq!(!(sum as u16), stored);
+        // The UDP header advertises the whole datagram length.
+        assert_eq!(u16::from_be_bytes([first[48 + 4], first[48 + 5]]), 8 + 32);
+        // Undersized payloads cannot span two fragments.
+        assert!(build_ipv6_udp_fragments(src, dst, 1, 2, 1, &[0x5a; 16]).is_err());
+    }
+
+    #[test]
+    fn ipv6_tail_fragment_is_non_first_and_names_its_inner_header() {
+        let src: Ipv6Addr = "fd00:100::1".parse().unwrap();
+        let dst: Ipv6Addr = "fd00:100::2".parse().unwrap();
+        let tail = build_ipv6_tail_fragment(src, dst, 60, 0x4653_0002, &[0x5a; 16]);
+        assert_eq!(tail[6], 44, "next header Fragment");
+        assert_eq!(
+            tail[40], 60,
+            "the Fragment header names destination options"
+        );
+        assert_eq!(
+            u16::from_be_bytes([tail[42], tail[43]]),
+            (TAIL_FRAGMENT_OFFSET_UNITS << 3),
+            "a nonzero offset with the more-fragments bit clear"
+        );
+        assert_eq!(u16::from_be_bytes([tail[4], tail[5]]), 8 + 16);
+        assert_eq!(tail.len(), 40 + 8 + 16);
+    }
+
+    #[test]
+    fn ipv6_dst_chain_frames_the_udp_header_behind_the_chain() {
+        let src: Ipv6Addr = "fd00:100::1".parse().unwrap();
+        let dst: Ipv6Addr = "fd00:100::2".parse().unwrap();
+        let packet = build_ipv6_udp_packet_chain(src, dst, RAW_SOURCE_PORT, 7350, 5, &[0x5a; 20])
+            .expect("the packet builds");
+        assert_eq!(packet[6], 60, "next header destination options");
+        assert_eq!(
+            u16::from_be_bytes([packet[4], packet[5]]),
+            5 * 8 + 8 + 20,
+            "payload length covers the chain and the UDP datagram"
+        );
+        assert_eq!(packet.len(), 40 + 5 * 8 + 8 + 20);
+        // Each header but the last names the next destination-options header;
+        // the last one names UDP.
+        for index in 0..5 {
+            let at = 40 + index * 8;
+            assert_eq!(packet[at], if index == 4 { 17 } else { 60 });
+            assert_eq!(&packet[at + 1..at + 8], &DST_OPTS_PADN[1..]);
+        }
+        // The UDP header follows the whole chain.
+        assert_eq!(
+            u16::from_be_bytes([packet[40 + 40 + 2], packet[40 + 40 + 3]]),
+            7350
+        );
+        assert!(build_ipv6_udp_packet_chain(src, dst, 1, 2, 0, &[0x5a; 20]).is_err());
+        assert!(build_ipv6_udp_packet_chain(src, dst, 1, 2, 17, &[0x5a; 20]).is_err());
     }
 
     #[test]

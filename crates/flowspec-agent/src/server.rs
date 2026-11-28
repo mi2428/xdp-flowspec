@@ -6,14 +6,16 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use bytes::BytesMut;
-use flowspec_common::proto::{Request, Response, SAFI_FLOW_SPEC_VPN};
+use flowspec_common::proto::{
+    ContainStatsJson, Request, Response, RuleStatsJson, SAFI_FLOW_SPEC_VPN,
+};
 use flowspec_common::vrf::{VrfTable, DEFAULT_VRF};
 use flowspec_common::wire::Rd;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Mutex;
 
-use crate::convert::{prepare_rule, PreparedRule};
+use crate::convert::{invalid, prepare_rule, PreparedRule};
 use crate::store::{Clock, FibBackend, RuleStore, StagedSnapshot, StoreError};
 
 const MAX_REQUEST_LINE: usize = 1 << 20;
@@ -64,6 +66,33 @@ impl<B: FibBackend, C: Clock> Router<B, C> {
     /// The instance names this agent serves, in byte order.
     pub(crate) fn names(&self) -> Vec<String> {
         self.stores.keys().cloned().collect()
+    }
+
+    /// The mapping in effect, without re-reading the file: an administrative
+    /// request is checked against the table the staged rules were resolved
+    /// through, and only a VPN staging re-reads it.
+    fn table_snapshot(&self) -> VrfTable {
+        self.table.lock().expect("the VRF table lock").clone()
+    }
+
+    /// The instance that holds `rule_id`: one instance, none, or several (rule
+    /// ids are instance-local, so a bare id can name different rules).
+    async fn holder(&self, rule_id: u32) -> Holder {
+        let mut holders = Vec::new();
+        for (name, store) in &self.stores {
+            if store.lock().await.holds(rule_id) {
+                holders.push(name.clone());
+            }
+        }
+        match holders.len() {
+            0 => Holder::None,
+            1 => Holder::One(
+                holders
+                    .pop()
+                    .expect("one holder was collected a line above"),
+            ),
+            _ => Holder::Many(holders),
+        }
     }
 
     fn store(&self, vrf: &str) -> Result<SharedStore<B, C>, Refused> {
@@ -125,6 +154,15 @@ impl<B: FibBackend, C: Clock> Router<B, C> {
     /// Resolve a request to its instance and its work. Every refusal happens
     /// here, before any store is touched.
     fn route(&self, request: Request) -> Result<Route<B, C>, Refused> {
+        // The `rd` selector names an instance through the operator's mapping,
+        // so a client that holds the route distinguisher (the BGP adapter) can
+        // address the instance its VPN rule landed in without re-deriving it.
+        let rd = match request.rd() {
+            Some(text) => {
+                Some(parse_rd(text).map_err(|err| Box::new(Response::err("invalid_rule", err)))?)
+            }
+            None => None,
+        };
         match request {
             Request::AddRule { rule, vrf, commit } => {
                 if vrf.is_some() && rule.safi() == SAFI_FLOW_SPEC_VPN {
@@ -142,18 +180,90 @@ impl<B: FibBackend, C: Clock> Router<B, C> {
                 Ok(Route {
                     store: self.store(&name)?,
                     name,
+                    table: self.table_snapshot(),
                     op: Op::Add { prepared, commit },
                 })
             }
             other => {
-                let name = self.named(other.vrf())?;
+                // An explicit instance wins, and `rd` then only narrows the
+                // operation (the coverage a del addresses). A withdrawal after
+                // an RD remap must reach the instance the rule was installed
+                // in, which the current mapping no longer names.
+                let name = match (other.vrf().map(str::to_owned), rd) {
+                    (Some(vrf), _) => self.named(Some(&vrf))?,
+                    (None, Some(rd)) => self.mapped(rd)?,
+                    (None, None) => self.named(None)?,
+                };
                 Ok(Route {
                     store: self.store(&name)?,
                     name,
+                    table: self.table_snapshot(),
                     op: Op::Admin(other),
                 })
             }
         }
+    }
+}
+
+/// Who holds a rule id, when the request names no instance.
+enum Holder {
+    One(String),
+    None,
+    Many(Vec<String>),
+}
+
+/// Parse the protocol's route-distinguisher text. The bare forms are
+/// `asn:assigned` (a 2-octet AS when it fits one, else a 4-octet AS) and
+/// `a.b.c.d:assigned`; the typed forms `as2:`, `as4:` and `ipv4:` state the
+/// RFC 4364 §4.2 type explicitly, which is the only way to write a 4-octet AS
+/// below 65536 unambiguously.
+fn parse_rd(text: &str) -> Result<Rd, String> {
+    let unparsable = || {
+        format!(
+            "route distinguisher {text:?} is not asn:assigned, a.b.c.d:assigned, or a typed as2:/as4:/ipv4: form"
+        )
+    };
+    let (kind, body) = match text.split_once(':') {
+        Some((kind @ ("as2" | "as4" | "ipv4"), rest)) => (Some(kind), rest),
+        _ => (None, text),
+    };
+    let (left, assigned) = body.rsplit_once(':').ok_or_else(unparsable)?;
+    let assigned: u32 = assigned.parse().map_err(|_| unparsable())?;
+    let two_octet_as = |asn: u32| {
+        u16::try_from(asn)
+            .map(|asn| Rd::As2 { asn, assigned })
+            .map_err(|_| unparsable())
+    };
+    match kind {
+        Some("ipv4") => {
+            let addr: std::net::Ipv4Addr = left.parse().map_err(|_| unparsable())?;
+            Ok(Rd::Ipv4 {
+                addr: addr.octets(),
+                assigned: u16::try_from(assigned).map_err(|_| unparsable())?,
+            })
+        }
+        Some("as4") => Ok(Rd::As4 {
+            asn: left.parse().map_err(|_| unparsable())?,
+            assigned: u16::try_from(assigned).map_err(|_| unparsable())?,
+        }),
+        Some(_) => two_octet_as(left.parse().map_err(|_| unparsable())?),
+        None => match left.parse::<std::net::Ipv4Addr>() {
+            Ok(addr) => Ok(Rd::Ipv4 {
+                addr: addr.octets(),
+                assigned: u16::try_from(assigned).map_err(|_| unparsable())?,
+            }),
+            Err(_) => {
+                let asn: u32 = left.parse().map_err(|_| unparsable())?;
+                if asn <= u32::from(u16::MAX) {
+                    two_octet_as(asn)
+                } else {
+                    Ok(Rd::As4 {
+                        asn,
+                        assigned: u16::try_from(assigned).map_err(|_| unparsable())?,
+                    })
+                }
+            }
+        },
     }
 }
 
@@ -162,6 +272,9 @@ struct Route<B: FibBackend, C: Clock> {
     store: SharedStore<B, C>,
     /// The resolved instance name, which every reply scoped to it carries.
     name: String,
+    /// The VRF table in effect, so a del can refuse to drop an RD it still
+    /// maps without re-reading the file.
+    table: VrfTable,
     op: Op,
 }
 
@@ -320,6 +433,11 @@ where
     // a bound on concurrent control connections: each connection parks a
     // task and a read buffer, and the socket is local-root-only anyway
     let permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
+    // Each accepted connection is numbered, so the rules it stages carry the
+    // client that staged them: a staged discard then reaches only its own
+    // connection's rules by default, and a dump prints whose pending work a
+    // rule is. A u64 counter cannot be exhausted in a process's lifetime.
+    let mut clients: u64 = 0;
     loop {
         let (stream, _address) = match listener.accept().await {
             Ok(pair) => pair,
@@ -341,9 +459,11 @@ where
         let Ok(permit) = permits.clone().acquire_owned().await else {
             continue;
         };
+        clients += 1;
+        let client = clients;
         let router = Arc::clone(&router);
         tokio::spawn(async move {
-            if let Err(err) = serve_connection(stream, router, timeouts).await {
+            if let Err(err) = serve_connection(stream, router, timeouts, client).await {
                 tracing::debug!(%err, "control connection closed");
             }
             drop(permit);
@@ -366,6 +486,7 @@ async fn serve_connection<B, C>(
     mut stream: UnixStream,
     router: Arc<Router<B, C>>,
     timeouts: Timeouts,
+    client: u64,
 ) -> Result<()>
 where
     B: FibBackend + 'static,
@@ -405,7 +526,7 @@ where
                 write_response(&mut stream, &response).await?;
                 return Ok(());
             }
-            let response = handle_line(&router, &line).await;
+            let response = handle_line(&router, &line, client).await;
             write_response(&mut stream, &response).await?;
         }
         if buffer.len() > MAX_REQUEST_LINE {
@@ -428,7 +549,7 @@ async fn write_response(stream: &mut UnixStream, response: &Response) -> Result<
         .context("writing the response")
 }
 
-async fn handle_line<B, C>(router: &Router<B, C>, line: &[u8]) -> Response
+async fn handle_line<B, C>(router: &Router<B, C>, line: &[u8], client: u64) -> Response
 where
     B: FibBackend,
     C: Clock,
@@ -437,15 +558,146 @@ where
         Ok(request) => request,
         Err(err) => return Response::err("bad_request", format!("not a control request: {err}")),
     };
-    let Route { store, name, op } = match router.route(request) {
+    if request.all() {
+        return handle_all(router, request).await;
+    }
+    // A del that names neither an instance nor an RD cannot prove whose rule it
+    // means: rule ids are instance-local, so deleting `default`'s id 3 while the
+    // rule the operator meant is `blue`'s id 3 is exactly how the wrong policy
+    // used to disappear. Resolve the sole holder, and refuse an id two
+    // instances answer to instead of guessing.
+    let request = match request {
+        Request::DelRule {
+            rule_id,
+            vrf: None,
+            rd: None,
+            force,
+            commit,
+        } => match router.holder(rule_id).await {
+            Holder::One(name) => Request::DelRule {
+                rule_id,
+                vrf: Some(name),
+                rd: None,
+                force,
+                commit,
+            },
+            Holder::None => {
+                return Response::err(
+                    "unknown_rule",
+                    format!(
+                        "no instance this agent serves holds rule {rule_id}: {}",
+                        router.names().join(", ")
+                    ),
+                )
+            }
+            Holder::Many(names) => {
+                return Response::err(
+                    "ambiguous_rule",
+                    format!(
+                        "rule {rule_id} exists in {}; name the instance with --vrf, or the rule's route distinguisher with --rd",
+                        names.join(" and ")
+                    ),
+                )
+            }
+        },
+        other => other,
+    };
+    let Route {
+        store,
+        name,
+        table,
+        op,
+    } = match router.route(request) {
         Ok(route) => route,
         Err(response) => return *response,
     };
     if op.publishes() {
-        return handle_publication(&store, op, &name).await;
+        return handle_publication(&store, op, &name, &table, client).await;
     }
     let mut store = store.lock().await;
-    handle(&mut store, op, &name).await
+    handle(&mut store, op, &name, &table, client).await
+}
+
+/// The all-instances form: one answer covering every instance the agent
+/// serves, so an operator (or the adapter's startup sweep) sees the whole plan
+/// instead of reconstructing it from eight replies. Every row names its
+/// instance, and no single `active` flag is reported because the instances may
+/// disagree.
+async fn handle_all<B, C>(router: &Router<B, C>, request: Request) -> Response
+where
+    B: FibBackend,
+    C: Clock,
+{
+    let names = router.names();
+    match request {
+        Request::Dump { .. } => {
+            let mut rules = Vec::new();
+            let mut staged = Vec::new();
+            for name in names {
+                let Ok(store) = router.store(&name) else {
+                    continue;
+                };
+                let store = store.lock().await;
+                let (mut published, _) = store.dump();
+                for row in &mut published {
+                    row.vrf = name.clone();
+                }
+                rules.extend(published);
+                for mut row in store.pending() {
+                    row.vrf = name.clone();
+                    staged.push(row);
+                }
+            }
+            Response {
+                ok: true,
+                rules: Some(rules),
+                staged: Some(staged),
+                ..Default::default()
+            }
+        }
+        Request::Stats { .. } => {
+            let mut stats = Vec::new();
+            let mut global = RuleStatsJson::default();
+            let mut contain = ContainStatsJson::default();
+            for name in names {
+                let Ok(store) = router.store(&name) else {
+                    continue;
+                };
+                let mut store = store.lock().await;
+                let snapshot = match store.stats() {
+                    Ok(snapshot) => snapshot,
+                    Err(err) => return Response::err(err.code(), err.to_string()),
+                };
+                for mut row in snapshot.per_rule {
+                    row.vrf = name.clone();
+                    stats.push(row);
+                }
+                accumulate(&mut global, &snapshot.global);
+                contain.capped += snapshot.contain.capped;
+                contain.fallbacks += snapshot.contain.fallbacks;
+                contain.candidates += snapshot.contain.candidates;
+            }
+            Response {
+                ok: true,
+                stats: Some(stats),
+                global: Some(global),
+                contain: Some(contain),
+                ..Default::default()
+            }
+        }
+        _ => Response::err(
+            "bad_request",
+            "the all-instances form is defined for dump and stats only",
+        ),
+    }
+}
+
+fn accumulate(total: &mut RuleStatsJson, row: &RuleStatsJson) {
+    total.matched += row.matched;
+    total.passed += row.passed;
+    total.sampled += row.sampled;
+    total.dropped += row.dropped;
+    total.marked += row.marked;
 }
 
 /// Whether the request can flip the ACTIVE buffer, i.e. whether it has to
@@ -465,7 +717,13 @@ fn publishes(request: &Request) -> bool {
 /// If another commit flipped while it waited, the lock is handed back and the
 /// wait resumed; the staging mutation happens once, in the iteration whose
 /// lock is taken with the grace already elapsed.
-async fn handle_publication<B, C>(store: &SharedStore<B, C>, op: Op, vrf: &str) -> Response
+async fn handle_publication<B, C>(
+    store: &SharedStore<B, C>,
+    op: Op,
+    vrf: &str,
+    table: &VrfTable,
+    client: u64,
+) -> Response
 where
     B: FibBackend,
     C: Clock,
@@ -484,12 +742,12 @@ where
         if store.grace_remaining().is_some() {
             continue;
         }
-        return handle(&mut store, op, vrf).await;
+        return handle(&mut store, op, vrf, table, client).await;
     }
     // pathological commit churn: publish anyway; `commit` then waits the
     // residual under the lock (never more than one grace period)
     let mut store = store.lock().await;
-    handle(&mut store, op, vrf).await
+    handle(&mut store, op, vrf, table, client).await
 }
 
 async fn commit_response<B, C>(store: &mut RuleStore<B, C>, vrf: &str) -> Response
@@ -498,11 +756,27 @@ where
     C: Clock,
 {
     match store.commit().await {
-        Ok(rules) => {
-            tracing::info!(vrf, rules, "commit");
-            ok()
+        Ok(outcome) => {
+            tracing::info!(
+                vrf,
+                published = outcome.published,
+                skipped = outcome.skipped.len(),
+                "commit"
+            );
+            ok_with_skipped(outcome.skipped)
         }
         Err(err) => Response::err(err.code(), err.to_string()),
+    }
+}
+
+/// A commit that reached the data plane: `ok`, plus the ids it had to leave
+/// staged (a pending redirect without a table entry) so a client can tell a
+/// full publication from a partial one.
+fn ok_with_skipped(skipped: Vec<u32>) -> Response {
+    Response {
+        ok: true,
+        skipped: (!skipped.is_empty()).then_some(skipped),
+        ..Default::default()
     }
 }
 
@@ -519,9 +793,14 @@ where
     C: Clock,
 {
     match store.commit().await {
-        Ok(rules) => {
-            tracing::info!(vrf, rules, "commit");
-            ok()
+        Ok(outcome) => {
+            tracing::info!(
+                vrf,
+                published = outcome.published,
+                skipped = outcome.skipped.len(),
+                "commit"
+            );
+            ok_with_skipped(outcome.skipped)
         }
         Err(err) => {
             store.restore(before);
@@ -537,35 +816,86 @@ fn ok() -> Response {
     }
 }
 
-async fn handle<B, C>(store: &mut RuleStore<B, C>, op: Op, vrf: &str) -> Response
+/// Delete a rule the request named by id alone. A rule that enforces several
+/// route distinguishers is one policy for several VPNs, and deleting it takes
+/// enforcement away from every one of them; when the VRF table still maps such
+/// RDs, the delete has to say which one it means (`--rd`) or carry `force`.
+fn del_with_coverage<B, C>(
+    store: &mut RuleStore<B, C>,
+    rule_id: u32,
+    force: bool,
+    vrf: &str,
+    table: &VrfTable,
+) -> Result<(), StoreError>
 where
     B: FibBackend,
     C: Clock,
 {
-    match op {
+    let mapped: Vec<Rd> = store
+        .rule_rds(rule_id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|rd| table.vrf_for_rd(*rd) == Some(vrf))
+        .collect();
+    if mapped.len() > 1 && !force {
+        return Err(StoreError::RdInUse(mapped));
+    }
+    store.del_rule(rule_id)
+}
+
+async fn handle<B, C>(
+    store: &mut RuleStore<B, C>,
+    op: Op,
+    vrf: &str,
+    table: &VrfTable,
+    client: u64,
+) -> Response
+where
+    B: FibBackend,
+    C: Clock,
+{
+    let response = match op {
         Op::Add { prepared, commit } => {
             let before = store.snapshot();
-            match store.stage(prepared) {
-                Ok(rule_id) => {
-                    if !commit {
-                        return Response::ok_with_rule_id(rule_id);
+            match store.stage(prepared, Some(client)) {
+                Ok(rule_id) if !commit => Response::ok_with_rule_id(rule_id),
+                Ok(rule_id) => match store.commit().await {
+                    Ok(outcome) if outcome.skipped.contains(&rule_id) => {
+                        // The rule is staged and the commit published the rest;
+                        // saying ok here is what made an unresolved redirect
+                        // read as installed. It stays staged, so the operator's
+                        // table entry publishes it without a re-submit.
+                        tracing::warn!(
+                            vrf,
+                            rule_id,
+                            "add_rule staged but not published: its redirect has no table entry"
+                        );
+                        let mut response = Response::err(
+                            "rule_redirect_unresolved",
+                            "the rule is staged, not published: its redirect has no ifindex and the route-target table does not resolve it yet",
+                        );
+                        response.rule_id = Some(rule_id);
+                        response
                     }
-                    match store.commit().await {
-                        Ok(rules) => {
-                            tracing::info!(vrf, rule_id, rules, "add_rule committed");
-                            Response::ok_with_rule_id(rule_id)
-                        }
-                        Err(err) => {
-                            // the failed commit must not leave the rule in the
-                            // staging set: a client retry would add it a second
-                            // time and jam the capacity-limited table
-                            store.restore(before);
-                            let mut response = Response::err(err.code(), err.to_string());
-                            response.rule_id = Some(rule_id);
-                            response
-                        }
+                    Ok(outcome) => {
+                        tracing::info!(
+                            vrf,
+                            rule_id,
+                            published = outcome.published,
+                            "add_rule committed"
+                        );
+                        Response::ok_with_rule_id(rule_id)
                     }
-                }
+                    Err(err) => {
+                        // the failed commit must not leave the rule in the
+                        // staging set: a client retry would add it a second
+                        // time and jam the capacity-limited table
+                        store.restore(before);
+                        let mut response = Response::err(err.code(), err.to_string());
+                        response.rule_id = Some(rule_id);
+                        response
+                    }
+                },
                 Err(err) => {
                     let mut response = Response::err(err.code(), err.to_string());
                     // a duplicate names the rule that already holds the
@@ -580,26 +910,46 @@ where
         }
         Op::Admin(request) => match request {
             Request::DelRule {
-                rule_id, commit, ..
+                rule_id,
+                rd,
+                force,
+                commit,
+                ..
             } => {
                 let before = store.snapshot();
-                match store.del_rule(rule_id) {
-                    Ok(()) => {
-                        if !commit {
-                            return ok();
-                        }
-                        commit_or_rollback(store, before, vrf).await
-                    }
+                let removal = match rd.as_deref() {
+                    // the router already parsed the selector; this repeats it so
+                    // the drop names the same RD the request was routed by
+                    Some(text) => parse_rd(text)
+                        .map_err(|err| StoreError::InvalidRule(invalid(err)))
+                        .and_then(|rd| store.drop_rd(rule_id, rd)),
+                    None => del_with_coverage(store, rule_id, force, vrf, table),
+                };
+                match removal {
+                    Ok(()) if !commit => ok(),
+                    Ok(()) => commit_or_rollback(store, before, vrf).await,
                     Err(err) => Response::err(err.code(), err.to_string()),
                 }
             }
-            Request::Flush { commit, .. } => {
+            Request::Flush {
+                commit, all_staged, ..
+            } => {
                 let before = store.snapshot();
-                store.flush();
+                // A discard is the destructive half of the staging protocol, so
+                // it reaches only the rules this connection staged unless the
+                // request says it spans every client (`--all-staged`). A
+                // committing flush publishes the whole staged set either way,
+                // so it is the spanning form by its own meaning.
+                store.flush(if commit || all_staged {
+                    None
+                } else {
+                    Some(client)
+                });
                 if !commit {
-                    return ok();
+                    ok()
+                } else {
+                    commit_or_rollback(store, before, vrf).await
                 }
-                commit_or_rollback(store, before, vrf).await
             }
             Request::Commit { .. } => commit_response(store, vrf).await,
             Request::Dump { .. } => {
@@ -607,21 +957,32 @@ where
                 for rule in &mut rules {
                     rule.vrf = vrf.to_owned();
                 }
+                let mut staged = store.pending();
+                for rule in &mut staged {
+                    rule.vrf = vrf.to_owned();
+                }
                 Response {
                     ok: true,
                     rules: Some(rules),
+                    staged: Some(staged),
                     active: Some(active),
                     ..Default::default()
                 }
             }
             Request::Stats { .. } => match store.stats() {
-                Ok(snapshot) => Response {
-                    ok: true,
-                    stats: Some(snapshot.per_rule),
-                    global: Some(snapshot.global),
-                    contain: Some(snapshot.contain),
-                    ..Default::default()
-                },
+                Ok(mut snapshot) => {
+                    for row in &mut snapshot.per_rule {
+                        row.vrf = vrf.to_owned();
+                    }
+                    snapshot.global.vrf = vrf.to_owned();
+                    Response {
+                        ok: true,
+                        stats: Some(snapshot.per_rule),
+                        global: Some(snapshot.global),
+                        contain: Some(snapshot.contain),
+                        ..Default::default()
+                    }
+                }
                 Err(err) => Response::err(err.code(), err.to_string()),
             },
             // routed to Op::Add by `Router::route`
@@ -630,7 +991,8 @@ where
                 "an add_rule request reached the administrative path",
             ),
         },
-    }
+    };
+    response.with_vrf(vrf)
 }
 
 #[cfg(test)]

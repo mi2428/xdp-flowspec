@@ -6,11 +6,19 @@
 //! loader (`MapData::create_pinned_by_name`) reopens an existing pin and
 //! validates it against the ELF's map definition (type, key/value size,
 //! max entries, flags), or creates the map and pins it when the path does
-//! not exist yet — fresh boot and restart share one code path. The store
-//! writes nothing at startup (`RuleStore::new` leaves the backend alone),
-//! so a reused ACTIVE keeps pointing at the buffer the crashed agent
-//! published and that rule set stays live until the next commit replaces
-//! it wholesale.
+//! not exist yet — fresh boot and restart share one code path.
+//!
+//! Reuse on its own does not keep enforcement. A map a later release added is
+//! created empty beside a rule table full of published rules: the eight
+//! containment maps joined this set in 0.6.0, so an in-place 0.5.0 upgrade
+//! reopens the six rule-table pins, creates the walk's maps empty, and every
+//! packet passes while `ACTIVE` still names a full buffer. A startup over
+//! reused pins therefore reads the rule buffers back, rebuilds the containment
+//! tables from them and rehydrates the store, all before an interface attaches
+//! (`backend::reconcile_pinned`, `RuleStore::adopt_pinned`), and refuses to
+//! start when the read-back is not a state this agent writes. A fresh boot has
+//! nothing to reconcile: its maps start empty and the first commit publishes
+//! both the rules and their tables.
 
 use std::ffi::CString;
 use std::fs;
@@ -190,6 +198,41 @@ mod tests {
         let mut pins = detect_pinned_maps(&scratch.0);
         pins.sort_unstable();
         assert_eq!(pins, vec![MAP_ACTIVE, MAP_RULES1]);
+    }
+
+    #[test]
+    fn a_v0_5_0_pin_set_is_detected_as_reused_without_the_containment_maps() {
+        // 0.5.0 pinned exactly these six. The eight containment maps joined the
+        // set in 0.6.0, so an in-place upgrade finds a published rule table and
+        // the walk's maps created empty: this is the pin shape the startup
+        // reconcile exists for, and the reuse detection is what triggers it.
+        let scratch = Scratch::new("v050-upgrade");
+        let v050 = [
+            MAP_RULES0, MAP_RULES1, MAP_ACTIVE, MAP_STATS, MAP_TOKENS, MAP_REDIR,
+        ];
+        for map in v050 {
+            scratch.touch(map);
+        }
+        let pins = detect_pinned_maps(&scratch.0);
+        assert_eq!(pins.len(), v050.len(), "got {pins:?}");
+        assert!(
+            pins.contains(&MAP_ACTIVE),
+            "the published buffer index survives an upgrade"
+        );
+        for map in [
+            MAP_LPM4A,
+            MAP_LPM4B,
+            MAP_LPM6A,
+            MAP_LPM6B,
+            MAP_BUCKETSA,
+            MAP_BUCKETSB,
+            MAP_CONTAIN_CFG,
+        ] {
+            assert!(
+                !pins.contains(&map),
+                "{map} is not a 0.5.0 pin: the upgrade creates it empty"
+            );
+        }
     }
 
     #[test]

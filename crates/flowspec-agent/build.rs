@@ -21,8 +21,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
 
     let elf = locate_elf()?;
+    // qa/vm.sh compares the identity the agent logs against this build's ELF.
+    // The embedded copy lives in cargo's hashed OUT_DIR, which the script
+    // would have to guess, so the build publishes it under a stable path.
+    publish_for_qa(&elf)?;
     println!("cargo::rustc-env=FLOWSPEC_EBPF_ELF={}", elf.display());
     println!("cargo:rerun-if-changed={}", elf.display());
+    Ok(())
+}
+
+/// Copy the ELF this build embeds to `<target>/qa/<profile>/flowspec-ebpf`.
+fn publish_for_qa(elf: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let target = match env::var_os("CARGO_TARGET_DIR") {
+        Some(dir) => PathBuf::from(dir),
+        None => {
+            let manifest_dir =
+                env::var_os("CARGO_MANIFEST_DIR").ok_or("CARGO_MANIFEST_DIR is not set")?;
+            Path::new(&manifest_dir).join("../../target")
+        }
+    };
+    let profile = env::var("PROFILE").unwrap_or_else(|_| "debug".to_owned());
+    let dir = target.join("qa").join(profile);
+    std::fs::create_dir_all(&dir)?;
+    std::fs::copy(elf, dir.join("flowspec-ebpf"))?;
     Ok(())
 }
 

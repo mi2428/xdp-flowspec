@@ -1,22 +1,29 @@
 # Maintainer: mi2428 <mi2428@users.noreply.github.com>
 pkgname=xdp-flowspec
-pkgver=0.6.0
+pkgver=0.7.0
 pkgrel=1
 pkgdesc='BGP FlowSpec data plane for Linux: agent, CLI, gobgpd adapter and metrics exporter'
 arch=('x86_64' 'aarch64')
 url='https://github.com/mi2428/xdp-flowspec'
 license=('MIT' 'GPL2')
-depends=('glibc')
-makedepends=('rust' 'clang')
+depends=('glibc' 'gcc-libs')
+makedepends=('rust' 'clang' 'bpf-linker' 'rust-src')
 # The agent's build script (aya-build) compiles crates/flowspec-ebpf for
-# bpfel-unknown-none, which needs the pinned nightly toolchain from
-# rust-toolchain.toml (with the rust-src component) and bpf-linker:
-#   rustup component add rust-src
-#   cargo install bpf-linker --locked
+# bpfel-unknown-none with -Z build-std=core, which needs the pinned nightly
+# toolchain from rust-toolchain.toml, its rust-src component and bpf-linker.
+# bpf-linker comes from makedepends; prepare() adds the component to the
+# rustup-managed toolchain, because the distro rust-src package installs the
+# sources for the distro rustc, not for the nightly the manifest pins.
 # flowspec-gobgp-inject is built but intentionally not packaged: it is a lab
 # tool for pushing test routes into gobgpd, not part of the running system.
 source=("git+$url.git#tag=v$pkgver")
 sha256sums=('SKIP')
+
+prepare() {
+  cd "$pkgname"
+  channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+  rustup component add rust-src --toolchain "$channel"
+}
 
 build() {
   cd "$pkgname"
@@ -34,4 +41,6 @@ package() {
   done
   install -Dm644 systemd/flowspec-agent.conf "$pkgdir/etc/conf.d/flowspec-agent"
   install -Dm644 systemd/flowspec-gobgpd.conf "$pkgdir/etc/conf.d/flowspec-gobgpd"
+  install -Dm644 LICENSE-MIT "$pkgdir/usr/share/licenses/$pkgname/LICENSE-MIT"
+  install -Dm644 LICENSE-GPL-2.0 "$pkgdir/usr/share/licenses/$pkgname/LICENSE-GPL-2.0"
 }

@@ -60,9 +60,10 @@ fi
 # test. A mismatch or a missing line fails the round even when scenarios
 # pass, so a stale binary can never report green.
 guest_md5=$(grep 'FLOWSPEC_ELF_MD5:' "$serial" | tail -1 | cut -d' ' -f2 | tr -d '\r')
-host_md5=$(md5sum target/bpfel-unknown-none/release/flowspec-ebpf 2>/dev/null | cut -d' ' -f1)
+host_md5=$(md5sum target/qa/release/flowspec-ebpf 2>/dev/null | cut -d' ' -f1)
 if [ -z "$guest_md5" ] || [ -z "$host_md5" ] || [ "$guest_md5" != "$host_md5" ]; then
     echo "qa/vm.sh: ELF identity mismatch (guest='${guest_md5:-none}' host='${host_md5:-none}')" >&2
+    echo "qa/vm.sh: the host side is the ELF the release build embedded (target/qa/release/flowspec-ebpf); the guest side is the object the agent reports loading" >&2
     exit 1
 fi
 

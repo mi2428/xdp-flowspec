@@ -5,6 +5,7 @@ mod contain;
 mod convert;
 mod dump;
 mod loader;
+mod md5;
 mod pins;
 mod probe;
 mod redirect_table;
@@ -47,8 +48,22 @@ async fn main() -> Result<()> {
         print!("{USAGE}");
         return Ok(());
     }
-    let args = Args::parse(raw)?;
+    let mut args = Args::parse(raw)?;
+    // The packaged unit passes the inventory path through the environment: an
+    // extra "--vrf-table <path>" in FLOWSPEC_OPTS used to reach argv as one
+    // argument, so the flag and its value have a first-class env var each.
+    if args.vrf_table.is_none() {
+        args.vrf_table = args::env_path("FLOWSPEC_VRF_TABLE");
+    }
     init_tracing(&args.log_level)?;
+    // The identity of the object this process loads, on the startup log: the
+    // QA harness compares it against the host build's ELF instead of hashing a
+    // file that is never executed.
+    tracing::info!(
+        "FLOWSPEC_ELF_MD5: {} (the embedded eBPF object this process loads, {} bytes)",
+        loader::elf_md5(),
+        loader::EBPF_ELF.len()
+    );
     warn_if_unprivileged();
     for iface in &args.ifaces {
         args::check_interface(iface)?;
@@ -84,10 +99,16 @@ async fn main() -> Result<()> {
     // before the first interface is attached: a load failure must not leave
     // some interfaces policed by a process that is about to exit.
     let mut instances = Vec::with_capacity(plan.len());
+    // A reused pin set still serves the rule set a previous process published,
+    // and an upgrade from a release that pinned fewer maps hands this one an
+    // empty containment plan. The read-back and the walk's rebuild run here,
+    // before the first attach, so no packet meets a walk that cannot see the
+    // rules; the store adopts the same read-back once the interfaces are up.
+    let mut pinned: BTreeMap<String, backend::PinnedImage> = BTreeMap::new();
     for (name, _) in plan.instances() {
         let dir = vrf::pin_dir(Path::new(pins::DEFAULT_PIN_DIR), name);
         let loading = Instant::now();
-        let bpf =
+        let mut loaded =
             loader::load(&dir, name).with_context(|| format!("loading the VRF instance {name}"))?;
         tracing::info!(
             vrf = name,
@@ -95,7 +116,17 @@ async fn main() -> Result<()> {
             load_ms = loading.elapsed().as_millis(),
             "VRF instance loaded"
         );
-        instances.push((name.to_owned(), bpf));
+        if !loaded.reused.is_empty() {
+            let image = backend::reconcile_pinned(&mut loaded.bpf)
+                .with_context(|| format!("reconciling the pinned rule set of VRF {name}"))?;
+            tracing::info!(
+                vrf = name,
+                rules = image.entries.len(),
+                "rebuilt the containment walk from the pinned rule buffers"
+            );
+            pinned.insert(name.to_owned(), image);
+        }
+        instances.push((name.to_owned(), loaded.bpf));
     }
     if let Err(err) = loader::attach_all(&mut instances, &plan, args.xdp_mode) {
         // dropping the objects removes the XDP and TCX links this process made
@@ -110,6 +141,22 @@ async fn main() -> Result<()> {
         // each store re-reads it at its own commits.
         if let Some((path, table)) = &redirect {
             store.use_redirect_table(path.clone(), table.clone());
+        }
+        if let Some(image) = pinned.remove(&name) {
+            // The reconcile validated this exact read-back before the attach,
+            // so a refusal here is a startup-ordering bug rather than map
+            // content: it still surfaces as a named error instead of an agent
+            // that serves an empty store while the maps enforce.
+            let rules = store
+                .adopt_pinned(&image.entries, &image.redirects)
+                .with_context(|| format!("rehydrating the store of VRF {name}"))?;
+            if rules > 0 {
+                tracing::info!(
+                    vrf = %name,
+                    rules,
+                    "rehydrated the published rule set into the store"
+                );
+            }
         }
         stores.insert(name, Arc::new(Mutex::new(store)));
     }

@@ -86,6 +86,16 @@ fn parse_mode(text: &str) -> Result<XdpModeChoice> {
     }
 }
 
+/// A path an operator configures through the environment, as the packaged
+/// units do (an empty value, which `Environment=NAME=` sets, is unset).
+pub(crate) fn env_path(name: &str) -> Option<PathBuf> {
+    path_from_env(std::env::var_os(name))
+}
+
+fn path_from_env(value: Option<OsString>) -> Option<PathBuf> {
+    value.filter(|value| !value.is_empty()).map(PathBuf::from)
+}
+
 /// Fail fast on a mistyped `--iface`: without this the daemon loads and
 /// verifies the embedded eBPF object (seconds of verifier work) before
 /// `attach` reports the missing interface.
@@ -192,6 +202,16 @@ mod tests {
     fn flag_without_value_is_rejected() {
         let err = parse(&["--iface"]).unwrap_err();
         assert!(err.to_string().contains("--iface needs a value"), "{err}");
+    }
+
+    #[test]
+    fn an_environment_path_is_unset_when_empty() {
+        assert_eq!(path_from_env(None), None);
+        assert_eq!(path_from_env(Some(OsString::new())), None);
+        assert_eq!(
+            path_from_env(Some(OsString::from("/tmp/vrf.json"))),
+            Some(PathBuf::from("/tmp/vrf.json"))
+        );
     }
 
     #[test]

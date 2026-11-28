@@ -391,14 +391,27 @@ fn parse_ipv6(io: &impl PktIo, offset: usize) -> Option<Parsed> {
     };
     view.protocol = transport;
     // RFC 8956 §3.3: the next-header component matches the first Next Header
-    // naming a non-extension protocol. proto_ok is false — the component is
-    // not enforced (RFC 8956 §7; the evaluator skips it) — exactly when that
-    // header cannot be located: the walk stopped on an extension value
-    // (over-budget chain, or a chain leaving the datagram), the packet is a
-    // non-first fragment whose payload starts mid-datagram (E13), or, below,
-    // a first fragment claims a known upper-layer protocol but carries no
-    // such header (RFC 7112).
-    view.proto_ok = !is_extension_header(transport) && first_fragment && chain_ok;
+    // naming a non-extension protocol; proto_ok says that value was decoded
+    // off this packet rather than invented by a walk that gave up. It is false
+    // — the component is not enforced (RFC 8956 §7; the evaluator skips the
+    // group, and the rule's other components decide) — exactly when no such
+    // header could be decoded: the walk stopped on an extension value (a chain
+    // over MAX_EXTENSIONS, or one that leaves the datagram), or a non-first
+    // fragment's Fragment header names an extension header, whose value sits
+    // in the first fragment and nowhere in this one.
+    //
+    // A non-first fragment whose Fragment header names a transport DOES decode
+    // its protocol: RFC 8200 §4.5 requires that identical Fragment header in
+    // every fragment, so the value is the datagram's protocol even though the
+    // transport header itself is absent. Requiring `first_fragment` here (the
+    // pre-0.7.0 shape) therefore turned every non-first fragment's type-3
+    // component into "satisfied", and a protocol-scoped rule policed the
+    // fragments of every other protocol (0.7.0 dp F1). The absence of the L4
+    // header is `l4_ok`, which already keeps port, ICMP and TCP-flag
+    // components from matching; it does not hide the protocol value. The
+    // attribute-direction table for every family and fragment shape lives in
+    // flowspec_common::eval's module docs.
+    view.proto_ok = !is_extension_header(transport) && chain_ok;
     view.packet_len = packet_len;
     view.frag_bits = frag_bits;
     if first_fragment {

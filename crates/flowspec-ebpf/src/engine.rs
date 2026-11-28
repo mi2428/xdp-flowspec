@@ -144,14 +144,23 @@ pub fn begin<P: PktIo>(io: &P) -> bool {
 /// bounded loop over the same body is rejected at the wall.
 /// Walks tier `tier` of the ACTIVE table: `bpf_loop` over the tier's
 /// [`TIER_SLOTS`]-slot slice, with the scan state carried in the per-CPU
-/// scratch. Tier 0 parses the packet and initialises the scratch (the entry
-/// is a pure trampoline — the kernel's check_btf hardening rejects a
-/// `tail_call` from a function whose call graph carries the parse
-/// subprograms, measured on kernel 7.2.11); the later tiers re-derive the
-/// packet view from the scratch. Returns whether the stop flag is still
-/// `Keep` after the walk — the caller tail-calls the next tier in that case
-/// (it owns the raw context the tail call needs), and otherwise applies the
-/// pending mark and maps the verdict from the scratch.
+/// scratch. Tier 0 parses the packet and initialises the scratch; the later
+/// tiers re-derive the packet view from the scratch. Returns whether the stop
+/// flag is still `Keep` after the walk — the caller tail-calls the next tier in
+/// that case (it owns the raw context the tail call needs), and otherwise
+/// applies the pending mark and maps the verdict from the scratch.
+///
+/// The entry is not a trampoline: `flowspec_xdp` inlines this function — parse,
+/// containment lookup, plan and `bpf_loop` — and still tail-calls the tier
+/// chain, so "the call graph carries the parse subprograms" is not what decides
+/// the load. Two things do, and neither is the graph: the tail call must sit in
+/// the program's main frame, which is why the body is `#[inline(always)]` and
+/// the entry is the manual `#[unsafe(no_mangle)] extern "C" fn … -> i32` shape
+/// (an `int` BTF return, the form the kernel's check_btf hardening requires for
+/// a tail-calling program — `probe.rs`'s header carries the measurement), and
+/// the graph must stay under the verifier budget, where inlining is the cheaper
+/// shape: behind one call boundary the same graph verified at 831,856 processed
+/// instructions against ~772,829 inline (`contain.rs`'s walk notes).
 /// The result of one tier's walk: `BeginFailed` means the parse rejected
 /// the packet and the scratch was never written (the caller must pass the
 /// packet unfiltered and skip the finish/verdict — the scratch still holds
@@ -198,13 +207,15 @@ pub fn tier_walk<P: PktIo>(io: &P, tier: u32) -> TierOutcome {
 /// live: a `bpf_loop` callback cannot store into the packet, so the walk
 /// records the last mark in evaluation order and this applies exactly one
 /// DSCP write per packet, bumping Marked only when the rewrite lands (E14).
-/// A dropped packet applies no mark: the verdict is already Drop and the
-/// packet never reaches the wire.
+/// A dropped packet applies no mark and charges no Marked: `Stop::Drop` is
+/// already decided, the packet never reaches the wire, so the write would be
+/// spent on a frame the hook discards and the counter would report marks no
+/// receiver can see (0.7.0 dp F3, pinned by S53/S54/S56).
 pub fn finish<P: PktIo>(io: &P) {
     let Some(state) = read_state() else {
         return;
     };
-    if !state.pending.active {
+    if state.stop == Stop::Drop || !state.pending.active {
         return;
     }
     if apply_dscp(io, &state.parsed, state.pending.dscp) {

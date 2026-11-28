@@ -10,6 +10,40 @@
 //! IPv6 next-header (type 3) component for packets whose upper-layer header
 //! cannot be located: its group is skipped (satisfied) instead of failing the
 //! whole rule.
+//!
+//! ## Attribute direction
+//!
+//! "Cannot attribute" is not one rule but two, and each component type takes
+//! the one its RFC assigns it:
+//!
+//! - The type-3 (next-header) group is **skipped** when [`PacketView::proto_ok`]
+//!   is false: the group counts as satisfied, so the rule's other components
+//!   decide (RFC 8956 §7, "will not be enforced"). A packet whose protocol
+//!   cannot be decoded is therefore not exempt from a protocol-scoped rule —
+//!   it is policed as if the component matched, which is what the RFC means by
+//!   not enforcing the component. This is the direction the pre-0.7.0 parser
+//!   got wrong for non-first IPv6 fragments (0.7.0 dp F1).
+//! - Every other transport-derived component (types 4/5/6 ports, 7/8 ICMP,
+//!   9 TCP flags) **never matches** when its header is absent: its validity
+//!   bit is clear, so the group fails and the packet does not match that rule.
+//!
+//! Which packets make `proto_ok` false, per family and packet shape (the
+//! parser sets it; this table is the contract a reader of either side relies
+//! on):
+//!
+//! | family | packet shape | protocol |
+//! | --- | --- | --- |
+//! | IPv4 | any — the base header always carries Protocol, fragment offset 0 or not | known |
+//! | IPv6 | no Fragment header, generally no extension headers | known |
+//! | IPv6 | first fragment (offset 0) whose Fragment header names a transport | known |
+//! | IPv6 | non-first fragment (offset != 0) whose Fragment header names a transport | known |
+//! | IPv6 | non-first fragment whose Fragment header names an extension header (only the first fragment carries it) | unknown |
+//! | IPv6 | a chain of more than four extension headers, or one that leaves the datagram | unknown |
+//! | IPv6 | first fragment naming a known transport but carrying no such header (RFC 7112 violation) | unknown |
+//!
+//! "Unknown" is the RFC 8956 §7 boundary, not a parser shortcut: the walk holds
+//! no protocol value to compare, so the component stands down and the remaining
+//! components (the destination prefix above all) apply in full.
 
 use crate::fib::{entry_family, FsComponent, FsRuleEntry};
 use crate::wire::*;
@@ -27,11 +61,13 @@ pub struct PacketView {
     /// IP protocol number (or the located IPv6 next-header value).
     pub protocol: u8,
     /// False when the upper-layer protocol value is not trustworthy: the
-    /// extension-header walk ran out of budget or an (illegal, RFC 7112)
-    /// first fragment carried no upper-layer header. RFC 8956 §7 says the
-    /// IPv6 next-header component "will not be enforced" for such packets, so
-    /// [`rule_matches`] treats a type-3 group as satisfied when this is false;
-    /// every other transport component still never matches.
+    /// extension-header walk ran out of budget or left the datagram, a
+    /// non-first fragment's Fragment header names an extension header, or an
+    /// (illegal, RFC 7112) first fragment carried no upper-layer header.
+    /// RFC 8956 §7 says the IPv6 next-header component "will not be enforced"
+    /// for such packets, so [`rule_matches`] treats a type-3 group as satisfied
+    /// when this is false; every other transport component still never
+    /// matches. The module docs carry the full attribute-direction table.
     pub proto_ok: bool,
     /// DSCP from the IPv4 TOS / IPv6 traffic-class byte (6 bits).
     pub dscp: u8,

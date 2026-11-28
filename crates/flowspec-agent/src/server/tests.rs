@@ -24,17 +24,26 @@ fn socket_path(tag: &str) -> PathBuf {
 }
 
 fn dump() -> Request {
-    Request::Dump { vrf: None }
+    Request::Dump {
+        vrf: None,
+        rd: None,
+        all: false,
+    }
 }
 
 fn dump_in(vrf: &str) -> Request {
     Request::Dump {
         vrf: Some(vrf.to_owned()),
+        rd: None,
+        all: false,
     }
 }
 
 fn commit() -> Request {
-    Request::Commit { vrf: None }
+    Request::Commit {
+        vrf: None,
+        rd: None,
+    }
 }
 
 fn add(rule: RuleJson, commit: bool) -> Request {
@@ -42,6 +51,30 @@ fn add(rule: RuleJson, commit: bool) -> Request {
         rule,
         vrf: None,
         commit,
+    }
+}
+
+fn flush_staged() -> Request {
+    Request::Flush {
+        vrf: None,
+        commit: false,
+        all_staged: false,
+    }
+}
+
+fn flush_all_staged() -> Request {
+    Request::Flush {
+        vrf: None,
+        commit: false,
+        all_staged: true,
+    }
+}
+
+fn flush_committed() -> Request {
+    Request::Flush {
+        vrf: None,
+        commit: true,
+        all_staged: false,
     }
 }
 
@@ -371,6 +404,8 @@ async fn a_failed_del_commit_keeps_the_rule_staged() {
         .send(&Request::DelRule {
             rule_id,
             vrf: None,
+            rd: None,
+            force: false,
             commit: true,
         })
         .await;
@@ -384,6 +419,8 @@ async fn a_failed_del_commit_keeps_the_rule_staged() {
         .send(&Request::DelRule {
             rule_id,
             vrf: None,
+            rd: None,
+            force: false,
             commit: true,
         })
         .await;
@@ -404,12 +441,7 @@ async fn a_failed_flush_commit_keeps_the_staged_rules() {
     }
 
     faults.fail_flip_active();
-    let failed = client
-        .send(&Request::Flush {
-            vrf: None,
-            commit: true,
-        })
-        .await;
+    let failed = client.send(&flush_committed()).await;
     assert!(!failed.ok);
     assert_eq!(failed.error.as_deref(), Some("commit_failed"));
 
@@ -537,6 +569,7 @@ async fn two_instances_keep_independent_tables() {
         .send(&Request::Flush {
             vrf: Some("blue".to_owned()),
             commit: true,
+            all_staged: false,
         })
         .await;
     assert!(flushed.ok, "{flushed:?}");
@@ -567,9 +600,11 @@ async fn an_unknown_instance_is_refused_with_the_served_names() {
         dump_in("red"),
         Request::Stats {
             vrf: Some("red".to_owned()),
+            all: false,
         },
         Request::Commit {
             vrf: Some("red".to_owned()),
+            rd: None,
         },
         Request::AddRule {
             rule: prefix_rule("192.0.2.0", 24, 25),
@@ -826,5 +861,732 @@ async fn bind_replaces_a_stale_socket_file() {
     let listener = bind(&path).await;
     assert!(listener.is_ok(), "{listener:?}");
     drop(listener);
+    std::fs::remove_file(&path).ok();
+}
+
+// --- the instance dimension of the control protocol ----------------------
+
+/// An RD-framed rule (RD 65000:<assigned>, dst 192.0.2.0/24 + ip-proto tcp).
+fn vpn_rule_rd(assigned: u32) -> RuleJson {
+    RuleJson {
+        components: Vec::new(),
+        actions: Vec::new(),
+        nlri_hex: Some(format!("100000fde8{assigned:08x}0118c00002038106")),
+        family: Some("ipv4".to_owned()),
+        safi: Some(flowspec_common::proto::SAFI_FLOW_SPEC_VPN),
+    }
+}
+
+fn two_rd_table() -> VrfTable {
+    VrfTable::parse(
+        r#"{
+            "ifaces": [
+                {"iface": "fs-a", "vrf": "default"},
+                {"iface": "fs-e", "vrf": "blue"}
+            ],
+            "rds": [
+                {"rd-as2": {"asn": 65000, "assigned": 1}, "vrf": "blue"},
+                {"rd-as2": {"asn": 65000, "assigned": 2}, "vrf": "blue"}
+            ]
+        }"#,
+    )
+    .expect("the test table parses")
+}
+
+async fn start_two_instance_router() -> (PathBuf, tokio::task::JoinHandle<Result<()>>) {
+    start_router(router(
+        vec![
+            (
+                DEFAULT_VRF,
+                RuleStore::new(FakeFib::default(), ManualClock::new()),
+            ),
+            (
+                "blue",
+                RuleStore::new(FakeFib::default(), ManualClock::new()),
+            ),
+        ],
+        Some(two_rd_table()),
+    ))
+    .await
+}
+
+fn del_in(vrf: &str, rule_id: u32) -> Request {
+    Request::DelRule {
+        rule_id,
+        vrf: Some(vrf.to_owned()),
+        rd: None,
+        force: false,
+        commit: true,
+    }
+}
+
+/// The RD text the protocol carries: `asn:assigned`, an IPv4 administrator, or
+/// the typed spellings that state the RFC 4364 4.2 type exactly.
+#[test]
+fn parse_rd_accepts_the_bare_and_typed_forms() {
+    assert_eq!(
+        parse_rd("65000:1"),
+        Ok(flowspec_common::wire::Rd::As2 {
+            asn: 65000,
+            assigned: 1
+        })
+    );
+    assert_eq!(
+        parse_rd("4200000000:7"),
+        Ok(flowspec_common::wire::Rd::As4 {
+            asn: 4_200_000_000,
+            assigned: 7
+        })
+    );
+    assert_eq!(
+        parse_rd("192.0.2.1:7"),
+        Ok(flowspec_common::wire::Rd::Ipv4 {
+            addr: [192, 0, 2, 1],
+            assigned: 7
+        })
+    );
+    // the typed forms are the only unambiguous spelling of a 4-octet AS below
+    // 65536 and of an IPv4 administrator
+    assert_eq!(
+        parse_rd("as4:65000:1"),
+        Ok(flowspec_common::wire::Rd::As4 {
+            asn: 65000,
+            assigned: 1
+        })
+    );
+    assert_eq!(
+        parse_rd("as2:65000:1"),
+        Ok(flowspec_common::wire::Rd::As2 {
+            asn: 65000,
+            assigned: 1
+        })
+    );
+    assert_eq!(
+        parse_rd("ipv4:192.0.2.1:7"),
+        Ok(flowspec_common::wire::Rd::Ipv4 {
+            addr: [192, 0, 2, 1],
+            assigned: 7
+        })
+    );
+    for bad in ["65000", "x:1", "as2:70000:1", "1.2.3.4:70000", "as4:1:1:1"] {
+        assert!(parse_rd(bad).is_err(), "{bad} must be refused");
+    }
+}
+
+#[tokio::test]
+async fn the_add_reply_names_the_instance_the_rule_landed_in() {
+    let (path, control) = start_two_instance_router().await;
+    let mut client = Client::connect(&path).await;
+
+    let added = client
+        .send(&Request::AddRule {
+            rule: vpn_rule_rd(1),
+            vrf: None,
+            commit: true,
+        })
+        .await;
+    assert!(added.ok, "{added:?}");
+    assert_eq!(added.rule_id, Some(1));
+    assert_eq!(
+        added.vrf.as_deref(),
+        Some("blue"),
+        "rule ids are per instance, so the id alone does not name the rule"
+    );
+
+    // a scoped add names its instance too, which is how a session that reads
+    // the reply can scope the follow-up del
+    let scoped = client
+        .send(&Request::AddRule {
+            rule: prefix_rule("198.51.100.0", 24, 443),
+            vrf: Some("blue".to_owned()),
+            commit: false,
+        })
+        .await;
+    assert_eq!(scoped.vrf.as_deref(), Some("blue"));
+
+    control.abort();
+    std::fs::remove_file(&path).ok();
+}
+
+#[tokio::test]
+async fn a_del_by_rd_drops_one_coverage_and_keeps_the_rule_for_the_other() {
+    let (path, control) = start_two_instance_router().await;
+    let mut client = Client::connect(&path).await;
+
+    for assigned in [1, 2] {
+        let added = client
+            .send(&Request::AddRule {
+                rule: vpn_rule_rd(assigned),
+                vrf: None,
+                commit: true,
+            })
+            .await;
+        assert!(added.ok, "{added:?}");
+        assert_eq!(added.rule_id, Some(1), "one policy, one rule");
+    }
+    let blue = client.send(&dump_in("blue")).await;
+    assert_eq!(blue.rules.as_ref().map(Vec::len), Some(1));
+    assert_eq!(
+        blue.rules.as_ref().map(|rules| rules[0].rds.clone()),
+        Some(vec!["as2:65000:1".to_owned(), "as2:65000:2".to_owned()])
+    );
+
+    // The withdraw of one RD addresses the coverage, not the rule.
+    let withdrawn = client
+        .send(&Request::DelRule {
+            rule_id: 1,
+            vrf: None,
+            rd: Some("65000:2".to_owned()),
+            force: false,
+            commit: true,
+        })
+        .await;
+    assert!(withdrawn.ok, "{withdrawn:?}");
+    assert_eq!(withdrawn.vrf.as_deref(), Some("blue"));
+    let blue = client.send(&dump_in("blue")).await;
+    assert_eq!(blue.rules.as_ref().map(Vec::len), Some(1));
+    assert_eq!(
+        blue.rules.as_ref().map(|rules| rules[0].rds.clone()),
+        Some(vec!["as2:65000:1".to_owned()])
+    );
+
+    // and the last RD takes the rule with it
+    let last = client
+        .send(&Request::DelRule {
+            rule_id: 1,
+            vrf: None,
+            rd: Some("65000:1".to_owned()),
+            force: false,
+            commit: true,
+        })
+        .await;
+    assert!(last.ok, "{last:?}");
+    assert_eq!(
+        client
+            .send(&dump_in("blue"))
+            .await
+            .rules
+            .as_ref()
+            .map(Vec::len),
+        Some(0)
+    );
+
+    control.abort();
+    std::fs::remove_file(&path).ok();
+}
+
+#[tokio::test]
+async fn a_del_by_id_refuses_to_drop_an_rd_the_table_still_maps() {
+    let (path, control) = start_two_instance_router().await;
+    let mut client = Client::connect(&path).await;
+
+    for assigned in [1, 2] {
+        client
+            .send(&Request::AddRule {
+                rule: vpn_rule_rd(assigned),
+                vrf: None,
+                commit: true,
+            })
+            .await;
+    }
+
+    let refused = client.send(&del_in("blue", 1)).await;
+    assert!(!refused.ok, "{refused:?}");
+    assert_eq!(refused.error.as_deref(), Some("rd_in_use"));
+    assert!(
+        refused
+            .message
+            .as_deref()
+            .is_some_and(|message| message.contains("65000:1")
+                && message.contains("65000:2")
+                && message.contains("force")),
+        "{refused:?}"
+    );
+    assert_eq!(
+        client
+            .send(&dump_in("blue"))
+            .await
+            .rules
+            .as_ref()
+            .map(Vec::len),
+        Some(1),
+        "the refusal must not touch the rule"
+    );
+
+    let forced = client
+        .send(&Request::DelRule {
+            rule_id: 1,
+            vrf: Some("blue".to_owned()),
+            rd: None,
+            force: true,
+            commit: true,
+        })
+        .await;
+    assert!(forced.ok, "{forced:?}");
+    assert_eq!(
+        client
+            .send(&dump_in("blue"))
+            .await
+            .rules
+            .as_ref()
+            .map(Vec::len),
+        Some(0)
+    );
+
+    control.abort();
+    std::fs::remove_file(&path).ok();
+}
+
+// An unscoped del cannot prove whose rule it means: ids are instance-local.
+// It resolves the sole holder and refuses an id two instances answer to
+// instead of deleting the default instance's rule and leaving the operator's
+// VPN rule enforcing.
+#[tokio::test]
+async fn an_unscoped_del_resolves_the_sole_holder_and_refuses_an_ambiguous_id() {
+    let (path, control) = start_two_instance_router().await;
+    let mut client = Client::connect(&path).await;
+
+    for (vrf, addr, port) in [
+        (DEFAULT_VRF, "192.0.2.0", 25),
+        ("blue", "198.51.100.0", 443),
+    ] {
+        let added = client
+            .send(&Request::AddRule {
+                rule: prefix_rule(addr, 24, port),
+                vrf: Some(vrf.to_owned()),
+                commit: true,
+            })
+            .await;
+        assert_eq!(added.rule_id, Some(1), "each instance counts from 1");
+    }
+
+    let ambiguous = client
+        .send(&Request::DelRule {
+            rule_id: 1,
+            vrf: None,
+            rd: None,
+            force: false,
+            commit: true,
+        })
+        .await;
+    assert!(!ambiguous.ok, "{ambiguous:?}");
+    assert_eq!(ambiguous.error.as_deref(), Some("ambiguous_rule"));
+    assert!(
+        ambiguous
+            .message
+            .as_deref()
+            .is_some_and(|message| message.contains("blue") && message.contains("default")),
+        "{ambiguous:?}"
+    );
+    // both rules survive the refusal
+    assert_eq!(
+        client.send(&dump()).await.rules.as_ref().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(
+        client
+            .send(&dump_in("blue"))
+            .await
+            .rules
+            .as_ref()
+            .map(Vec::len),
+        Some(1)
+    );
+
+    // Once the id has one holder, the unscoped del resolves to it.
+    assert!(client.send(&del_in("blue", 1)).await.ok);
+    let resolved = client
+        .send(&Request::DelRule {
+            rule_id: 1,
+            vrf: None,
+            rd: None,
+            force: false,
+            commit: true,
+        })
+        .await;
+    assert!(resolved.ok, "{resolved:?}");
+    assert_eq!(resolved.vrf.as_deref(), Some(DEFAULT_VRF));
+    assert_eq!(
+        client.send(&dump()).await.rules.as_ref().map(Vec::len),
+        Some(0)
+    );
+
+    let unknown = client
+        .send(&Request::DelRule {
+            rule_id: 9,
+            vrf: None,
+            rd: None,
+            force: false,
+            commit: true,
+        })
+        .await;
+    assert_eq!(unknown.error.as_deref(), Some("unknown_rule"));
+
+    control.abort();
+    std::fs::remove_file(&path).ok();
+}
+
+#[tokio::test]
+async fn a_dump_shows_a_staged_rule_where_its_published_sibling_would_be() {
+    let (path, control) = start().await;
+    let mut client = Client::connect(&path).await;
+
+    let added = client
+        .send(&add(prefix_rule("192.0.2.0", 24, 25), false))
+        .await;
+    let rule_id = added.rule_id.expect("a staged rule id");
+
+    let dumped = client.send(&dump()).await;
+    assert_eq!(dumped.rules.as_ref().map(Vec::len), Some(0));
+    let staged = dumped
+        .staged
+        .as_ref()
+        .expect("the dump carries the staged set");
+    assert_eq!(staged.len(), 1);
+    assert_eq!(staged[0].rule_id, rule_id);
+    assert_eq!(staged[0].vrf, DEFAULT_VRF);
+
+    assert!(client.send(&commit()).await.ok);
+    let dumped = client.send(&dump()).await;
+    assert_eq!(dumped.rules.as_ref().map(Vec::len), Some(1));
+    assert_eq!(dumped.staged.as_ref().map(Vec::len), Some(0));
+
+    control.abort();
+    std::fs::remove_file(&path).ok();
+}
+
+// Control F6: the staged set is shared between clients, but its destructive
+// half is scoped. One connection discarding its own staging must not take a
+// pending batch another connection staged with it.
+#[tokio::test]
+async fn a_staged_flush_discards_only_the_asking_connections_staging() {
+    let (path, control) = start().await;
+    let mut adapter = Client::connect(&path).await;
+    let mut operator = Client::connect(&path).await;
+
+    let batch = adapter
+        .send(&add(prefix_rule("192.0.2.0", 24, 25), false))
+        .await;
+    let batch = batch.rule_id.expect("the adapter's staged rule id");
+    let own = operator
+        .send(&add(prefix_rule("198.51.100.0", 24, 443), false))
+        .await;
+    let own = own.rule_id.expect("the operator's staged rule id");
+
+    // every staged row names the connection that staged it, so an operator
+    // reading `staged:` can tell whose pending work is whose
+    let attribution: Vec<(u32, Option<u64>)> = operator
+        .send(&dump())
+        .await
+        .staged
+        .expect("the staged set")
+        .iter()
+        .map(|row| (row.rule_id, row.staged_by))
+        .collect();
+    assert_eq!(attribution.len(), 2);
+    assert!(
+        attribution.iter().all(|(_, client)| client.is_some()),
+        "a staged rule names its client: {attribution:?}"
+    );
+    assert_ne!(
+        attribution[0].1, attribution[1].1,
+        "two connections stage under two ids: {attribution:?}"
+    );
+
+    let flushed = operator.send(&flush_staged()).await;
+    assert!(flushed.ok, "{flushed:?}");
+    let staged = operator.send(&dump()).await;
+    assert_eq!(
+        staged
+            .staged
+            .as_ref()
+            .map(|rows| rows.iter().map(|row| row.rule_id).collect::<Vec<_>>()),
+        Some(vec![batch]),
+        "the batch staged by the other connection survives the scoped discard"
+    );
+    assert!(
+        !staged
+            .staged
+            .as_ref()
+            .is_some_and(|rows| rows.iter().any(|row| row.rule_id == own)),
+        "the asking connection's own staging is gone"
+    );
+
+    // and the commit still spans the set: the surviving batch is published
+    assert!(operator.send(&commit()).await.ok);
+    assert_eq!(
+        operator
+            .send(&dump())
+            .await
+            .rules
+            .as_ref()
+            .map(|rules| rules.iter().map(|rule| rule.rule_id).collect::<Vec<_>>()),
+        Some(vec![batch]),
+        "the surviving staged batch is what the instance now serves"
+    );
+
+    control.abort();
+    std::fs::remove_file(&path).ok();
+}
+
+// `--all-staged` is the spanning form of the staged discard, and a committing
+// flush keeps spanning the whole staged set by its own meaning.
+#[tokio::test]
+async fn the_spanning_flags_reach_every_connections_staging() {
+    let (path, control) = start().await;
+    let mut first = Client::connect(&path).await;
+    let mut second = Client::connect(&path).await;
+
+    for (client, addr, port) in [(0, "192.0.2.0", 25u64), (1, "198.51.100.0", 443)] {
+        let request = add(prefix_rule(addr, 24, port), false);
+        let response = if client == 0 {
+            first.send(&request).await
+        } else {
+            second.send(&request).await
+        };
+        assert!(response.ok, "{response:?}");
+    }
+    assert_eq!(
+        first.send(&dump()).await.staged.as_ref().map(Vec::len),
+        Some(2)
+    );
+
+    assert!(second.send(&flush_all_staged()).await.ok);
+    assert_eq!(
+        first.send(&dump()).await.staged.as_ref().map(Vec::len),
+        Some(0),
+        "--all-staged discards every connection's staged rules"
+    );
+
+    // stage one from each connection again; a committing flush, which asks for
+    // no scope, still empties and publishes the whole set
+    for (client, addr, port) in [(0, "203.0.113.0", 22u64), (1, "198.18.0.0", 80)] {
+        let request = add(prefix_rule(addr, 24, port), false);
+        let response = if client == 0 {
+            first.send(&request).await
+        } else {
+            second.send(&request).await
+        };
+        assert!(response.ok, "{response:?}");
+    }
+    assert!(first.send(&flush_committed()).await.ok);
+    let dumped = second.send(&dump()).await;
+    assert_eq!(
+        dumped.rules.as_ref().map(Vec::len),
+        Some(0),
+        "a committing flush publishes the empty set the discard left"
+    );
+    assert_eq!(dumped.staged.as_ref().map(Vec::len), Some(0));
+
+    control.abort();
+    std::fs::remove_file(&path).ok();
+}
+
+/// A redirect with no explicit ifindex, as a client without a route-target
+/// table entry sends it.
+fn unresolved_redirect() -> RuleJson {
+    RuleJson {
+        components: vec![flowspec_common::proto::ComponentJson {
+            r#type: "dst-prefix".to_owned(),
+            addr: Some("192.0.2.0".to_owned()),
+            prefix_len: Some(24),
+            offset: None,
+            op: None,
+            value: None,
+            mask: None,
+            pairs: None,
+        }],
+        actions: vec![flowspec_common::proto::ActionJson {
+            kind: "redirect".to_owned(),
+            bytes_per_sec: None,
+            pps: None,
+            terminal: None,
+            sample: None,
+            redirect_id: Some(7),
+            ifindex: None,
+            dscp: None,
+        }],
+        nlri_hex: None,
+        family: Some("ipv4".to_owned()),
+        safi: None,
+    }
+}
+
+// A committed add whose redirect cannot resolve used to answer ok while
+// publishing nothing. It now names the rule and says it is only staged.
+#[tokio::test]
+async fn a_committed_add_that_cannot_publish_says_so_and_stays_staged() {
+    let (path, control) = start().await;
+    let mut client = Client::connect(&path).await;
+
+    let response = client.send(&add(unresolved_redirect(), true)).await;
+    assert!(!response.ok, "{response:?}");
+    assert_eq!(response.error.as_deref(), Some("rule_redirect_unresolved"));
+    let rule_id = response.rule_id.expect("the staged rule's id");
+    assert_eq!(response.vrf.as_deref(), Some(DEFAULT_VRF));
+
+    let dumped = client.send(&dump()).await;
+    assert_eq!(dumped.rules.as_ref().map(Vec::len), Some(0));
+    assert_eq!(
+        dumped
+            .staged
+            .as_ref()
+            .map(|rules| rules.iter().map(|rule| rule.rule_id).collect::<Vec<_>>()),
+        Some(vec![rule_id]),
+        "the skipped rule is staged, not published, and the dump says where"
+    );
+
+    // and the next commit keeps naming it
+    let committed = client.send(&commit()).await;
+    assert!(committed.ok, "{committed:?}");
+    assert_eq!(committed.skipped, Some(vec![rule_id]));
+
+    control.abort();
+    std::fs::remove_file(&path).ok();
+}
+
+#[tokio::test]
+async fn an_all_instances_dump_and_stats_cover_every_instance() {
+    let (path, control) = start_two_instance_router().await;
+    let mut client = Client::connect(&path).await;
+
+    for (vrf, addr, port) in [
+        (DEFAULT_VRF, "192.0.2.0", 25),
+        ("blue", "198.51.100.0", 443),
+    ] {
+        assert!(
+            client
+                .send(&Request::AddRule {
+                    rule: prefix_rule(addr, 24, port),
+                    vrf: Some(vrf.to_owned()),
+                    commit: true,
+                })
+                .await
+                .ok
+        );
+    }
+    assert!(
+        client
+            .send(&add(prefix_rule("203.0.113.0", 24, 22), false))
+            .await
+            .ok
+    );
+
+    let all = client
+        .send(&Request::Dump {
+            vrf: None,
+            rd: None,
+            all: true,
+        })
+        .await;
+    assert!(all.ok, "{all:?}");
+    assert_eq!(all.active, None, "the instances may disagree");
+    let mut vrfs: Vec<&str> = all
+        .rules
+        .as_ref()
+        .expect("rules")
+        .iter()
+        .map(|rule| rule.vrf.as_str())
+        .collect();
+    vrfs.sort_unstable();
+    assert_eq!(vrfs, vec!["blue", "default"]);
+    assert_eq!(
+        all.staged.as_ref().map(Vec::len),
+        Some(1),
+        "the staged rule of the default instance is visible too"
+    );
+
+    let stats = client
+        .send(&Request::Stats {
+            vrf: None,
+            all: true,
+        })
+        .await;
+    assert!(stats.ok, "{stats:?}");
+    let mut vrfs: Vec<&str> = stats
+        .stats
+        .as_ref()
+        .expect("stats")
+        .iter()
+        .map(|row| row.vrf.as_str())
+        .collect();
+    vrfs.sort_unstable();
+    assert_eq!(vrfs, vec!["blue", "default"]);
+    assert_eq!(
+        stats.global.as_ref().map(|row| row.vrf.as_str()),
+        Some(""),
+        "the aggregate row belongs to no single instance"
+    );
+
+    // A selector-less rd-scoped dump names the instance it resolved.
+    let by_rd = client
+        .send(&Request::Dump {
+            vrf: None,
+            rd: Some("65000:1".to_owned()),
+            all: false,
+        })
+        .await;
+    assert_eq!(by_rd.vrf.as_deref(), Some("blue"));
+    assert!(
+        client
+            .send(&Request::Dump {
+                vrf: None,
+                rd: Some("65000:9".to_owned()),
+                all: false,
+            })
+            .await
+            .error
+            .as_deref()
+            == Some("vpn_rd_unmapped")
+    );
+
+    control.abort();
+    std::fs::remove_file(&path).ok();
+}
+
+// A withdrawal after an RD remap has to reach the instance the rule lives in,
+// which the current mapping no longer names: the explicit instance wins and
+// the RD then only narrows which coverage the delete addresses.
+#[tokio::test]
+async fn an_explicit_instance_wins_over_the_rd_selector() {
+    let (path, control) = start_router(router(
+        vec![
+            (
+                DEFAULT_VRF,
+                RuleStore::new(FakeFib::default(), ManualClock::new()),
+            ),
+            (
+                "blue",
+                RuleStore::new(FakeFib::default(), ManualClock::new()),
+            ),
+            (
+                "green",
+                RuleStore::new(FakeFib::default(), ManualClock::new()),
+            ),
+        ],
+        Some(two_rd_table()),
+    ))
+    .await;
+    let mut client = Client::connect(&path).await;
+
+    // RD 65000:1 maps to blue, so a request that let the RD decide would route
+    // here to blue and answer blue's rule; the explicit instance must win.
+    let response = client
+        .send(&Request::DelRule {
+            rule_id: 7,
+            vrf: Some("green".to_owned()),
+            rd: Some("as2:65000:1".to_owned()),
+            force: false,
+            commit: true,
+        })
+        .await;
+    assert_eq!(
+        response.vrf.as_deref(),
+        Some("green"),
+        "the request named green, not the RD's instance"
+    );
+    assert_eq!(response.error.as_deref(), Some("unknown_rule"));
+
+    control.abort();
     std::fs::remove_file(&path).ok();
 }

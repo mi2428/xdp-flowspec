@@ -6,10 +6,17 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-# The interface is deployment-specific: set FLOWSPEC_IFACE (and optionally
-# FLOWSPEC_OPTS, e.g. --xdp-mode native) in /etc/conf.d/flowspec-agent.
+# The interface is deployment-specific: set FLOWSPEC_IFACE, and optionally
+# FLOWSPEC_OPTS (an argument list, e.g. "--xdp-mode native --iface eth1") and
+# FLOWSPEC_VRF_TABLE (the JSON inventory the agent reads when --vrf-table is
+# not in FLOWSPEC_OPTS), in /etc/conf.d/flowspec-agent.
 EnvironmentFile=/etc/conf.d/flowspec-agent
-ExecStart=/usr/bin/flowspec-agent --iface ${FLOWSPEC_IFACE} ${FLOWSPEC_OPTS}
+Environment=FLOWSPEC_OPTS=
+Environment=FLOWSPEC_VRF_TABLE=
+# $FLOWSPEC_OPTS is unquoted on purpose: it is an argument LIST, and the
+# "${FLOWSPEC_OPTS}" form always yields exactly one argument (systemd.service(5)),
+# which the agent refuses as an unknown argument.
+ExecStart=/usr/bin/flowspec-agent --iface ${FLOWSPEC_IFACE} $FLOWSPEC_OPTS
 # The agent loads eBPF programs and attaches them, which needs root or
 # CAP_BPF + CAP_NET_ADMIN.
 # Fail-open by design: packets the parser does not model (three or more VLAN

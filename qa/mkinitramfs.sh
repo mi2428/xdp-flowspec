@@ -77,9 +77,6 @@ for binary in $binaries; do
 done
 collect_libs "$stage/app/gobgpd"
 collect_libs "$stage/sbin/ip"
-if [ -f "$root/target/bpfel-unknown-none/release/flowspec-ebpf" ]; then
-    install -m 0644 "$root/target/bpfel-unknown-none/release/flowspec-ebpf" "$stage/app/flowspec-ebpf"
-fi
 
 for module in veth cls_bpf sch_ingress; do
     path=$(modinfo -n "$module")

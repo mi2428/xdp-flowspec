@@ -8,32 +8,37 @@
 //! semantics.
 //!
 //! Polling `ListPath` (instead of the `WatchEvent` stream) makes the loop
-//! restart-safe: every poll is a full snapshot, so a lost gobgpd connection or
-//! an adapter restart cannot leave stale rules behind.
+//! restart-safe: every poll is a full snapshot, so a lost gobgpd connection
+//! cannot leave stale rules behind, a SAFI-133 rule is compared against the
+//! agent's dump every poll, and the first SAFI-134 poll withdraws every VPN
+//! rule the snapshot does not advertise (see the module docs of
+//! [`flowspec_gobgp::sync`]).
 //!
 //! # The SAFI 134 (VPN Flow Spec) boundary
 //!
-//! The adapter polls SAFI 133 only. gobgpd v4.11.0 does serve the RD-scoped
-//! form: `proto/api/common.proto` names it (`Family.Safi.SAFI_FLOW_SPEC_VPN =
-//! 134`) and `proto/api/nlri.proto` defines the `VPNFlowSpecNLRI` message
-//! carried in `NLRI.vpn_flow_spec`, and the daemon accepts
-//! `l3vpn-ipv4-flowspec`/`l3vpn-ipv6-flowspec` as afi-safi names.
-//! Checked against that daemon: `api.GoBgpService/AddPath` accepted a path
-//! whose family was `{afi: AFI_IP, safi: SAFI_FLOW_SPEC_VPN}` (both as an
-//! `nlri_binary` RD-framed frame and as a structured `vpn_flow_spec`), and
-//! `api.GoBgpService/ListPath` returned it as `NLRI.vpn_flow_spec` with the RD
-//! intact, so listing and injection are fully available
+//! `--family vpn-v4|vpn-v6` polls the RD-scoped FlowSpec table: gobgpd v4.11.0
+//! serves it (`proto/api/common.proto` names `Family.Safi.SAFI_FLOW_SPEC_VPN =
+//! 134`, `proto/api/nlri.proto` defines the `VPNFlowSpecNLRI` message carried
+//! in `NLRI.vpn_flow_spec`, and the daemon accepts
+//! `l3vpn-ipv4-flowspec`/`l3vpn-ipv6-flowspec` as afi-safi names), so listing
+//! and injection use the same calls as SAFI 133
 //! ([`convert::vpn_rule_from_path`], `flowspec-gobgp-inject --family
 //! vpn-v4|vpn-v6`).
-//! What is missing is not the BGP surface but the data plane: RFC 8955 §8
-//! scopes such a rule to the VRF(s) that import its route target, and this
-//! data plane keys one global rule table with no RD/VRF dimension, so an
-//! installed VPN rule would match every packet the components match, inside
-//! or outside the VPN.
-//! The adapter therefore refuses a SAFI-134 path (the agent's NLRI parser
-//! accepts only SAFI-133 frames) instead of widening it, and a VPN rule that
-//! reaches the SAFI-133 converter is reported as unenforced with
-//! [`convert::ConvertError::VpnScoped`].
+//!
+//! A VPN rule is enforced in the instance its route distinguisher maps to: the
+//! agent resolves the RD through its `--vrf-table` and refuses an unmapped one
+//! with `vpn_rd_unmapped`, and the adapter records the `(vrf, rule_id)` pair
+//! every add answers with, so install, replace, withdraw and remap all name the
+//! instance that enforces the rule instead of `default`.
+//! The SAFI-133 families keep the flat table: a SAFI 133 rule is never widened
+//! into a named VRF, and a VPN path handed to the SAFI-133 converter is
+//! reported as unenforced with [`convert::ConvertError::VpnScoped`] instead of
+//! being installed actionless.
+//!
+//! What remains is a deployment shape rather than a refusal: one adapter per
+//! (agent, family, SAFI-134 table), because the startup sweep cannot tell two
+//! adapters' VPN rules apart, and a `flowspecctl` VPN rule is only withdrawn by
+//! the RD that names it.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -100,6 +105,15 @@ struct Args {
     /// configured ifindex are skipped.
     #[arg(long)]
     redirect_ifindex: Option<u32>,
+    /// Where the unenforced-rule set is published for flowspec-metrics
+    /// (`flowspec_unsatisfied_rules`). The exporter reads the same default
+    /// path, so the two agree without a flag on either.
+    #[arg(
+        long,
+        value_name = "PATH",
+        default_value = "/run/flowspec/unsatisfied.json"
+    )]
+    unsatisfied_state: std::path::PathBuf,
 }
 
 #[tokio::main]
@@ -140,6 +154,13 @@ async fn run(args: Args) -> Result<()> {
             Ok(paths) => {
                 tracing::debug!(paths = paths.len(), "polled the FlowSpec table");
                 reconciler.apply_safi(&agent, &paths, family, safi).await;
+                if let Err(err) = publish_unsatisfied(&args.unsatisfied_state, &reconciler) {
+                    tracing::warn!(
+                        path = %args.unsatisfied_state.display(),
+                        %err,
+                        "cannot publish the unenforced-rule state; flowspec-metrics keeps the previous set"
+                    );
+                }
             }
             Err(err) => tracing::warn!(
                 %err,
@@ -147,6 +168,29 @@ async fn run(args: Args) -> Result<()> {
             ),
         }
     }
+}
+
+/// Publish the reconciler's unenforced set as the JSON array
+/// flowspec-metrics reads: `[{"nlri": ..., "reason": ...}]`.
+///
+/// Written through a temporary file and renamed, so a scrape can never read a
+/// half-written array; an empty set is written as `[]` so "nothing is
+/// unenforced" and "the adapter is not running" stay distinguishable.
+fn publish_unsatisfied(path: &std::path::Path, reconciler: &Reconciler) -> Result<()> {
+    let entries: Vec<_> = reconciler
+        .unsatisfied_summary()
+        .into_iter()
+        .map(|(nlri, reason)| serde_json::json!({"nlri": nlri, "reason": reason}))
+        .collect();
+    let body = serde_json::to_vec(&entries)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, body).with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("renaming {}", tmp.display()))?;
+    Ok(())
 }
 
 async fn list_flowspec_paths(

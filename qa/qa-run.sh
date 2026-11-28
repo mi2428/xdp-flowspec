@@ -51,6 +51,9 @@ hint() { printf '# %s\n' "$*"; }
 ctl() { "$CTL" --socket "$SOCK" "$@"; }
 recv_in_netns() { "$IP" netns exec "$NETNS" "$QA" recv "$@"; }
 send_flow() { "$QA" send --dst "$B_IP" --bind "$A_IP" "$@"; }
+# The receive direction: the packet enters fs-a on the XDP hook, so a rule that
+# matches its source decides whether the local stack ever sees it.
+send_flow_inbound() { "$IP" netns exec "$NETNS" "$QA" send --dst "$A_IP" --bind "$B_IP" "$@"; }
 # The two blue paths of the Phase C topology (design 7.3): the same inner
 # destination ($B_IP) reached through fs-e, and $B3_IP reached through fs-g,
 # each from its own source address so the source-based rule picks the pair.
@@ -69,14 +72,17 @@ add_rule() {
         printf '%s\n' "$out" >&2
         return 1
     }
-    printf '%s\n' "$out" | sed -n 's/^rule \([0-9][0-9]*\) added$/\1/p'
+    printf '%s\n' "$out" | sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p'
 }
 
 rule_stat() {
     ctl stats 2>/dev/null | awk -v id="$1" -v col="$2" '$1 == id { print $col; exit }'
 }
 
-dump_count() { ctl dump 2>/dev/null | grep -c '"rule_id"' || true; }
+# How many rules a dump reports as PUBLISHED. The dump carries the published
+# set under `rules` and the rules a commit has not published yet under
+# `staged:`, so a staged rule is not counted as an installed one.
+dump_count() { ctl dump 2>/dev/null | sed -n '1,/^staged:$/p' | grep -c '"rule_id"' || true; }
 
 log_count() { grep -c "$1" "$2" 2>/dev/null || true; }
 
@@ -194,18 +200,6 @@ finish() {
     poweroff -f
 }
 
-# The guest ELF identity is a hard gate: run it after the pass/fail/finish
-# helpers exist (an earlier placement made the fail branch a silent no-op in
-# busybox ash) and fail on both a missing md5sum and a missing ELF, so an
-# unverifiable identity can never print an all-green QA_RESULT.
-md5=$(md5sum /app/flowspec-ebpf 2>/dev/null | cut -d' ' -f1)
-if command -v md5sum >/dev/null 2>&1 && [ -n "$md5" ]; then
-    echo "FLOWSPEC_ELF_MD5: $md5"
-else
-    fail "agent" "the guest ELF identity is unavailable (md5sum or /app/flowspec-ebpf missing)"
-    finish
-fi
-
 here=${0%/*}
 [ "$here" = "$0" ] && here=.
 # shellcheck source-path=SCRIPTDIR
@@ -244,59 +238,124 @@ if ! start_agent; then
 fi
 hint "agent: $SOCK ready"
 
-scenario_s3
-scenario_s4
+# The identity of the object the agent embedded is the gate: the agent logs it
+# at startup and this line carries that value onto the serial, which is where
+# qa/vm.sh reads it. Hashing a file shipped in the initramfs used to stand in
+# for it and stayed green over an embedded copy nobody had rebuilt.
+md5=$(sed -n 's/.*FLOWSPEC_ELF_MD5: \([0-9a-f]\{32\}\).*/\1/p' "$AGENT_LOG" 2>/dev/null | tail -1)
+if [ -n "$md5" ]; then
+    echo "FLOWSPEC_ELF_MD5: $md5"
+else
+    fail "agent" "the agent never logged the identity of the ELF it loads: $(tail -2 "$AGENT_LOG" 2>/dev/null)"
+    finish
+fi
+
+# Every scenario starts from an empty published set and leaves no daemon
+# behind: a scenario that failed mid-way used to hand its leftover rules, its
+# gobgpd and a listening exporter to the next one, which then failed for a
+# reason that had nothing to do with it. The reset is a flush+commit per
+# instance; the trap covers the exit paths that never reach a later scenario.
+reset_instances() {
+    for vrf in default blue; do
+        ctl --vrf "$vrf" flush >/dev/null 2>&1
+        ctl --vrf "$vrf" commit >/dev/null 2>&1
+    done
+}
+
+stop_tracked_children() {
+    for pid in $METRICS_PID $adapter_pid $gobgpd_pid; do
+        [ -n "$pid" ] || continue
+        kill "$pid" 2>/dev/null
+        wait "$pid" 2>/dev/null
+    done
+    METRICS_PID=""
+    adapter_pid=""
+    gobgpd_pid=""
+}
+
+run_scenario() {
+    reset_instances
+    "$1"
+    stop_tracked_children
+}
+
+trap 'stop_tracked_children' EXIT INT TERM
+
+run_scenario scenario_s3
+run_scenario scenario_s4
+# S5c reads the sample counter of the rule S4 published, so it runs in the same
+# published state: the isolation reset at its entry would unpublish that rule
+# before it is read.
 scenario_s5c
 cleanup_s4_rules
-scenario_s5
-scenario_s5b
-scenario_s6
-scenario_s7
-scenario_s8
-scenario_s9
-scenario_s10
-scenario_s11
-scenario_s12
-scenario_s13
-scenario_s14
-scenario_s15
-scenario_s16
-scenario_s17
-scenario_s18
-scenario_s19
-scenario_s20
-scenario_s21
-scenario_s22
-scenario_s23
-scenario_s24
-scenario_s24b
-scenario_s24c
-scenario_s25
-scenario_s26
-scenario_s27
-scenario_s28
-scenario_s29
-scenario_s30
-scenario_s31
-scenario_s32
-scenario_s33
-scenario_s34
-scenario_s35
-scenario_s36
-scenario_s37
-scenario_s38
-scenario_s39
-scenario_s40
-scenario_s41
-scenario_s43
-scenario_s44
-scenario_s45
-scenario_s46
-scenario_s47
-scenario_s48
-scenario_s49
-scenario_s50
-scenario_s51
-scenario_s52
+run_scenario scenario_s5
+run_scenario scenario_s5b
+run_scenario scenario_s6
+run_scenario scenario_s7
+run_scenario scenario_s8
+run_scenario scenario_s9
+run_scenario scenario_s10
+run_scenario scenario_s11
+run_scenario scenario_s12
+run_scenario scenario_s13
+run_scenario scenario_s14
+run_scenario scenario_s15
+run_scenario scenario_s16
+run_scenario scenario_s17
+run_scenario scenario_s18
+run_scenario scenario_s19
+run_scenario scenario_s20
+run_scenario scenario_s21
+run_scenario scenario_s22
+run_scenario scenario_s23
+run_scenario scenario_s24
+run_scenario scenario_s24b
+run_scenario scenario_s24c
+run_scenario scenario_s24d
+run_scenario scenario_s24e
+run_scenario scenario_s24f
+run_scenario scenario_s24g
+run_scenario scenario_s25
+run_scenario scenario_s26
+run_scenario scenario_s27
+run_scenario scenario_s28
+run_scenario scenario_s29
+run_scenario scenario_s30
+run_scenario scenario_s31
+run_scenario scenario_s32
+run_scenario scenario_s33
+run_scenario scenario_s34
+run_scenario scenario_s35
+run_scenario scenario_s36
+run_scenario scenario_s37
+run_scenario scenario_s38
+run_scenario scenario_s39
+run_scenario scenario_s39b
+run_scenario scenario_s39c
+run_scenario scenario_s40
+run_scenario scenario_s41
+run_scenario scenario_s43
+run_scenario scenario_s44
+run_scenario scenario_s45
+run_scenario scenario_s46
+run_scenario scenario_s47
+run_scenario scenario_s48
+run_scenario scenario_s49
+run_scenario scenario_s50
+run_scenario scenario_s51
+run_scenario scenario_s52
+run_scenario scenario_s53
+run_scenario scenario_s54
+run_scenario scenario_s55
+run_scenario scenario_s56
+run_scenario scenario_s57
+run_scenario scenario_s58
+run_scenario scenario_s59
+run_scenario scenario_s60
+run_scenario scenario_s61
+run_scenario scenario_s62
+run_scenario scenario_s63
+run_scenario scenario_s64
+run_scenario scenario_s65
 
 finish

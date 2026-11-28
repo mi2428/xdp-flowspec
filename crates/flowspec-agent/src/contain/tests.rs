@@ -235,3 +235,81 @@ fn an_always_suffix_past_the_candidate_cap_is_reported() {
         Some((Family::Ipv4, MAX_CONTAIN_CANDIDATES + 1))
     );
 }
+
+/// Prefixes nested one inside the next, each holding one rule: every entry is
+/// a network address, so the set is a legal covering chain of 192.168.100.2.
+fn nested(prefixes: &[(&str, u8)]) -> Vec<RuleJson> {
+    prefixes
+        .iter()
+        .map(|(addr, len)| prefix_rule(addr, *len, 80))
+        .collect()
+}
+
+#[test]
+fn a_chain_of_eight_prefixes_fits_the_depth_cap_and_nine_does_not() {
+    let eight = nested(&[
+        ("128.0.0.0", 1),
+        ("192.0.0.0", 4),
+        ("192.0.0.0", 8),
+        ("192.160.0.0", 12),
+        ("192.168.0.0", 16),
+        ("192.168.96.0", 20),
+        ("192.168.100.0", 24),
+        ("192.168.100.0", 28),
+    ]);
+    let (planned, _) = plan(&eight);
+    assert_eq!(planned.v4.buckets.len(), 8);
+    assert_eq!(planned.v4.worst_chain, MAX_CONTAIN_DEPTH);
+    assert_eq!(
+        planned.depth_overflow(),
+        None,
+        "eight containing prefixes is the cap itself"
+    );
+    assert_eq!(planned.v4.worst_total, 8);
+    assert_eq!(planned.candidate_overflow(), None);
+
+    let mut nine = eight;
+    nine.extend(nested(&[("192.168.100.2", 32)]));
+    let (planned, _) = plan(&nine);
+    assert_eq!(planned.v4.worst_chain, MAX_CONTAIN_DEPTH + 1);
+    assert_eq!(
+        planned.depth_overflow(),
+        Some((Family::Ipv4, MAX_CONTAIN_DEPTH + 1)),
+        "a ninth containing prefix overflows before any rule is evaluated"
+    );
+    assert_eq!(
+        planned.candidate_overflow(),
+        None,
+        "the depth is what overflows here, not the candidate count"
+    );
+}
+
+#[test]
+fn a_chain_plus_suffix_past_the_candidate_cap_is_reported() {
+    let mut at_cap: Vec<RuleJson> = (0..60)
+        .map(|port| prefix_rule("192.168.100.2", 32, port + 1))
+        .collect();
+    at_cap.extend((0..4).map(|port| rule(vec![numeric("dst-port", Op::Eq, 40000 + port)])));
+    let (planned, _) = plan(&at_cap);
+    assert_eq!(planned.v4.worst_total, MAX_CONTAIN_CANDIDATES);
+    assert_eq!(
+        planned.candidate_overflow(),
+        None,
+        "the deepest chain plus the suffix is exactly the cap"
+    );
+    assert_eq!(planned.suffix_overflow(), None);
+
+    let mut past_cap = at_cap;
+    past_cap.push(rule(vec![numeric("dst-port", Op::Eq, 40004)]));
+    let (planned, _) = plan(&past_cap);
+    assert_eq!(
+        planned.candidate_overflow(),
+        Some((Family::Ipv4, MAX_CONTAIN_CANDIDATES + 1)),
+        "no single bucket is past the cap, but a packet inside one plans past it"
+    );
+    assert_eq!(
+        planned.suffix_overflow(),
+        None,
+        "the suffix alone still fits; only the chain makes a packet overflow"
+    );
+}

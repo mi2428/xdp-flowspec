@@ -6,13 +6,20 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-# Set FLOWSPEC_GOBGP, FLOWSPEC_FAMILY (v4 or v6), FLOWSPEC_POLL_SECS and
-# FLOWSPEC_OPTS (e.g. --neighbor NAME --redirect-ifindex N; the ifindex is
-# required for redirect actions) in /etc/conf.d/flowspec-gobgpd.
+# Set FLOWSPEC_GOBGP, FLOWSPEC_FAMILY (v4, v6, vpn-v4 or vpn-v6),
+# FLOWSPEC_POLL_SECS and FLOWSPEC_OPTS (an argument list, e.g.
+# "--neighbor NAME --redirect-ifindex N"; the ifindex is required for redirect
+# actions) in /etc/conf.d/flowspec-gobgpd.
 EnvironmentFile=/etc/conf.d/flowspec-gobgpd
-ExecStart=/usr/bin/flowspec-gobgpd --gobgp ${FLOWSPEC_GOBGP} --agent /run/flowspec/agent.sock --family ${FLOWSPEC_FAMILY} --poll-secs ${FLOWSPEC_POLL_SECS} ${FLOWSPEC_OPTS}
-# The adapter polls in full-snapshot cycles, so a restart cannot leave stale
-# rules behind: every poll reconciles the agent against gobgpd from scratch.
+Environment=FLOWSPEC_OPTS=
+# $FLOWSPEC_OPTS is unquoted on purpose: it is an argument LIST, and the
+# "${FLOWSPEC_OPTS}" form always yields exactly one argument (systemd.service(5)),
+# which the adapter refuses as an unknown argument.
+ExecStart=/usr/bin/flowspec-gobgpd --gobgp ${FLOWSPEC_GOBGP} --agent /run/flowspec/agent.sock --family ${FLOWSPEC_FAMILY} --poll-secs ${FLOWSPEC_POLL_SECS} $FLOWSPEC_OPTS
+# The adapter polls in full-snapshot cycles and reconciles the agent against
+# gobgpd from scratch, so a restart cannot leave stale rules behind: a SAFI-133
+# rule is compared against the agent's dump every poll, and the first SAFI-134
+# poll withdraws every VPN rule the snapshot does not advertise.
 Restart=always
 RestartSec=2
 

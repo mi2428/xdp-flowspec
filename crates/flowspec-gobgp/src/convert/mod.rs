@@ -162,6 +162,10 @@ pub struct ConvertedRule {
     pub nlri_hex: String,
     pub actions: Vec<ActionJson>,
     pub rule: RuleJson,
+    /// The route distinguisher a SAFI-134 rule is scoped to; None for a global
+    /// rule. The adapter names the instance it withdraws from through this RD,
+    /// because the mapping lives in the agent, not in this process.
+    pub rd: Option<Rd>,
 }
 
 pub fn rule_from_path(path: &api::Path, family: Family) -> Result<ConvertedRule, ConvertError> {
@@ -187,6 +191,7 @@ pub fn rule_from_path(path: &api::Path, family: Family) -> Result<ConvertedRule,
         nlri_hex,
         actions,
         rule,
+        rd: None,
     })
 }
 
@@ -253,6 +258,7 @@ impl ConvertedVpnRule {
             nlri_hex: self.nlri_hex,
             actions: self.actions,
             rule,
+            rd: Some(self.rd),
         }
     }
 }
