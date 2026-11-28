@@ -36,7 +36,7 @@ package() {
   for binary in flowspec-agent flowspecctl flowspec-gobgpd flowspec-metrics; do
     install -Dm755 "$srcdir/target/release/$binary" "$pkgdir/usr/bin/$binary"
   done
-  for unit in systemd/flowspec-agent.service systemd/flowspec-gobgpd-adapter.service systemd/flowspec-metrics.service; do
+  for unit in systemd/flowspec-agent.service systemd/flowspec-agent-failure.service systemd/flowspec-gobgpd-adapter.service systemd/flowspec-metrics.service; do
     install -Dm644 "$unit" "$pkgdir/usr/lib/systemd/system/$(basename "$unit")"
   done
   install -Dm644 systemd/flowspec-agent.conf "$pkgdir/etc/conf.d/flowspec-agent"

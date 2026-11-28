@@ -3,6 +3,10 @@ Description=xdp-flowspec agent: installs BGP FlowSpec rules into eBPF maps for X
 Documentation=https://github.com/mi2428/xdp-flowspec
 After=network-online.target
 Wants=network-online.target
+# A start that ends failed (the restart attempts below exhaust their
+# StartLimitBurst within seconds) surfaces through this hook: the failure
+# unit re-emits the agent's last journal lines at daemon.alert.
+OnFailure=flowspec-agent-failure.service
 
 [Service]
 Type=simple
