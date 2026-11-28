@@ -5143,6 +5143,80 @@ scenario_s68() {
     fi
 }
 
+scenario_s69() {
+    name="S69 upgrade parks incompatible pins"
+    # F080-31 (T080-07): a build whose map layout differs from the pinned set
+    # cannot reopen the pins — 0.7.0 refused the load, and with Restart=always
+    # the unit ended failed with zero enforcement until a human removed
+    # /sys/fs/bpf/flowspec by hand. The agent now stamps the layout it writes
+    # beside the maps at first boot, and the startup pre-flight parks a pin
+    # set whose stamp is missing or mismatched under a versioned name, then
+    # starts fresh. The parked set is gone by design; the adapter republishes
+    # at its next poll.
+    #
+    # Part 1 boots the agent to create a real pin set with its stamp. Part 2
+    # deletes the stamp — exactly what a 0.6.0 pin set looks like to the
+    # pre-flight, which decides on the stamp and never opens the old maps —
+    # and restarts: the pins must be parked, the warning must be in the log,
+    # and the fresh agent must serve an empty table then accept an add.
+    kill "$AGENT_PID" 2>/dev/null
+    wait "$AGENT_PID" 2>/dev/null
+    rm -rf /sys/fs/bpf/flowspec /sys/fs/bpf/flowspec-pre-*
+    if ! start_agent; then
+        fail "$name" "the agent never wrote its first-boot pins: $(tail -2 "$AGENT_LOG")"
+        return
+    fi
+    kill "$AGENT_PID" 2>/dev/null
+    wait "$AGENT_PID" 2>/dev/null
+    stamped=no
+    [ -e /sys/fs/bpf/flowspec/LAYOUT ] && stamped=yes
+    rm -f /sys/fs/bpf/flowspec/LAYOUT
+    if ! start_agent; then
+        fail "$name" "the agent did not start over the stamp-less pin set: $(tail -2 "$AGENT_LOG")"
+        return
+    fi
+
+    # The parked directory keeps the predecessor's pins for the operator's
+    # forensics, and the fresh boot stamps its own layout again.
+    parked=no
+    for d in /sys/fs/bpf/flowspec-pre-* /sys/fs/bpf/flowspec/*-pre-*; do
+        if [ -d "$d" ] && [ -e "$d/RULES0" ]; then
+            parked=yes
+            break
+        fi
+    done
+    warned=$(log_count 'parked a pin set written by an incompatible build' "$AGENT_LOG")
+    restamped=no
+    [ -e /sys/fs/bpf/flowspec/LAYOUT ] && restamped=yes
+    empty=$(dump_count)
+    add_err=/tmp/s69-add.err
+    id=$(add_rule '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32}]' \
+        '[{"kind":"discard"}]' 2>"$add_err")
+    added=no
+    [ -n "$id" ] && added=yes
+    after=$(dump_count)
+
+    # Cleanup before the verdict: drop the add so the batch ends on a
+    # stamped, empty pin set; the parked copy stays, exactly as the agent
+    # leaves it for the operator.
+    [ -n "$id" ] && ctl del "$id" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    reason=""
+    [ "$stamped" = yes ] || reason="$reason no-stamp-at-first-boot"
+    [ "$parked" = yes ] || reason="$reason pins-not-parked:$(ls /sys/fs/bpf 2>/dev/null | tr '\n' ' ')"
+    [ "$warned" -ge 1 ] || reason="$reason park-warning-missing:$(tail -1 "$AGENT_LOG")"
+    [ "$restamped" = yes ] || reason="$reason fresh-boot-not-restamped"
+    [ "$empty" = 0 ] || reason="$reason table-not-empty-after-park:$empty"
+    [ "$added" = yes ] || reason="$reason add-refused:$(tail -1 "$add_err")"
+    [ "$after" -ge 1 ] || reason="$reason dump-does-not-serve-the-add:$after"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
 scenario_s71() {
     name="S71 pin-root single owner"
     # F080-35 (T080-09): the pin paths derive from the VRF name alone, so an
