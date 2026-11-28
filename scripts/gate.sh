@@ -22,4 +22,21 @@ cargo test --doc --workspace --exclude flowspec-ebpf
 # runs it for both shipped entries whenever crates/flowspec-ebpf changes. This
 # gate stays VM-free on purpose; the QA batch that boots the VM is separate.
 cargo +nightly build -p flowspec-ebpf --target bpfel-unknown-none -Z build-std=core --release
+# The README's Capacity and Boundaries section quotes the digest of the ELF the
+# release agent embeds, which crates/flowspec-agent/build.rs publishes to
+# target/qa/release/flowspec-ebpf -- the same bytes qa/vm.sh holds a round's
+# guest to. The ELF carries the build's absolute paths, so the digest only
+# reproduces in the workspace the receipt was taken in: GATE_RELEASE=1 builds
+# that artifact and holds the README to it, while the default gate (the one CI
+# runs) stays independent of the checkout path.
+if [ "${GATE_RELEASE:-0}" = 1 ]; then
+    cargo build --release --workspace --exclude flowspec-ebpf
+    digest=$(md5sum target/qa/release/flowspec-ebpf | cut -d' ' -f1)
+    documented=$(sed -n 's/.*release ELF.s digest is `\([0-9a-f]\{32\}\)`.*/\1/p' README.md)
+    if [ "$digest" != "$documented" ]; then
+        echo "::error::README quotes the release ELF digest '${documented}' but this build produced '${digest}' (target/qa/release/flowspec-ebpf): update the README line"
+        exit 1
+    fi
+    echo "release ELF digest $digest matches README"
+fi
 echo GATE_OK
