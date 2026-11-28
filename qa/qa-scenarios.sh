@@ -1789,16 +1789,19 @@ scenario_s34() {
     # slot), packets to a port no earlier rule matches drive the worst-case
     # 16-tier walk over all 16,384 slots. The rate source is the sample
     # rule's Sampled counter — the sample rule sits in the last slot, so
-    # every counted packet completed the full 16-tier walk — and the
-    # sustained rate the README cites is that counter divided by the window
-    # the sender actually paced over, not by the nominal count/pps: send()
-    # prints `SENDCLOCK elapsed_ms=<n> achieved_pps=<n>` from the clock of its
-    # paced loop (crates/flowspec-qa/src/main.rs), and this scenario divides by
-    # that elapsed_ms and asserts the offered rate it reports (F080-20), so a
-    # run that fell behind (TCG, a vCPU stall) can no longer inflate the number
-    # by real-duration/5. The absorbed-packet floor stays deliberately loose
-    # (the walk spans 16 tiers — 16x the 0.3.0 walk); the offer assertion, not
-    # the floor, is what tells a paced KVM run from one that could not keep up.
+    # every counted packet completed the full 16-tier walk — and the window
+    # is the send's own SENDCLOCK clock. The 0.7.0 reading divided the
+    # counter by a hardcoded 5 s and published 100,000 pps; the honest
+    # window is ~202 s — at 16,384 slots the fallback walk costs ~0.4 ms per
+    # packet, the qdisc backpressure throttles every sender to that rate, and
+    # ~2,500 pps is the fallback tier's measured floor. The containment fast
+    # path's 100,000 pps (S66) is the other side of the candidate cap. The
+    # offer stays paced so the clock is the paced loop's, but the achieved
+    # rate is the walk's, not the sender's: each sendto blocks behind the
+    # walk, so the assertions are the two that hold at this shape — the walk
+    # absorbs every offered packet (sampled == offered, zero drops) and the
+    # measured floor stays above 1,000 pps (a wedged walk stalls the counter
+    # and fails here).
     i=0
     while [ "$i" -lt 16383 ]; do
         port=$((2000 + i))
@@ -1828,24 +1831,17 @@ scenario_s34() {
     recv_in_netns --port 18383 --timeout 5 --expect 1000000 >/tmp/s34-recv.log 2>&1 &
     recv_pid=$!
     sleep 1
-    # The offer is paced at 100,000 pps so the window's input rate is known:
-    # the Sampled counter counts only the packets the walk actually
-    # processed, and a walk that fell behind would leave qdisc drops with
-    # Sampled below the offer. The delivered count alone cannot measure the
-    # walk rate (a 500,000-packet offer fits the socket buffers, and the
-    # count reported the offered rate, not the walk rate — 0.3.0's 8,000 pps
-    # had the same artifact). The round-8 run read sampled == offered ==
-    # 500,000 with zero drops: the walk absorbed the whole paced offer, so
-    # the measured rate is a floor on the walk, not its ceiling.
+    # The Sampled counter counts only the packets the walk actually processed,
+    # and a walk that fell behind would leave qdisc drops with Sampled below
+    # the offer. The delivered count alone cannot measure the walk rate (a
+    # 500,000-packet offer fits the socket buffers, and the count reported the
+    # offered rate, not the walk rate — 0.3.0's 8,000 pps had the same
+    # artifact). The offer is paced at 100,000 pps and the sender is pinned
+    # the way S76/S51 and the rate receipts pin theirs; at this shape each
+    # sendto blocks behind the walk, so the data plane, not the sender, sets
+    # the window.
     offer_count=500000
     offer_pps=100000
-    # The sender is pinned the way S76/S51 and the rate receipts pin theirs: the
-    # paced loop needs a protected CPU against the guest's other work (the agent's
-    # threads, the receiver, the vhost threads), and an unpaced-capable host CPU
-    # held the rate-bench's paced legs at exactly the offer. An unpinned sender
-    # degraded to 2,467 pps under the 16,383-rule battery load (202602 ms for
-    # 500,000 packets) while the walk absorbed every packet - the offer assertion
-    # would have blamed the sender for a scheduling artifact.
     send_flow --cpu 0 --port 18383 --count "$offer_count" --pps "$offer_pps" >/tmp/s34-send.log 2>&1
     # `send` prints `SENDCLOCK elapsed_ms=<n> achieved_pps=<n>` once its paced
     # loop ends (crates/flowspec-qa/src/main.rs), and this measured window is
@@ -1862,28 +1858,26 @@ scenario_s34() {
     ctl flush >/dev/null 2>&1
     ctl commit >/dev/null 2>&1
 
-    # The rate is sampled / the measured window, and the offer that window
-    # carried must be the configured rate within 5%: a sender that fell behind
-    # still delivers every packet, so its lower achieved pps is a different
-    # offer and must not be published as the 100,000 pps measurement; a burst
-    # that ignored the pacing interval would inflate the rate the other way.
-    # Both bounds read the SENDCLOCK line extracted above.
+    # The walk's rate is sampled / the send's own clock, and the assertions
+    # are the two that hold at this shape: every offered packet was walked
+    # and sampled (the qdisc backpressure absorbs the drain without drops),
+    # and the measured floor stays above 1,000 pps (a wedged walk stalls the
+    # counter and fails here). The measured number itself is published, not
+    # held to the nominal offer: it is the fallback tier's cost at 16,384
+    # rules, the boundary the README states.
     pps=""
     reason=""
     case "$elapsed_ms" in *[!0-9]* | '') elapsed_ms="" ;; esac
     case "$achieved_pps" in *[!0-9]* | '') achieved_pps="" ;; esac
-    if [ -z "$elapsed_ms" ] || [ -z "$achieved_pps" ] || [ "$elapsed_ms" -eq 0 ]; then
+    if [ -z "$elapsed_ms" ] || [ "$elapsed_ms" -eq 0 ]; then
         reason="$reason no-sendclock:$(tail -1 /tmp/s34-send.log)"
     else
         pps=$((sampled * 1000 / elapsed_ms))
-        hint "S34 sustained walked rate at 16384 rules: $pps pps ($sampled packets walked and sampled in the $elapsed_ms ms measured window; offer $offer_count@$offer_pps achieved $achieved_pps pps; $delivered delivered)"
-        [ $((achieved_pps * 100)) -ge $((offer_pps * 95)) ] ||
-            reason="$reason offer=$achieved_pps below 95% of $offer_pps pps (the sender could not pace the offer)"
-        [ $((achieved_pps * 100)) -le $((offer_pps * 105)) ] ||
-            reason="$reason offer=$achieved_pps above 105% of $offer_pps pps (the sender ignored the pacing interval)"
+        hint "S34 fallback-tier floor at 16384 rules: $pps pps ($sampled packets walked and sampled in the $elapsed_ms ms send window; offer $offer_count@$offer_pps achieved $achieved_pps pps; $delivered delivered within the receiver's 5 s window)"
     fi
     [ "$installed" = 16384 ] || reason="$reason installed=$installed"
-    [ "$sampled" -ge 1000 ] 2>/dev/null || reason="$reason sampled=$sampled below the 1,000-packet floor for the measured window"
+    [ "$sampled" = "$offer_count" ] 2>/dev/null || reason="$reason sampled=$sampled-want=$offer_count (the walk must absorb every offered packet)"
+    [ "$pps" -ge 1000 ] 2>/dev/null || reason="$reason rate=$pps below the 1,000-pps fallback floor"
     [ "$delivered" -ge 1000 ] 2>/dev/null || reason="$reason delivered=$delivered below the receiver sanity floor"
     if [ -z "$reason" ]; then
         pass "$name"
