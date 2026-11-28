@@ -9,12 +9,13 @@ use anyhow::{anyhow, bail, Context, Result};
 use clap::Parser;
 use flowspec_qa::{
     build_encap_ipv4_udp_frame, build_ipv4_icmp_packet, build_ipv4_tcp_packet,
-    build_ipv4_udp_fragments, build_ipv4_udp_packet, build_ipv6_tail_fragment,
-    build_ipv6_udp_fragments, build_ipv6_udp_packet, build_ipv6_udp_packet_chain,
-    build_ipv6_udp_packet_ext, icmp_type_after_ipv4, packet_interval, reached_expect, tos_text,
-    verdict, Cli, Command, ForgeSendArgs, FragMode, FragSendArgs, IcmpRecvArgs, IcmpSendArgs,
-    Raw6SendArgs, RawSendArgs, RecvArgs, SendArgs, TcpSendArgs, FRAG6_ID_BASE, FRAG_ID_BASE,
-    RAW_NOP_OPTIONS, RAW_SOURCE_PORT,
+    build_ipv4_udp_fragments, build_ipv4_udp_packet, build_ipv6_icmp_packet,
+    build_ipv6_tail_fragment, build_ipv6_tcp_packet, build_ipv6_udp_fragments,
+    build_ipv6_udp_packet, build_ipv6_udp_packet_chain, build_ipv6_udp_packet_ext,
+    icmp_type_after_ipv4, icmp_type_after_ipv6, packet_interval, reached_expect, tos_text, verdict,
+    Cli, Command, ForgeSendArgs, FragMode, FragSendArgs, IcmpRecvArgs, IcmpSendArgs, Raw6SendArgs,
+    RawSendArgs, RecvArgs, SendArgs, TcpSendArgs, FRAG6_ID_BASE, FRAG_ID_BASE, RAW_NOP_OPTIONS,
+    RAW_SOURCE_PORT,
 };
 
 use crate::udp::{Datagram, IcmpReceiver, L2Socket, RawSocket, Receiver};
@@ -95,10 +96,14 @@ fn raw_send(args: &RawSendArgs) -> Result<()> {
 }
 
 fn icmp_send(args: &IcmpSendArgs) -> Result<()> {
-    let (src, dst) = match (args.bind, args.dst) {
-        (IpAddr::V4(src), IpAddr::V4(dst)) => (src, dst),
-        _ => bail!("icmp-send requires IPv4 source and destination addresses"),
-    };
+    match (args.bind, args.dst) {
+        (IpAddr::V4(src), IpAddr::V4(dst)) => icmp4_send(src, dst, args),
+        (IpAddr::V6(src), IpAddr::V6(dst)) => icmp6_send(src, dst, args),
+        _ => bail!("icmp-send requires a source and a destination of the same family"),
+    }
+}
+
+fn icmp4_send(src: std::net::Ipv4Addr, dst: std::net::Ipv4Addr, args: &IcmpSendArgs) -> Result<()> {
     let interval = packet_interval(args.pps).map_err(|err| anyhow!(err))?;
     let payload = vec![PAYLOAD_BYTE; 16];
     let packet = build_ipv4_icmp_packet(src, dst, args.r#type, args.code, &payload)
@@ -116,17 +121,39 @@ fn icmp_send(args: &IcmpSendArgs) -> Result<()> {
     Ok(())
 }
 
+fn icmp6_send(src: std::net::Ipv6Addr, dst: std::net::Ipv6Addr, args: &IcmpSendArgs) -> Result<()> {
+    let interval = packet_interval(args.pps).map_err(|err| anyhow!(err))?;
+    let payload = vec![PAYLOAD_BYTE; 16];
+    let packet = build_ipv6_icmp_packet(src, dst, args.r#type, args.code, &payload)
+        .map_err(|err| anyhow!(err))?;
+    let socket = RawSocket::ipv6_hdrincl()?;
+    paced(args.count, interval, |index| {
+        socket
+            .send_to6(&packet, dst)
+            .with_context(|| format!("sending ICMPv6 datagram {index} to {dst}"))
+    })?;
+    println!(
+        "ICMPSEND6 count={} dst={dst} type=0x{:02x} code=0x{:02x}",
+        args.count, args.r#type, args.code
+    );
+    Ok(())
+}
+
 fn icmp_recv(args: &IcmpRecvArgs) -> Result<()> {
     let timeout = Duration::try_from_secs_f64(args.timeout)
         .with_context(|| format!("--timeout {} is not a usable duration", args.timeout))?;
     if timeout.is_zero() {
         bail!("--timeout must be greater than zero");
     }
-    let bind = match args.bind {
-        IpAddr::V4(bind) => bind,
-        _ => bail!("icmp-recv requires an IPv4 address to bind"),
+    let bind = args.bind;
+    // The switch decides which raw socket to open; the family also decides how
+    // an arriving datagram is attributed, because only the IPv4 socket hands
+    // the IP header up in front of the ICMP header.
+    let ipv6 = bind.is_ipv6();
+    let receiver = match bind {
+        IpAddr::V4(bind) => IcmpReceiver::bind(bind, timeout)?,
+        IpAddr::V6(bind) => IcmpReceiver::bind6(bind, timeout)?,
     };
-    let receiver = IcmpReceiver::bind(bind, timeout)?;
     let mut buffer = vec![0u8; MAX_DATAGRAM];
     let mut count = 0u64;
     let mut first_type: Option<u8> = None;
@@ -134,10 +161,22 @@ fn icmp_recv(args: &IcmpRecvArgs) -> Result<()> {
         match receiver.recv(&mut buffer)? {
             None => break,
             Some(received) => {
-                if let Some(icmp_type) = icmp_type_after_ipv4(&buffer[..received]) {
-                    count += 1;
-                    if first_type.is_none() {
-                        first_type = Some(icmp_type);
+                let datagram = &buffer[..received];
+                let icmp_type = if ipv6 {
+                    icmp_type_after_ipv6(datagram)
+                } else {
+                    icmp_type_after_ipv4(datagram)
+                };
+                if let Some(icmp_type) = icmp_type {
+                    // A type filter keeps the count to the flow under test: the
+                    // stack also passes up every other ICMP type it is handed
+                    // (an ICMPv6 host receives neighbour discovery), and a
+                    // zero-expectation leg must not read those as a leak.
+                    if args.r#type.is_none_or(|want| want == icmp_type) {
+                        count += 1;
+                        if first_type.is_none() {
+                            first_type = Some(icmp_type);
+                        }
                     }
                 }
                 if reached_expect(count, Some(args.expect)) {
@@ -157,10 +196,14 @@ fn icmp_recv(args: &IcmpRecvArgs) -> Result<()> {
 }
 
 fn tcp_send(args: &TcpSendArgs) -> Result<()> {
-    let (src, dst) = match (args.bind, args.dst) {
-        (IpAddr::V4(src), IpAddr::V4(dst)) => (src, dst),
-        _ => bail!("tcp-send requires IPv4 source and destination addresses"),
-    };
+    match (args.bind, args.dst) {
+        (IpAddr::V4(src), IpAddr::V4(dst)) => tcp4_send(src, dst, args),
+        (IpAddr::V6(src), IpAddr::V6(dst)) => tcp6_send(src, dst, args),
+        _ => bail!("tcp-send requires a source and a destination of the same family"),
+    }
+}
+
+fn tcp4_send(src: std::net::Ipv4Addr, dst: std::net::Ipv4Addr, args: &TcpSendArgs) -> Result<()> {
     let interval = packet_interval(args.pps).map_err(|err| anyhow!(err))?;
     let payload = vec![PAYLOAD_BYTE; 16];
     let packet = build_ipv4_tcp_packet(src, dst, RAW_SOURCE_PORT, args.port, args.flags, &payload)
@@ -173,6 +216,24 @@ fn tcp_send(args: &TcpSendArgs) -> Result<()> {
     })?;
     println!(
         "TCPSEND count={} dst={dst} sport={} dport={} flags=0x{:02x}",
+        args.count, RAW_SOURCE_PORT, args.port, args.flags
+    );
+    Ok(())
+}
+
+fn tcp6_send(src: std::net::Ipv6Addr, dst: std::net::Ipv6Addr, args: &TcpSendArgs) -> Result<()> {
+    let interval = packet_interval(args.pps).map_err(|err| anyhow!(err))?;
+    let payload = vec![PAYLOAD_BYTE; 16];
+    let packet = build_ipv6_tcp_packet(src, dst, RAW_SOURCE_PORT, args.port, args.flags, &payload)
+        .map_err(|err| anyhow!(err))?;
+    let socket = RawSocket::ipv6_hdrincl()?;
+    paced(args.count, interval, |index| {
+        socket
+            .send_to6(&packet, dst)
+            .with_context(|| format!("sending TCPv6 datagram {index} to {dst}"))
+    })?;
+    println!(
+        "TCPSEND6 count={} dst={dst} sport={} dport={} flags=0x{:02x}",
         args.count, RAW_SOURCE_PORT, args.port, args.flags
     );
     Ok(())

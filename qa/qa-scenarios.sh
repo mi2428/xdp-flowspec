@@ -17,6 +17,13 @@ icmp_send() { "$QA" icmp-send --dst "$B_IP" --bind "$A_IP" "$@"; }
 # requests sent at $B_IP come back to $A_IP on fs-a
 icmp_recv_local() { "$QA" icmp-recv "$@"; }
 tcp_send() { "$QA" tcp-send --dst "$B_IP" --bind "$A_IP" "$@"; }
+# IPv6 twins of the two above: the same subcommands over IPv6 forge an ICMPv6
+# or TCPv6 datagram (checksum over the IPv6 pseudo-header). The guest's ICMPv6
+# echo replies come back to $A_IP6 on fs-a in the root namespace, so the
+# matching receiver binds there.
+icmp6_send() { "$QA" icmp-send --dst "$B_IP6" --bind "$A_IP6" "$@"; }
+icmp6_recv_local() { "$QA" icmp-recv --bind "$A_IP6" "$@"; }
+tcp6_send() { "$QA" tcp-send --dst "$B_IP6" --bind "$A_IP6" "$@"; }
 frag_send() { "$QA" frag-send --dst "$B_IP" --bind "$A_IP" "$@"; }
 # IPv6 fragment pairs, and with --mode tail the lone non-first fragment: the
 # shapes the type-3 attribution direction is decided on (0.7.0 dp F1).
@@ -6190,6 +6197,239 @@ scenario_s76() {
         [ "$((pps_b * 100))" -ge "$((pps_a * 80 * cpus))" ] ||
             reason="$reason aggregate-pps=$pps_b-vs-single-pps=$pps_a-below-0.8xN(cpus=$cpus)"
     fi
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s77() {
+    name="S77 v6-component-twins"
+    # RFC 8956 §3 keeps the RFC 8955 component numbers over IPv6 but moves the
+    # bytes they read, and S17/S20/S21 only drive the IPv4 half of the matrix
+    # (F080-44). Each leg here is the IPv6 twin: the ICMP group must be gated on
+    # next header 58 and read at the ICMPv6 header (type 128 = echo request,
+    # 129 = reply), the packet-length component must compare 40 + Payload
+    # Length, and the dscp component must read the traffic-class DS bits.
+    #
+    # The ICMP legs run on the ICMPv6 sender flowspec-qa forges: its checksum
+    # covers the IPv6 pseudo-header (RFC 4443 §2.3), so the guest's kernel
+    # accepts the request and answers with an echo reply only when that
+    # checksum is right. The reply is both the precondition (the forged packet
+    # is real traffic, not a frame the guest dropped before any rule decided)
+    # and the delivery signal of the drop legs, which count replies of type 129
+    # only: the stack hands an ICMPv6 raw socket every type it receives,
+    # neighbour discovery included.
+    port_len=7581
+    port_dscp=7582
+    n=20
+    offered=50
+
+    # Resolve the sender's address in the guest before any count is taken: the
+    # reply's path back to $A_IP6 spends the first echo on NS/NA, and a short
+    # baseline would otherwise read as the data plane's fault.
+    icmp6_recv_local --type 129 --timeout 3 >/tmp/s77-warm-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    icmp6_send --type 128 --count 5 --pps 50 >/dev/null 2>&1
+    wait "$recv_pid"
+    neigh=$($IP netns exec "$NETNS" $IP -6 neigh show "$A_IP6" 2>/dev/null)
+    case "$neigh" in
+    *lladdr*) warmed=ok ;;
+    *) warmed=bad ;;
+    esac
+
+    # Precondition: the guest answers the forged request with an echo reply.
+    icmp6_recv_local --type 129 --timeout 4 --expect "$n" >/tmp/s77-base.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    icmp6_send --type 128 --count "$n" --pps 100 >/tmp/s77-base-send.log 2>&1
+    if wait "$recv_pid"; then base=ok; else base=bad; fi
+
+    # icmp-type (RFC 8956 §3, type 7 over ICMPv6): the echo requests drop and
+    # the guest never sees them, so no reply is generated.
+    id=$(add_rule6 '[{"type":"dst-prefix","addr":"'"$B_IP6"'","prefix_len":128},{"type":"icmp-type","op":"eq","value":128}]' '[{"kind":"discard"}]') || id=""
+    if [ -z "$id" ]; then
+        fail "$name" "the agent rejected the v6 icmp-type rule"
+        return
+    fi
+    icmp6_recv_local --type 129 --timeout 4 --expect 0 >/tmp/s77-type.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    icmp6_send --type 128 --count "$n" --pps 100 >/tmp/s77-type-send.log 2>&1
+    if wait "$recv_pid"; then type_leak=ok; else type_leak=bad; fi
+    type_matched=$(rule_stat "$id" 2)
+    type_dropped=$(rule_stat "$id" 5)
+    ctl del "$id" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    # icmp-code (type 8 over ICMPv6): a rule naming code 7 must not hit code 0,
+    # and the echo replies must keep arriving under it - the same direction S17
+    # pins for ICMPv4.
+    id2=$(add_rule6 '[{"type":"dst-prefix","addr":"'"$B_IP6"'","prefix_len":128},{"type":"icmp-code","op":"eq","value":7}]' '[{"kind":"discard"}]') || id2=""
+    if [ -z "$id2" ]; then
+        fail "$name" "the agent rejected the v6 icmp-code rule"
+        return
+    fi
+    icmp6_recv_local --type 129 --timeout 4 --expect "$n" >/tmp/s77-code.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    icmp6_send --type 128 --code 0 --count "$n" --pps 100 >/dev/null 2>&1
+    if wait "$recv_pid"; then code_pass=ok; else code_pass=bad; fi
+    code_matched=$(rule_stat "$id2" 2)
+    ctl del "$id2" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    # packet-length (type 10): 40 + Payload Length, so a 1400-octet payload is
+    # a 1448-octet datagram and a 64-octet one is 112.
+    id3=$(add_rule6 '[{"type":"dst-prefix","addr":"'"$B_IP6"'","prefix_len":128},{"type":"packet-length","op":"gte","value":1000}]' '[{"kind":"discard"}]') || id3=""
+    if [ -z "$id3" ]; then
+        fail "$name" "the agent rejected the v6 packet-length rule"
+        return
+    fi
+    recv_in_netns --bind "$B_IP6" --port "$port_len" --timeout 3 --expect 0 >/tmp/s77-len-big.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    "$QA" send --dst "$B_IP6" --bind "$A_IP6" --port "$port_len" --count "$offered" --size 1400 --pps 100 >/dev/null 2>&1
+    if wait "$recv_pid"; then len_big=ok; else len_big=bad; fi
+    len_dropped=$(rule_stat "$id3" 5)
+    recv_in_netns --bind "$B_IP6" --port "$port_len" --timeout 3 --expect "$offered" >/tmp/s77-len-small.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    "$QA" send --dst "$B_IP6" --bind "$A_IP6" --port "$port_len" --count "$offered" --size 64 --pps 100 >/dev/null 2>&1
+    if wait "$recv_pid"; then len_small=ok; else len_small=bad; fi
+    ctl del "$id3" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    # dscp (type 11): the traffic-class DS field, the IPv6 twin of S21.
+    id4=$(add_rule6 '[{"type":"dst-prefix","addr":"'"$B_IP6"'","prefix_len":128},{"type":"dscp","op":"eq","value":46}]' '[{"kind":"discard"}]') || id4=""
+    if [ -z "$id4" ]; then
+        fail "$name" "the agent rejected the v6 dscp rule"
+        return
+    fi
+    recv_in_netns --bind "$B_IP6" --port "$port_dscp" --timeout 3 --expect 0 >/tmp/s77-ef.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    "$QA" send --dst "$B_IP6" --bind "$A_IP6" --port "$port_dscp" --count "$offered" --tos 0xb8 --pps 100 >/dev/null 2>&1
+    if wait "$recv_pid"; then ef=ok; else ef=bad; fi
+    dscp_dropped=$(rule_stat "$id4" 5)
+    recv_in_netns --bind "$B_IP6" --port "$port_dscp" --timeout 3 --expect "$offered" >/tmp/s77-def.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    "$QA" send --dst "$B_IP6" --bind "$A_IP6" --port "$port_dscp" --count "$offered" --pps 100 >/dev/null 2>&1
+    if wait "$recv_pid"; then def=ok; else def=bad; fi
+    ctl del "$id4" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    hint "S77 warmed=$warmed baseline=$base icmp-type matched=${type_matched:-0} dropped=${type_dropped:-0} icmp-code matched=${code_matched:-0} length-dropped=${len_dropped:-0} dscp-dropped=${dscp_dropped:-0}"
+
+    reason=""
+    [ "$warmed" = ok ] || reason="$reason sender-unresolved-in-the-guest:[$neigh]"
+    [ "$base" = ok ] || reason="$reason icmpv6-echo-replies-lost:$(last_icmprecv /tmp/s77-base.log) $(tail -1 /tmp/s77-base-send.log 2>/dev/null)"
+    [ "$type_leak" = ok ] || reason="$reason echo-request-leaked:$(last_icmprecv /tmp/s77-type.log)"
+    [ "$type_matched" = "$n" ] || reason="$reason icmp-type-matched=${type_matched:-0}-want=$n (the ICMP group is not gated on ICMPv6 here)"
+    [ "$type_dropped" = "$n" ] || reason="$reason icmp-type-dropped=${type_dropped:-0}-want=$n"
+    [ "$code_pass" = ok ] || reason="$reason code7-rule-hit-code0:$(last_icmprecv /tmp/s77-code.log)"
+    [ "${code_matched:-0}" = 0 ] || reason="$reason icmp-code-matched=$code_matched-want=0"
+    [ "$len_big" = ok ] || reason="$reason big-v6-datagram-leaked:$(last_recv /tmp/s77-len-big.log)"
+    [ "$len_dropped" = "$offered" ] || reason="$reason packet-length-dropped=${len_dropped:-0}-want=$offered (the component must compare 40 + Payload Length)"
+    [ "$len_small" = ok ] || reason="$reason small-v6-datagram-hit:$(last_recv /tmp/s77-len-small.log)"
+    [ "$ef" = ok ] || reason="$reason ef-v6-leaked:$(last_recv /tmp/s77-ef.log)"
+    [ "$dscp_dropped" = "$offered" ] || reason="$reason dscp-dropped=${dscp_dropped:-0}-want=$offered (the component must read the IPv6 traffic class)"
+    [ "$def" = ok ] || reason="$reason default-tc-v6-hit:$(last_recv /tmp/s77-def.log)"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s78() {
+    name="S78 v6-tcp-flags"
+    # RFC 8956 §3 keeps the type-9 TCP-flags component for IPv6 segments: the
+    # flags byte sits at the same offset behind next header 6. S18 pins the
+    # component for IPv4 only, because the QA tool had no TCPv6 sender; this
+    # twin forges the segment (checksum over the IPv6 pseudo-header, RFC 8200
+    # §8.1) and asserts the component three ways.
+    port=7580
+    n=20
+    half=10
+
+    # Leg 1 - the forged segment is valid traffic, not just internally
+    # consistent. A SYN to a closed port makes the guest answer RST|ACK, and
+    # that reply exists only when the guest's kernel accepted the segment: it
+    # validates the TCP checksum before the stack sees the SYN. The sample-only
+    # pair (outbound SYN, inbound RST) therefore proves the wire format - next
+    # header 6, the destination port, the flags offset and the checksum - before
+    # any drop leg reads a counter. Deltas, because the first SYN spends its
+    # reply on neighbour discovery.
+    syn_match='[{"type":"dst-prefix","addr":"'"$B_IP6"'","prefix_len":128},{"type":"ip-protocol","op":"eq","value":6},{"type":"dst-port","op":"eq","value":'"$port"'},{"type":"tcp-flags","op":"match","mask":2}]'
+    rst_match='[{"type":"dst-prefix","addr":"'"$A_IP6"'","prefix_len":128},{"type":"ip-protocol","op":"eq","value":6},{"type":"src-port","op":"eq","value":'"$port"'},{"type":"tcp-flags","op":"match","mask":4}]'
+    id_syn=$(add_rule6 "$syn_match" '[{"kind":"traffic-action","sample":true}]') || id_syn=""
+    id_rst=$(add_rule6 "$rst_match" '[{"kind":"traffic-action","sample":true}]') || id_rst=""
+    if [ -z "$id_syn" ] || [ -z "$id_rst" ]; then
+        ctl flush >/dev/null 2>&1
+        ctl commit >/dev/null 2>&1
+        fail "$name" "the agent rejected the TCPv6 precondition rules (syn=${id_syn:-none} rst=${id_rst:-none})"
+        return
+    fi
+    tcp6_send --port "$port" --flags 0x02 --count 5 --pps 100 >/dev/null 2>&1
+    sleep 1
+    syn0=$(rule_stat "$id_syn" 4)
+    rst0=$(rule_stat "$id_rst" 4)
+    tcp6_send --port "$port" --flags 0x02 --count "$n" --pps 100 >/tmp/s78-syn-send.log 2>&1
+    sleep 1
+    syn1=$(rule_stat "$id_syn" 4)
+    rst1=$(rule_stat "$id_rst" 4)
+    syn_delta=$(( ${syn1:-0} - ${syn0:-0} ))
+    rst_delta=$(( ${rst1:-0} - ${rst0:-0} ))
+    ctl del "$id_syn" >/dev/null 2>&1
+    ctl del "$id_rst" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    # Leg 2 - the matching mask drops, and the SAME rule samples first, so a
+    # flags component that stopped matching cannot hide behind a zero Dropped.
+    id_a=$(add_rule6 '[{"type":"dst-prefix","addr":"'"$B_IP6"'","prefix_len":128},{"type":"tcp-flags","op":"match","mask":2}]' '[{"kind":"traffic-action","sample":true},{"kind":"discard"}]') || id_a=""
+    if [ -z "$id_a" ]; then
+        fail "$name" "the agent rejected the v6 tcp-flags SYN rule"
+        return
+    fi
+    tcp6_send --port "$port" --flags 0x02 --count "$n" --pps 100 >/tmp/s78-syn.log 2>&1
+    a_matched=$(rule_stat "$id_a" 2)
+    a_sampled=$(rule_stat "$id_a" 4)
+    a_dropped=$(rule_stat "$id_a" 5)
+    ctl del "$id_a" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    # Leg 3 - RFC 8955 §4.2.1.2 over IPv6: an all-of mask of SYN|ACK (18) must
+    # match neither the SYN packets nor the ACK packets; the guest's RST|ACK
+    # replies (which S18 reads for IPv4) are ingress here and the dst-prefix
+    # pins the outbound half.
+    id_b=$(add_rule6 '[{"type":"dst-prefix","addr":"'"$B_IP6"'","prefix_len":128},{"type":"tcp-flags","op":"match","mask":18}]' '[{"kind":"discard"}]') || id_b=""
+    if [ -z "$id_b" ]; then
+        fail "$name" "the agent rejected the v6 SYN|ACK mask rule"
+        return
+    fi
+    tcp6_send --port "$port" --flags 0x02 --count "$half" --pps 100 >/dev/null 2>&1
+    tcp6_send --port "$port" --flags 0x10 --count "$half" --pps 100 >/dev/null 2>&1
+    b_matched=$(rule_stat "$id_b" 2)
+    b_dropped=$(rule_stat "$id_b" 5)
+    ctl del "$id_b" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    hint "S78 syn-sample-delta=$syn_delta rst-sample-delta=$rst_delta mask2 matched=${a_matched:-0} sampled=${a_sampled:-0} dropped=${a_dropped:-0} mask18 matched=${b_matched:-0} dropped=${b_dropped:-0}"
+
+    reason=""
+    [ "$syn_delta" = "$n" ] || reason="$reason syn-samples=$syn_delta-want=$n (the forged segment is not attributed as TCPv6 on port $port: $(tail -1 /tmp/s78-syn-send.log 2>/dev/null))"
+    if [ "$rst_delta" -lt 1 ] || [ "$rst_delta" -gt "$n" ]; then
+        reason="$reason guest-rst-samples=$rst_delta-want-in[1,$n] (the guest never accepted the forged TCPv6 segment: its checksum must cover the IPv6 pseudo-header)"
+    fi
+    [ "${a_matched:-0}" = "$n" ] || reason="$reason mask2-matched=${a_matched:-0}-want=$n"
+    [ "${a_sampled:-0}" = "$n" ] || reason="$reason mask2-sampled=${a_sampled:-0}-want=$n (the SYN never reached the walk)"
+    [ "${a_dropped:-0}" = "$n" ] || reason="$reason mask2-dropped=${a_dropped:-0}-want=$n"
+    [ "${b_matched:-0}" = 0 ] || reason="$reason mask18-matched=$b_matched-want=0"
+    [ "${b_dropped:-0}" = 0 ] || reason="$reason mask18-dropped=$b_dropped-want=0"
     if [ -z "$reason" ]; then
         pass "$name"
     else
