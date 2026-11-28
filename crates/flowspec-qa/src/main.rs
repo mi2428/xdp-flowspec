@@ -405,6 +405,18 @@ fn pin_to_cpu(cpu: usize) -> Result<()> {
     Ok(())
 }
 
+/// The measured window of a paced send: the wall time its loop ran and the
+/// rate that window actually delivered. The `send` command prints this as its
+/// `SENDCLOCK` line so a scenario divides its counter by the elapsed time it
+/// measured instead of the nominal count/pps; a sub-millisecond send reports
+/// one millisecond rather than dividing by zero.
+fn send_clock(count: u64, elapsed: Duration) -> (u64, u64) {
+    let elapsed_ms = u64::try_from(elapsed.as_millis())
+        .unwrap_or(u64::MAX)
+        .max(1);
+    (elapsed_ms, count.saturating_mul(1000) / elapsed_ms)
+}
+
 fn send(args: &SendArgs) -> Result<()> {
     if args.size == 0 {
         bail!("--size must be at least 1");
@@ -432,10 +444,15 @@ fn send(args: &SendArgs) -> Result<()> {
             .send_to(&payload, destination)
             .with_context(|| format!("sending datagram {index} to {destination}"))?;
     }
+    let (elapsed_ms, achieved_pps) = send_clock(args.count, start.elapsed());
     println!(
         "SEND count={} dst={destination} size={} pps={}",
         args.count, args.size, args.pps
     );
+    // The window the paced loop actually ran is the receipt's divisor: the
+    // configured pps is only the target, and a sender that fell behind still
+    // delivers every datagram and would otherwise inflate the measured rate.
+    println!("SENDCLOCK elapsed_ms={elapsed_ms} achieved_pps={achieved_pps}");
     Ok(())
 }
 
@@ -496,5 +513,37 @@ mod pin_tests {
         // CPU_SETSIZE is 1024 in glibc and the musl the guest uses; a CPU
         // index at the bound must be refused, not silently mis-masked.
         assert!(pin_to_cpu(usize::MAX).is_err());
+    }
+}
+
+#[cfg(test)]
+mod send_clock_tests {
+    use super::send_clock;
+    use std::time::Duration;
+
+    #[test]
+    fn the_rate_divides_the_count_by_the_measured_window() {
+        // The nominal 500,000 at 100,000 pps is 5 s; the measured window is
+        // what the scenario divides by, so it must reproduce the rate here.
+        assert_eq!(
+            send_clock(500_000, Duration::from_millis(5_000)),
+            (5_000, 100_000)
+        );
+    }
+
+    #[test]
+    fn a_sender_that_fell_behind_reports_the_rate_it_offered() {
+        // A run that needs 10 s still delivers all 500,000 datagrams; the
+        // receipt must say 50,000 pps, not the configured 100,000, or the
+        // published walk rate would be inflated by 10 s / 5 s.
+        assert_eq!(
+            send_clock(500_000, Duration::from_millis(10_000)),
+            (10_000, 50_000)
+        );
+    }
+
+    #[test]
+    fn a_sub_millisecond_window_does_not_divide_by_zero() {
+        assert_eq!(send_clock(1, Duration::ZERO), (1, 1_000));
     }
 }

@@ -1790,10 +1790,15 @@ scenario_s34() {
     # 16-tier walk over all 16,384 slots. The rate source is the sample
     # rule's Sampled counter — the sample rule sits in the last slot, so
     # every counted packet completed the full 16-tier walk — and the
-    # sustained rate the README cites is that counter divided by the fixed
-    # 5 s window, not a derivation. The floor is
-    # deliberately loose (the walk spans 16 tiers — 16x the 0.3.0 walk — and
-    # TCG fallback must still pass).
+    # sustained rate the README cites is that counter divided by the window
+    # the sender actually paced over, not by the nominal count/pps: send()
+    # prints `SENDCLOCK elapsed_ms=<n> achieved_pps=<n>` from the clock of its
+    # paced loop (crates/flowspec-qa/src/main.rs), and this scenario divides by
+    # that elapsed_ms and asserts the offered rate it reports (F080-20), so a
+    # run that fell behind (TCG, a vCPU stall) can no longer inflate the number
+    # by real-duration/5. The absorbed-packet floor stays deliberately loose
+    # (the walk spans 16 tiers — 16x the 0.3.0 walk); the offer assertion, not
+    # the floor, is what tells a paced KVM run from one that could not keep up.
     i=0
     while [ "$i" -lt 16383 ]; do
         port=$((2000 + i))
@@ -1832,7 +1837,16 @@ scenario_s34() {
     # had the same artifact). The round-8 run read sampled == offered ==
     # 500,000 with zero drops: the walk absorbed the whole paced offer, so
     # the measured rate is a floor on the walk, not its ceiling.
-    send_flow --port 18383 --count 500000 --pps 100000 >/tmp/s34-send.log 2>&1
+    offer_count=500000
+    offer_pps=100000
+    send_flow --port 18383 --count "$offer_count" --pps "$offer_pps" >/tmp/s34-send.log 2>&1
+    # `send` prints `SENDCLOCK elapsed_ms=<n> achieved_pps=<n>` once its paced
+    # loop ends (crates/flowspec-qa/src/main.rs), and this measured window is
+    # the divisor below; the extraction keeps last_recv's sed shape so the whole
+    # measurement is one block (F080-20).
+    sendclock=$(sed -n 's/^SENDCLOCK elapsed_ms=\([0-9][0-9]*\) achieved_pps=\([0-9][0-9]*\)$/\1 \2/p' /tmp/s34-send.log | tail -1)
+    elapsed_ms=${sendclock%% *}
+    achieved_pps=${sendclock##* }
     # The expectation deliberately exceeds what the walk sustains, so the
     # receiver runs its full window and reports the delivered count at exit.
     wait "$recv_pid" 2>/dev/null || true
@@ -1841,11 +1855,28 @@ scenario_s34() {
     ctl flush >/dev/null 2>&1
     ctl commit >/dev/null 2>&1
 
-    pps=$((sampled / 5))
-    hint "S34 sustained walked rate at 16384 rules: $pps pps ($sampled packets walked and sampled in 5 s; $delivered delivered)"
+    # The rate is sampled / the measured window, and the offer that window
+    # carried must be the configured rate within 5%: a sender that fell behind
+    # still delivers every packet, so its lower achieved pps is a different
+    # offer and must not be published as the 100,000 pps measurement; a burst
+    # that ignored the pacing interval would inflate the rate the other way.
+    # Both bounds read the SENDCLOCK line extracted above.
+    pps=""
     reason=""
+    case "$elapsed_ms" in *[!0-9]* | '') elapsed_ms="" ;; esac
+    case "$achieved_pps" in *[!0-9]* | '') achieved_pps="" ;; esac
+    if [ -z "$elapsed_ms" ] || [ -z "$achieved_pps" ] || [ "$elapsed_ms" -eq 0 ]; then
+        reason="$reason no-sendclock:$(tail -1 /tmp/s34-send.log)"
+    else
+        pps=$((sampled * 1000 / elapsed_ms))
+        hint "S34 sustained walked rate at 16384 rules: $pps pps ($sampled packets walked and sampled in the $elapsed_ms ms measured window; offer $offer_count@$offer_pps achieved $achieved_pps pps; $delivered delivered)"
+        [ $((achieved_pps * 100)) -ge $((offer_pps * 95)) ] ||
+            reason="$reason offer=$achieved_pps below 95% of $offer_pps pps (the sender could not pace the offer)"
+        [ $((achieved_pps * 100)) -le $((offer_pps * 105)) ] ||
+            reason="$reason offer=$achieved_pps above 105% of $offer_pps pps (the sender ignored the pacing interval)"
+    fi
     [ "$installed" = 16384 ] || reason="$reason installed=$installed"
-    [ "$sampled" -ge 1000 ] 2>/dev/null || reason="$reason sampled=$sampled below the 200 pps floor (1,000 walked packets in 5 s)"
+    [ "$sampled" -ge 1000 ] 2>/dev/null || reason="$reason sampled=$sampled below the 1,000-packet floor for the measured window"
     [ "$delivered" -ge 1000 ] 2>/dev/null || reason="$reason delivered=$delivered below the receiver sanity floor"
     if [ -z "$reason" ]; then
         pass "$name"

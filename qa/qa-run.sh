@@ -206,6 +206,26 @@ here=${0%/*}
 # shellcheck source=qa-scenarios.sh
 . "$here/qa-scenarios.sh"
 
+# The accelerator is part of the rate receipt: S34's pps is only comparable
+# within one (every release receipt is a KVM run), and this arm64 QEMU guest
+# carries the same linux,dummy-virt device tree under KVM and TCG. Host CPU
+# passthrough tells them apart: TCG refuses -cpu host ("Invalid CPU model:
+# host"), so the harness's -cpu host boot shows an arm,armv8 CPU node only
+# under KVM, and a dummy-virt guest whose CPU is a named model is logged as
+# qemu rather than guessed. /sys/hypervisor/type and the kvm module cover the
+# other shapes this driver may boot on.
+accel=unknown
+if [ -r /sys/hypervisor/type ]; then
+    accel=$(cat /sys/hypervisor/type)
+elif grep -q '^kvm ' /proc/modules 2>/dev/null; then
+    accel=kvm
+elif grep -q 'arm,armv8' /proc/device-tree/cpus/cpu@0/compatible 2>/dev/null; then
+    accel="kvm (arm64 -cpu host passthrough)"
+elif grep -q 'dummy-virt' /proc/device-tree/compatible 2>/dev/null; then
+    accel="qemu (non-passthrough CPU: TCG, or KVM with an explicit model)"
+fi
+hint "accelerator: $accel"
+
 if ! setup_topology; then
     fail "setup" "the veth pairs and the $NETNS/$NETNS2 namespaces did not come up"
     finish
