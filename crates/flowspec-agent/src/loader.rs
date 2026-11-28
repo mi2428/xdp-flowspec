@@ -38,7 +38,14 @@ pub(crate) struct Loaded {
 /// Load one VRF instance: its pinned maps, its tier wiring and its entry
 /// programs, all verified before anything is attached.
 pub(crate) fn load(pin_dir: &Path, vrf: &str) -> Result<Loaded> {
-    let reused = pins::detect_pinned_maps(pin_dir);
+    // The pre-flight runs before any pin is reopened: a pin set whose layout
+    // stamp is missing or differs from this build's is parked beside the pin
+    // directory under a versioned name, and the load continues as a fresh
+    // boot with an empty rule set. What the parked set enforced is gone by
+    // design; the BGP adapter republishes the policy at its next poll.
+    let reused = pins::pre_flight(pin_dir)?;
+    // A parked pin set moved the directory away under its versioned name:
+    // recreate it so the loader pins fresh maps into an empty one.
     pins::ensure_pin_dir(pin_dir)?;
     if reused.is_empty() {
         tracing::info!(
@@ -67,18 +74,25 @@ pub(crate) fn load(pin_dir: &Path, vrf: &str) -> Result<Loaded> {
     let loader = builder.verifier_log_level(log_level);
     // Per-map pin paths: aya reopens an existing pin (validating it against
     // the ELF's definition) or creates and pins a fresh map. A pin left by
-    // a build whose map layout differs fails the load with aya's
-    // IncompatiblePinnedMap; the operator removes the pins to start over. A
-    // non-map file at a pin path aborts with EEXIST just the same.
+    // a build whose map layout differs would fail the load with aya's
+    // IncompatiblePinnedMap; the layout stamp written beside the maps parks
+    // such a set before the loader gets here, so this only fires for a pin
+    // that the stamp vouched for but that does not open (a stray non-map
+    // file at a pin path aborts with EEXIST just the same).
     for (map, path) in pins::pin_paths(pin_dir) {
         loader.map_pin_path(map, path);
     }
-    let mut bpf = loader
-        .load(EBPF_ELF)
-        .with_context(|| format!(
-            "loading the embedded eBPF object; a pin under {} left by an older build must be removed before the agent can start",
+    let mut bpf = loader.load(EBPF_ELF).with_context(|| {
+        format!(
+            "loading the embedded eBPF object over the pins under {}",
             pin_dir.display()
-        ))?;
+        )
+    })?;
+    // Stamp the layout the pins now hold: the next start's pre-flight reads
+    // this instead of guessing what wrote the pins, and a future layout
+    // change parks cleanly.
+    pins::write_stamp(pin_dir)
+        .with_context(|| format!("writing the layout stamp under {}", pin_dir.display()))?;
     start_log_flusher(&mut bpf);
     // Every tier program is loaded and wired before the entry programs
     // attach: an empty TIERS slot would silently pass traffic past the rest
