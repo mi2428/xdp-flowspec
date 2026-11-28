@@ -702,31 +702,17 @@ async fn add_rule_rejects_the_same_components_with_a_different_action() {
     let mut store = store();
     store.add_rule(&prefix_rule("192.0.2.0", 24, 25)).unwrap();
 
-    // The staged working area accepts the second rule transiently (a
-    // replacement stages its withdrawal and its new policy a commit apart);
-    // the ambiguity must never publish, so the refusal is the commit's.
-    store
+    let err = store
         .add_rule(&redirect_rule("192.0.2.0", 24, 25, 5, 2))
-        .unwrap();
-    let err = store.commit().await.unwrap_err();
+        .unwrap_err();
     assert_eq!(err.code(), "conflicting_action");
-    assert!(err.to_string().contains("rules 1, 2"), "{err}");
-    assert_eq!(
-        store.staged.len(),
-        2,
-        "the staged set is left for the caller to resolve"
-    );
-
-    // resolving it: the conflicting rule is deleted, and the commit then
-    // publishes the survivor
-    store.del_rule(2).unwrap();
-    store.commit().await.unwrap();
-    assert_eq!(store.dump().0.len(), 1);
+    assert!(err.to_string().contains("rule 1"), "{err}");
+    assert_eq!(store.staged.len(), 1, "the refused rule is not staged");
 
     // the refusal consumed no rule id and left the match open to a rule that
     // differs in a component
     let other = store.add_rule(&prefix_rule("192.0.2.0", 24, 26)).unwrap();
-    assert_eq!(other, 3);
+    assert_eq!(other, 2);
     assert_eq!(store.staged.len(), 2);
 }
 
@@ -736,20 +722,12 @@ async fn add_rule_rejects_a_conflicting_action_against_a_published_rule() {
     store.add_rule(&prefix_rule("192.0.2.0", 24, 25)).unwrap();
     store.commit().await.unwrap();
 
-    store
+    let err = store
         .add_rule(&redirect_rule("192.0.2.0", 24, 25, 5, 2))
-        .unwrap();
-    let err = store.commit().await.unwrap_err();
+        .unwrap_err();
     assert_eq!(err.code(), "conflicting_action");
-    assert!(err.to_string().contains("rules 1, 2"), "{err}");
-    assert_eq!(
-        store.staged.len(),
-        2,
-        "the staged set is left for the caller to resolve"
-    );
-
-    // the published rule still enforces: the flip never happened
-    assert_eq!(store.dump().0.len(), 1);
+    assert!(err.to_string().contains("rule 1"), "{err}");
+    assert_eq!(store.staged.len(), 1, "the published rule stays staged");
 }
 
 #[tokio::test]
