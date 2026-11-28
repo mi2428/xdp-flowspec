@@ -293,7 +293,20 @@ stop_tracked_children() {
     gobgpd_pid=""
 }
 
+# A debug round can run a subset: SCENARIOS="S79 S81" (labels, case-blind, or
+# "all") runs only those; unset or "all" runs every scenario, so the battery
+# is unchanged. The direct s5c call below guards itself with the same check
+# because it must run inside S5's published state.
+SCENARIOS=${SCENARIOS:-all}
+want_scenario() {
+    case ",$(printf '%s' "$SCENARIOS" | tr 'A-Z' 'a-z')," in
+        *,all,*|*,"${1#scenario_}",*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 run_scenario() {
+    want_scenario "$1" || return 0
     reset_instances
     "$1"
     stop_tracked_children
@@ -306,7 +319,7 @@ run_scenario scenario_s4
 # S5c reads the sample counter of the rule S4 published, so it runs in the same
 # published state: the isolation reset at its entry would unpublish that rule
 # before it is read.
-scenario_s5c
+want_scenario scenario_s5c && scenario_s5c
 cleanup_s4_rules
 run_scenario scenario_s5
 run_scenario scenario_s5b

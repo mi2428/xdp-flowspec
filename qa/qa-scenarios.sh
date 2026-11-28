@@ -6622,8 +6622,16 @@ scenario_s79() {
     peer_mode=$(grep -c "xdp program attached .*iface=$S79_DST mode=Driver" "$S79_PEER_LOG")
     "$IP" -d link show dev "$S79_DST" 2>/dev/null | grep -q 'prog/xdp' && peer_attached=yes
     if [ "$peer_ready" != yes ] || [ "$peer_mode" -lt 1 ]; then
+        # Preserve the evidence before the cleanup destroys it: the whole peer
+        # log (a fresh agent's startup log is a handful of lines), the link's
+        # XDP state and the pin root as the agent left them.
+        peer_diag=$(cat "$S79_PEER_LOG" 2>/dev/null)
+        peer_link=$("$IP" -d link show dev "$S79_DST" 2>/dev/null | tail -3 | tr '\n' '|')
+        peer_pins=$(ls "$S79_PEER_PIN" 2>/dev/null | tr '\n' ' ')
         s79_cleanup
-        fail "$name" "the peer's pass-through program never attached in native mode (socket=$peer_ready attaches=$peer_mode): $(tail -2 "$S79_PEER_LOG")"
+        fail "$name" "the peer's pass-through program never attached in native mode (socket=$peer_ready attaches=$peer_mode) peer-log:
+$peer_diag
+link: $peer_link pins: $peer_pins"
         return
     fi
 
