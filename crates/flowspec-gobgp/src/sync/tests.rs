@@ -1956,3 +1956,49 @@ async fn an_unreadable_rd_keeps_the_startup_sweep_off() {
         "the unadvertised rule keeps enforcing and the readable path installs: {published:?}"
     );
 }
+
+// given: the startup sweep cannot withdraw an unadvertised VPN rule because
+//        the store refuses the del
+// when: later polls run
+// then: the withdrawal is retried at the top of each poll until it lands, and
+//       only a round without failures clears the sweep
+#[tokio::test]
+async fn a_failed_sweep_withdrawal_is_retried_until_it_lands() {
+    let agent = vpn_agent(0);
+    let stale = vpn_rule_of(&vpn_route(9, "198.51.100.0"));
+    agent.install_as_other_client("blue", &stale).await;
+    let mut reconciler = Reconciler::new(None);
+    let advertised = vpn_route(1, "192.168.100.0");
+    let del = del_vpn_rule(1, "blue", "as2:65000:9");
+
+    agent.fail_next_del();
+    poll_vpn(&mut reconciler, &agent, std::slice::from_ref(&advertised)).await;
+    assert_eq!(
+        agent.requests().await,
+        vec![del.clone(), committed_add_rule(vpn_rule_of(&advertised)),],
+        "the sweep attempts the withdrawal and the poll installs the advertised rule"
+    );
+    assert_eq!(
+        agent.published_in("blue").await.len(),
+        2,
+        "the refused del leaves the stale rule enforcing"
+    );
+
+    agent.fail_next_del();
+    poll_vpn(&mut reconciler, &agent, std::slice::from_ref(&advertised)).await;
+    assert_eq!(
+        agent.requests().await,
+        vec![del.clone()],
+        "the failed withdrawal is retried at the top of the next poll"
+    );
+
+    poll_vpn(&mut reconciler, &agent, std::slice::from_ref(&advertised)).await;
+    assert_eq!(agent.requests().await, vec![del], "the retry lands");
+    assert_eq!(agent.published_in("blue").await.len(), 1);
+
+    poll_vpn(&mut reconciler, &agent, std::slice::from_ref(&advertised)).await;
+    assert!(
+        agent.requests().await.is_empty(),
+        "a sweep that finished clean leaves later polls alone"
+    );
+}

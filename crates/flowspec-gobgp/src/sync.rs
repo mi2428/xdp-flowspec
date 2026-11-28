@@ -160,6 +160,10 @@ pub struct Reconciler {
     /// one is pending the replacement is not reported as landed, because both
     /// policies enforce.
     stale_removals: HashMap<String, Vec<StaleRemoval>>,
+    /// Withdrawals the startup sweep could not land, retried by the sweep's
+    /// re-run at the top of every poll until one round has none; non-empty
+    /// keeps `swept` unset.
+    pending_stale: Vec<StaleRemoval>,
     /// Where redirect actions are applied; None refuses redirect rules.
     redirect_ifindex: Option<u32>,
     /// Instances whose staged set a cycle left unpublished (a failed commit or
@@ -181,6 +185,7 @@ impl Reconciler {
             installed: HashMap::new(),
             unsatisfied: HashMap::new(),
             stale_removals: HashMap::new(),
+            pending_stale: Vec::new(),
             redirect_ifindex,
             pending_commits: BTreeSet::new(),
             orphaned_stages: BTreeSet::new(),
@@ -670,6 +675,13 @@ impl Reconciler {
     /// The first SAFI-134 poll of a process: withdraw the VPN rules the
     /// snapshot no longer advertises. See the module docs for the attribution
     /// rule.
+    ///
+    /// A withdrawal the store refuses is recorded in `pending_stale`, and the
+    /// sweep re-runs at the top of every later poll while that set is
+    /// non-empty, so each refused withdrawal is retried against a fresh dump
+    /// and snapshot. `swept` is set only by a round that had no failures: a
+    /// sweep that could not finish stays active instead of leaving the stale
+    /// rule enforced (F080-34).
     async fn startup_sweep(&mut self, agent: &AgentClient, paths: &[api::Path], family: Family) {
         let Some(advertised) = advertised_rds(paths) else {
             tracing::warn!(
@@ -689,6 +701,7 @@ impl Reconciler {
         };
         let family_name = convert::family_name(family);
         let mut swept = 0usize;
+        let mut pending_stale = Vec::new();
         for row in rows {
             if row.rule.safi != Some(SAFI_FLOW_SPEC_VPN)
                 || row.rule.family.as_deref() != Some(family_name)
@@ -712,21 +725,30 @@ impl Reconciler {
                             "withdrew a VPN rule the snapshot no longer advertises (startup sweep)"
                         );
                     }
-                    Err(err) => tracing::warn!(
-                        vrf = %row.vrf,
-                        rule_id = row.rule_id,
-                        rd,
-                        %err,
-                        "the startup sweep could not withdraw a stale VPN rule"
-                    ),
+                    Err(err) => {
+                        tracing::warn!(
+                            vrf = %row.vrf,
+                            rule_id = row.rule_id,
+                            rd,
+                            %err,
+                            "the startup sweep could not withdraw a stale VPN rule; the next poll retries"
+                        );
+                        pending_stale.push(StaleRemoval {
+                            vrf: row.vrf.clone(),
+                            rule_id: row.rule_id,
+                            rd: Some(rd.clone()),
+                        });
+                    }
                 }
             }
         }
+        self.pending_stale = pending_stale;
+        self.swept = self.pending_stale.is_empty();
         tracing::info!(
             withdrawn = swept,
+            pending = self.pending_stale.len(),
             "startup sweep finished: every SAFI-134 rule the snapshot does not advertise is gone"
         );
-        self.swept = true;
     }
 
     fn mark_unsatisfied(&mut self, identity: &str, reason: &str) {
