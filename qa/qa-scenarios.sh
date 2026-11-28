@@ -5051,6 +5051,11 @@ scenario_s70() {
     $IP link set fs-b netns "$NETNS" 2>/dev/null || recreated=bad
     $IP netns exec "$NETNS" "$IP" addr add "$B_IP/24" dev fs-b 2>/dev/null || recreated=bad
     $IP netns exec "$NETNS" "$IP" link set fs-b up 2>/dev/null || recreated=bad
+    # The pair the batch started with also carried the RFC 8956 scenario
+    # addresses; a recreation that restores only the /24s leaves every later
+    # IPv6 sender and receiver unable to bind.
+    $IP -6 addr add "$A_IP6/64" dev fs-a 2>/dev/null || recreated=bad
+    $IP netns exec "$NETNS" "$IP" -6 addr add "$B_IP6/64" dev fs-b 2>/dev/null || recreated=bad
 
     # The watchdog notices within one interval — whether it ticks on the gone
     # interface or on the reindexed one — publishes the detached verdict, and
@@ -5130,6 +5135,11 @@ scenario_s70() {
     send_flow --port 9993 --count 20 >/dev/null 2>&1
     if wait "$recv_pid"; then resumed=ok; else resumed=bad; fi
     drops_after=$(rule_stat "$rule" 5)
+
+    # The fresh pair also lost its neighbour cache: spend the IPv6 NS/NA
+    # exchange here so the RFC 8956 fragment scenarios after this one do not
+    # race discovery inside their timed receive windows.
+    "$QA" send --dst "$B_IP6" --bind "$A_IP6" --port 9998 --count 5 --pps 50 >/dev/null 2>&1
 
     reason=""
     [ "$recreated" = ok ] || reason="$reason the-veth-pair-did-not-come-back"
