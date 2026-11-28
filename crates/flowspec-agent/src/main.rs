@@ -17,11 +17,11 @@ mod vrf;
 mod test_support;
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use flowspec_common::vrf::VrfTable;
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::Mutex;
@@ -186,6 +186,11 @@ async fn main() -> Result<()> {
         "flowspec-agent running"
     );
 
+    // Hook liveness (T080-08 / F080-32): every interface is now policed by
+    // hooks bound to the ifindex it had at attach time. From here the
+    // watchdog owns the answer to "does up mean enforced".
+    let watchdog = spawn_hook_watch(&args, &plan)?;
+
     tokio::select! {
         outcome = &mut control => {
             outcome.context("the control server task failed")??;
@@ -193,6 +198,10 @@ async fn main() -> Result<()> {
         shutdown = shutdown_signal() => {
             shutdown?;
             tracing::info!("shutdown signal received");
+        }
+        outcome = hook_watch_outcome(watchdog) => {
+            outcome.context("the hook watchdog task failed")?;
+            bail!("the hook watchdog stopped without a detach verdict");
         }
     }
 
@@ -243,5 +252,249 @@ async fn remove_socket(socket: &std::path::Path) {
         Err(err) => {
             tracing::warn!(%err, socket = %socket.display(), "cannot remove the control socket");
         }
+    }
+}
+
+/// What one watchdog tick established for one configured interface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HookDecision {
+    /// The ifindex is still the one the hooks were attached to: up means
+    /// enforced.
+    Enforced,
+    /// The interface answers under a new ifindex: the kernel detached the
+    /// hooks with the old link (upstream dev.c drops a device's BPF links on
+    /// unregister), and the attach path must run again.
+    Reattach,
+    /// The interface is gone: nothing can attach, and the verdict is the
+    /// exit signal.
+    Gone,
+}
+
+fn decide_hook(attached: u32, current: Option<u32>) -> HookDecision {
+    match current {
+        Some(index) if index == attached => HookDecision::Enforced,
+        Some(_) => HookDecision::Reattach,
+        None => HookDecision::Gone,
+    }
+}
+
+/// One interface the watchdog watches, with the ifindex the startup attach
+/// bound its hooks to.
+struct HookTarget {
+    vrf: String,
+    iface: String,
+    attached: u32,
+}
+
+/// One row of the hook-state file flowspec-metrics serves as
+/// `flowspec_hooks_attached{vrf,iface}`.
+#[derive(serde::Serialize)]
+struct HookStateRow<'a> {
+    vrf: &'a str,
+    iface: &'a str,
+    attached: bool,
+}
+
+fn hook_state_rows<'a>(targets: &'a [HookTarget], attached: bool) -> Vec<HookStateRow<'a>> {
+    targets
+        .iter()
+        .map(|target| HookStateRow {
+            vrf: &target.vrf,
+            iface: &target.iface,
+            attached,
+        })
+        .collect()
+}
+
+fn hook_state_bytes(rows: &[HookStateRow<'_>]) -> Vec<u8> {
+    serde_json::to_vec(rows).expect("the hook state rows serialize")
+}
+
+/// Publish the verdicts whole: the exporter polls this file every few
+/// seconds, and the rename keeps a reader from ever seeing a half-written
+/// verdict (the same discipline the adapter's unsatisfied-state file needs).
+fn publish_hook_state(path: &Path, targets: &[HookTarget], attached: bool) -> Result<()> {
+    let bytes = hook_state_bytes(&hook_state_rows(targets, attached));
+    if let Some(dir) = path.parent() {
+        if !dir.as_os_str().is_empty() {
+            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        }
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, &bytes).with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("publishing {}", path.display()))?;
+    Ok(())
+}
+
+/// The watched interfaces of the attach plan, with the ifindex each one had
+/// the moment its hooks went live.
+fn hook_targets(plan: &crate::vrf::AttachPlan) -> Result<Vec<HookTarget>> {
+    let mut targets = Vec::new();
+    for (vrf, ifaces) in plan.instances() {
+        for iface in ifaces {
+            let name = iface.to_string_lossy().into_owned();
+            let attached = args::ifindex_of(&name).ok_or_else(|| {
+                anyhow!("resolving the ifindex of {name} failed right after its attach")
+            })?;
+            targets.push(HookTarget {
+                vrf: vrf.to_owned(),
+                iface: name,
+                attached,
+            });
+        }
+    }
+    Ok(targets)
+}
+
+/// Spawn the per-instance hook watchdog, or leave it unspawned when the
+/// operator disabled it (`--hook-watch-secs 0`).
+fn spawn_hook_watch(
+    args: &Args,
+    plan: &crate::vrf::AttachPlan,
+) -> Result<Option<tokio::task::JoinHandle<Result<()>>>> {
+    if args.hook_watch_secs == 0 {
+        tracing::info!("the hook watchdog is disabled (--hook-watch-secs 0)");
+        return Ok(None);
+    }
+    let targets = hook_targets(plan)?;
+    let path = args.hook_state.clone();
+    let interval = Duration::from_secs(args.hook_watch_secs);
+    Ok(Some(tokio::spawn(run_hook_watch(targets, path, interval))))
+}
+
+/// The per-instance hook watchdog: on every tick, re-resolve each configured
+/// interface's ifindex and compare it with the one the startup attach bound.
+///
+/// The tree's recovery is the startup path itself: the `Ebpf` object lives
+/// inside the store behind the `FibBackend` trait, so an in-process
+/// re-attach would need new trait surface and a second attach discipline
+/// next to the startup one. Instead the watchdog publishes the detached
+/// verdict (every row 0: the links die with this process) and exits
+/// non-zero, so the supervisor's `Restart=always` re-runs the existing
+/// all-or-nothing attach; the pinned maps and the published rule set survive
+/// the restart (pin reconciliation plus `adopt_pinned`).
+async fn run_hook_watch(
+    targets: Vec<HookTarget>,
+    state_path: PathBuf,
+    interval: Duration,
+) -> Result<()> {
+    // First publication at startup, so the exporter serves the gauge from
+    // its first scrape instead of waiting one interval; a failure here is a
+    // startup failure, the same fail-fast as the operator tables.
+    publish_hook_state(&state_path, &targets, true)?;
+    loop {
+        tokio::time::sleep(interval).await;
+        for target in &targets {
+            let current = args::ifindex_of(&target.iface);
+            match decide_hook(target.attached, current) {
+                HookDecision::Enforced => {}
+                HookDecision::Reattach | HookDecision::Gone => {
+                    tracing::error!(
+                        vrf = %target.vrf,
+                        iface = %target.iface,
+                        attached_ifindex = target.attached,
+                        current_ifindex = ?current,
+                        "the hooks on this interface detached; exiting so the supervisor re-runs the attach"
+                    );
+                    if let Err(err) = publish_hook_state(&state_path, &targets, false) {
+                        tracing::error!(%err, "cannot publish the detached hook verdict");
+                    }
+                    return Err(anyhow!(
+                        "the hooks on {} (VRF {}) detached: attached at ifindex {}, now {current:?}; exiting so Restart=always re-attaches",
+                        target.iface,
+                        target.vrf,
+                        target.attached
+                    ));
+                }
+            }
+        }
+        publish_hook_state(&state_path, &targets, true)?;
+    }
+}
+
+/// The select branch for the watchdog; with the watchdog disabled this pends
+/// forever, so a disabled watchdog never wins the select.
+async fn hook_watch_outcome(handle: Option<tokio::task::JoinHandle<Result<()>>>) -> Result<()> {
+    match handle {
+        Some(handle) => handle.await.context("the hook watchdog task panicked")?,
+        None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The watchdog's decision function: the whole liveness feature hangs on
+    // these three classifications (F080-32).
+    #[test]
+    fn the_ifindex_the_hooks_were_attached_to_reads_as_enforced() {
+        assert_eq!(decide_hook(5, Some(5)), HookDecision::Enforced);
+    }
+
+    #[test]
+    fn a_new_ifindex_decides_the_attach_path_must_run_again() {
+        assert_eq!(decide_hook(5, Some(9)), HookDecision::Reattach);
+    }
+
+    #[test]
+    fn a_gone_interface_decides_the_exit_signal() {
+        assert_eq!(decide_hook(5, None), HookDecision::Gone);
+    }
+
+    #[test]
+    fn the_published_state_carries_one_row_per_watched_interface() {
+        let targets = vec![
+            HookTarget {
+                vrf: "default".to_owned(),
+                iface: "fs-a".to_owned(),
+                attached: 3,
+            },
+            HookTarget {
+                vrf: "blue".to_owned(),
+                iface: "fs-e".to_owned(),
+                attached: 7,
+            },
+        ];
+        let rows = hook_state_rows(&targets, false);
+        assert_eq!(rows.len(), 2);
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&hook_state_bytes(&rows)).expect("the state serializes");
+        let hooks = parsed.as_array().expect("the state is an array");
+        assert_eq!(hooks.len(), 2);
+        assert_eq!(hooks[0]["vrf"], "default");
+        assert_eq!(hooks[0]["iface"], "fs-a");
+        assert_eq!(hooks[0]["attached"], false);
+        assert_eq!(hooks[1]["vrf"], "blue");
+        assert_eq!(hooks[1]["iface"], "fs-e");
+        assert_eq!(hooks[1]["attached"], false);
+    }
+
+    #[test]
+    fn the_state_file_is_published_whole_for_the_polling_reader() {
+        let dir = std::env::temp_dir().join(format!(
+            "flowspec-hook-watch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("the clock runs")
+                .as_nanos(),
+        ));
+        std::fs::create_dir_all(&dir).expect("the temp directory is created");
+        let path = dir.join("hooks.json");
+        let targets = vec![HookTarget {
+            vrf: "default".to_owned(),
+            iface: "fs-a".to_owned(),
+            attached: 3,
+        }];
+        publish_hook_state(&path, &targets, true).expect("the state publishes");
+        let bytes = std::fs::read(&path).expect("the state file exists after the publish");
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).expect("a whole file");
+        assert_eq!(parsed[0]["attached"], true);
+        assert!(
+            !dir.join("hooks.tmp").exists(),
+            "the temp file is gone after the rename"
+        );
+        std::fs::remove_dir_all(&dir).expect("the temp directory is removed");
     }
 }
