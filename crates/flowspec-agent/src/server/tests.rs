@@ -1711,3 +1711,115 @@ async fn a_poisoned_vrf_table_lock_does_not_wedge_the_control_plane() {
     control.abort();
     std::fs::remove_file(&path).ok();
 }
+
+// 0.7.0 control F8: resolving a VPN rule's RD re-reads --vrf-table on the
+// request path, and that read ran std::fs inline on a tokio worker (and held
+// the table lock across it). A table file on a mount that stalls for seconds
+// therefore parked the runtime, so an unrelated request had to wait behind it.
+// The read now runs on the blocking pool and the lock is taken only to install
+// the parsed result, so a stalled mount costs one blocking thread.
+//
+// A FIFO stands in for the stalled mount: opening it for reading blocks until a
+// writer appears, and the read then waits for the writing end, so the test
+// controls exactly when the read returns and can prove the runtime responds in
+// between.
+#[tokio::test]
+async fn a_stalled_vrf_table_read_does_not_block_the_runtime() {
+    use std::io::Write;
+    use std::os::unix::ffi::OsStrExt;
+
+    const FRESH_TABLE: &str = r#"{
+        "ifaces": [
+            {"iface": "fs-a", "vrf": "default"},
+            {"iface": "fs-e", "vrf": "blue"}
+        ],
+        "rds": [{"rd-as2": {"asn": 65000, "assigned": 1}, "vrf": "blue"}]
+    }"#;
+
+    // The mapping file a VPN rule re-reads through its RD.
+    let fifo = socket_path("vrf-fifo");
+    let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).expect("a path without NUL");
+    // SAFETY: mkfifo takes a NUL-terminated path in a writable directory.
+    let made = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+    assert_eq!(made, 0, "mkfifo: {}", std::io::Error::last_os_error());
+
+    let mut map = BTreeMap::new();
+    for (name, store) in [
+        (
+            DEFAULT_VRF,
+            RuleStore::new(FakeFib::default(), ManualClock::new()),
+        ),
+        (
+            "blue",
+            RuleStore::new(FakeFib::default(), ManualClock::new()),
+        ),
+    ] {
+        map.insert(name.to_owned(), Arc::new(Mutex::new(store)));
+    }
+    // Seed no RD mapping: the table the FIFO delivers is what resolves the
+    // RD, so a blue result proves the read completed and its content took
+    // effect (a failed or skipped read would leave the RD unmapped).
+    let router = Arc::new(Router::new(map, Some((fifo.clone(), VrfTable::default()))));
+    let (path, control) = start_router(router).await;
+    let mut vpn_client = Client::connect(&path).await;
+    let mut probe_client = Client::connect(&path).await;
+
+    // The writer holds the read open and empty until released, so the stall is
+    // real for the whole time the probe runs. It reports `ready` only once its
+    // write end opens, which happens when the server's read end is open.
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let writer_fifo = fifo.clone();
+    let writer = std::thread::spawn(move || {
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&writer_fifo)
+            .expect("open the fifo write end");
+        let _ = ready_tx.send(());
+        let _ = go_rx.recv();
+        out.write_all(FRESH_TABLE.as_bytes())
+            .expect("write the table");
+        // dropping `out` closes the write end, so the read reaches EOF
+    });
+
+    // The VPN add resolves its RD by re-reading the table (the read under
+    // test); it parks on the stalled FIFO until the writer is released.
+    let vpn = tokio::spawn(async move { vpn_client.send(&add(vpn_rule(), true)).await });
+
+    tokio::time::timeout(Duration::from_secs(10), ready_rx)
+        .await
+        .expect("the request reaches the stalled table read")
+        .expect("the writer rendezvoused with the read");
+
+    // With the read parked on the blocking pool, a dump on another connection
+    // is still served. If the read ran inline on a runtime worker (or held the
+    // table lock), the probe could not be polled and this would never finish.
+    let dumped = tokio::time::timeout(Duration::from_secs(5), probe_client.send(&dump()))
+        .await
+        .expect("a dump is served while the VRF read is stalled");
+    assert!(dumped.ok, "{dumped:?}");
+    assert_eq!(
+        dumped.rules.as_ref().map(Vec::len),
+        Some(0),
+        "the stalled VPN add has not been applied yet"
+    );
+
+    // Releasing the writer completes the read; the freshly read table resolves
+    // the RD, so the stalled add finishes into blue.
+    go_tx.send(()).expect("release the writer");
+    writer.join().expect("the writer finished");
+    let added = tokio::time::timeout(Duration::from_secs(10), vpn)
+        .await
+        .expect("the VPN add finishes once the read returns")
+        .expect("the VPN add task");
+    assert!(added.ok, "{added:?}");
+    assert_eq!(
+        added.vrf.as_deref(),
+        Some("blue"),
+        "the blocking-pool table read resolved the RD"
+    );
+
+    control.abort();
+    std::fs::remove_file(&path).ok();
+    std::fs::remove_file(&fifo).ok();
+}

@@ -132,8 +132,8 @@ impl<B: FibBackend, C: Clock> Router<B, C> {
     }
 
     /// The VRF the mapping assigns `rd` to, after re-reading the file.
-    fn mapped(&self, rd: Rd) -> Result<String, Refused> {
-        let table = self.refresh_table();
+    async fn mapped(&self, rd: Rd) -> Result<String, Refused> {
+        let table = self.refresh_table().await;
         match table.vrf_for_rd(rd) {
             Some(name) => Ok(name.to_owned()),
             None => Err(Box::new(Response::err(
@@ -151,20 +151,42 @@ impl<B: FibBackend, C: Clock> Router<B, C> {
         }
     }
 
-    /// Re-read the operator's mapping. Only a VPN rule staging reaches this,
-    /// so an out-of-band edit takes effect at the next such rule (the redirect
-    /// table's cadence at its commits).
-    fn refresh_table(&self) -> VrfTable {
-        let mut table = self.table_lock();
-        let Some(path) = self.table_path.as_ref() else {
-            return table.clone();
+    /// Re-read the operator's mapping on the blocking pool. Only a VPN rule
+    /// staging reaches this, so an out-of-band edit takes effect at the next
+    /// such rule (the redirect table's cadence at its commits).
+    ///
+    /// The read is a `std::fs` read of a path an operator points at an
+    /// arbitrary mount, and it used to run inline on a tokio worker under the
+    /// table lock (0.7.0 control F8). A stalled mount therefore parked the
+    /// runtime and held the lock across the wait. It now runs on the blocking
+    /// pool, and the table lock is taken only to install the parsed result, so
+    /// a stalled mount costs one blocking thread while the other instances and
+    /// requests keep being served (the redirect table's fix, same shape).
+    async fn refresh_table(&self) -> VrfTable {
+        let Some(path) = self.table_path.clone() else {
+            return self.table_snapshot();
         };
-        match VrfTable::load(path) {
-            Ok(fresh) => *table = fresh,
-            Err(err) => tracing::warn!(
+        let loaded = tokio::task::spawn_blocking({
+            let path = path.clone();
+            move || VrfTable::load(&path)
+        })
+        .await;
+        // The lock is taken only after the read returns, never across it: a
+        // request that snapshots the table must not wait behind a stalled read.
+        let mut table = self.table_lock();
+        match loaded {
+            Ok(Ok(fresh)) => *table = fresh,
+            Ok(Err(err)) => tracing::warn!(
                 %err,
                 path = %path.display(),
                 "keeping the previous VRF table; fix the file for the next VPN rule"
+            ),
+            // The blocking task panicked; the table file is still the previous
+            // one, which is the same outcome as a failed parse.
+            Err(err) => tracing::warn!(
+                %err,
+                path = %path.display(),
+                "the VRF table read did not complete; keeping the previous table"
             ),
         }
         table.clone()
@@ -172,7 +194,7 @@ impl<B: FibBackend, C: Clock> Router<B, C> {
 
     /// Resolve a request to its instance and its work. Every refusal happens
     /// here, before any store is touched.
-    fn route(&self, request: Request) -> Result<Route<B, C>, Refused> {
+    async fn route(&self, request: Request) -> Result<Route<B, C>, Refused> {
         #[cfg(test)]
         {
             // Test seam: a handler panic the containment boundary must survive.
@@ -203,7 +225,7 @@ impl<B: FibBackend, C: Clock> Router<B, C> {
                 let prepared = prepare_rule(&rule)
                     .map_err(|err| Box::new(Response::err("invalid_rule", err.to_string())))?;
                 let name = match prepared.rd {
-                    Some(rd) => self.mapped(rd)?,
+                    Some(rd) => self.mapped(rd).await?,
                     None => self.named(vrf.as_deref())?,
                 };
                 Ok(Route {
@@ -220,7 +242,7 @@ impl<B: FibBackend, C: Clock> Router<B, C> {
                 // in, which the current mapping no longer names.
                 let name = match (other.vrf().map(str::to_owned), rd) {
                     (Some(vrf), _) => self.named(Some(&vrf))?,
-                    (None, Some(rd)) => self.mapped(rd)?,
+                    (None, Some(rd)) => self.mapped(rd).await?,
                     (None, None) => self.named(None)?,
                 };
                 Ok(Route {
@@ -700,7 +722,7 @@ where
         name,
         table,
         op,
-    } = match router.route(request) {
+    } = match router.route(request).await {
         Ok(route) => route,
         Err(response) => return *response,
     };
