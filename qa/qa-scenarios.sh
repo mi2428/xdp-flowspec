@@ -6436,3 +6436,303 @@ scenario_s78() {
         fail "$name" "$reason"
     fi
 }
+
+# S79 re-runs S58's ingress redirect with the agent in NATIVE mode, which is the
+# mode the batch ships in (qa-run.sh starts the agent with --xdp-mode native).
+# S58 pins the GENERIC path because a native redirect needs a receive ring that
+# veth initialises only on a device carrying an XDP program of its own: the ring
+# (rq->napi, rq->xdp_ring) is set up by veth_enable_xdp, which runs from the
+# driver's ndo_bpf, and a generic/SKB attach installs generic_xdp_install
+# instead and never reaches the driver. Without a program on the target's peer,
+# veth_xdp_xmit answers -ENXIO and xdp_do_redirect drops the frame without a
+# trace, so the redirect is invisible.
+#
+# The peer therefore carries a pass-through program: a second agent process on
+# the peer interface, with its own socket and pin root, whose empty table
+# returns XDP_PASS for every frame. It must not be this batch's agent attached
+# to the peer, because that one would evaluate the very src-prefix rule that
+# redirected the frame and redirect it again. The peer must own fs-a's address
+# for the reason S58 gives: the native XDP_PASS rebuild honours the frame's L2
+# destination through eth_type_trans on the receiving device, and ip_rcv drops
+# PACKET_OTHERHOST whatever the interface's promiscuity says.
+S79_SRC=fs-n
+S79_DST=fs-o
+S79_PEER_SOCK=/tmp/s79-peer.sock
+S79_PEER_PIN=/sys/fs/bpf/flowspec-s79
+S79_PEER_LOG=/tmp/s79-peer.log
+S79_PEER_HOOKS=/tmp/s79-peer-hooks.json
+S79_PEER_PID=""
+
+s79_cleanup() {
+    if [ -n "$S79_PEER_PID" ]; then
+        kill "$S79_PEER_PID" 2>/dev/null
+        wait "$S79_PEER_PID" 2>/dev/null
+        S79_PEER_PID=""
+    fi
+    "$IP" link del "$S79_SRC" 2>/dev/null
+    rm -f "$S79_PEER_SOCK" "$S79_PEER_HOOKS"
+    rm -rf "$S79_PEER_PIN"
+}
+
+scenario_s79() {
+    name="S79 native-ingress-redirect"
+    # F080-41 (T080-32): the shipped XDP mode is native, and the only ingress
+    # redirect the battery ran (S58) restarts the agent into generic mode to get
+    # delivery at all, so the native data path of the redirect action was
+    # asserted nowhere. Here the agent stays native, the peer of the redirect
+    # target carries a pass-through program, and the packet must leave fs-a,
+    # cross the target's XDP ring and be delivered with the peer's ifindex while
+    # the control leg still arrives on fs-a.
+    port=7422
+    want_ifaces=$(agent_iface_count)
+    driver_attaches=0
+    skb_attaches=0
+    a_attached=no
+    peer_ready=no
+    peer_attached=no
+    peer_mode=0
+    delivered=missing
+    arrived_on=""
+    natural=missing
+    natural_on=""
+    reason=""
+
+    s79_cleanup
+    if ! "$IP" link add "$S79_SRC" type veth peer name "$S79_DST"; then
+        fail "$name" "cannot create the $S79_SRC/$S79_DST pair"
+        return
+    fi
+    a_mac=$(cat /sys/class/net/fs-a/address 2>/dev/null)
+    if [ -z "$a_mac" ]; then
+        s79_cleanup
+        fail "$name" "cannot read fs-a's address"
+        return
+    fi
+    if ! "$IP" link set "$S79_DST" address "$a_mac"; then
+        s79_cleanup
+        fail "$name" "cannot give $S79_DST the destination MAC the XDP action carries ($a_mac)"
+        return
+    fi
+    if ! "$IP" link set "$S79_SRC" up || ! "$IP" link set "$S79_DST" up; then
+        s79_cleanup
+        fail "$name" "cannot bring the $S79_SRC/$S79_DST pair up"
+        return
+    fi
+    n_ifindex=$(cat /sys/class/net/$S79_SRC/ifindex 2>/dev/null)
+    o_ifindex=$(cat /sys/class/net/$S79_DST/ifindex 2>/dev/null)
+    a_ifindex=$(cat /sys/class/net/fs-a/ifindex 2>/dev/null)
+    if [ -z "$n_ifindex" ] || [ -z "$o_ifindex" ] || [ -z "$a_ifindex" ]; then
+        s79_cleanup
+        fail "$name" "ifindex unavailable ($S79_SRC=[$n_ifindex] $S79_DST=[$o_ifindex] fs-a=[$a_ifindex])"
+        return
+    fi
+
+    # Precondition: the mode is read from the log the agent itself writes. Its
+    # attach line names the mode it used per interface, so a native run shows
+    # one mode=Driver line per attached interface and no mode=Skb line at all.
+    if ! restart_agent --xdp-mode native; then
+        s79_cleanup
+        fail "$name" "the agent did not restart in native XDP mode: $(tail -2 "$AGENT_LOG")"
+        return
+    fi
+    driver_attaches=$(grep -c 'xdp program attached .*mode=Driver' "$AGENT_LOG")
+    skb_attaches=$(grep -c 'xdp program attached .*mode=Skb' "$AGENT_LOG")
+    "$IP" -d link show dev fs-a 2>/dev/null | grep -q 'prog/xdp' && a_attached=yes
+
+    # The peer's pass-through program: an agent process of its own whose empty
+    # rule table passes every frame, loaded the way every program in the battery
+    # is loaded (by an agent process), not by bpftool.
+    "$AGENT" --iface "$S79_DST" --xdp-mode native --socket "$S79_PEER_SOCK" \
+        --pin-dir "$S79_PEER_PIN" --hook-state "$S79_PEER_HOOKS" \
+        >"$S79_PEER_LOG" 2>&1 &
+    S79_PEER_PID=$!
+    tries=0
+    while [ ! -S "$S79_PEER_SOCK" ]; do
+        if [ "$tries" -ge 90 ] || ! kill -0 "$S79_PEER_PID" 2>/dev/null; then
+            break
+        fi
+        tries=$((tries + 1))
+        sleep 1
+    done
+    [ -S "$S79_PEER_SOCK" ] && peer_ready=yes
+    peer_mode=$(grep -c "xdp program attached .*iface=$S79_DST mode=Driver" "$S79_PEER_LOG")
+    "$IP" -d link show dev "$S79_DST" 2>/dev/null | grep -q 'prog/xdp' && peer_attached=yes
+    if [ "$peer_ready" != yes ] || [ "$peer_mode" -lt 1 ]; then
+        s79_cleanup
+        fail "$name" "the peer's pass-through program never attached in native mode (socket=$peer_ready attaches=$peer_mode): $(tail -2 "$S79_PEER_LOG")"
+        return
+    fi
+
+    id=$(add_rule '[{"type":"src-prefix","addr":"'"$B_IP"'","prefix_len":32}]' \
+        "[{\"kind\":\"redirect\",\"redirect_id\":7,\"ifindex\":$n_ifindex}]") || id=""
+    if [ -z "$id" ]; then
+        reason="$reason redirect-rule-rejected"
+    else
+        recv_local --bind "$A_IP" --port "$port" --timeout 3 --expect 20 >/tmp/s79-redirected.log 2>&1 &
+        recv_pid=$!
+        sleep 1
+        send_flow_inbound --port "$port" --count 20 --pps 100 >/tmp/s79-send.log 2>&1
+        if wait "$recv_pid"; then delivered=ok; else delivered=bad; fi
+        arrived_on=$(sed -n 's/^RECV count=[0-9][0-9]* tos_first=[^ ]* tos_set=[^ ]* in_ifindex=\([0-9]*\).*/\1/p' /tmp/s79-redirected.log)
+        ctl del "$id" >/dev/null 2>&1
+        ctl commit >/dev/null 2>&1
+
+        recv_local --bind "$A_IP" --port "$port" --timeout 3 --expect 20 >/tmp/s79-natural.log 2>&1 &
+        recv_pid=$!
+        sleep 1
+        send_flow_inbound --port "$port" --count 20 --pps 100 >/dev/null 2>&1
+        if wait "$recv_pid"; then natural=ok; else natural=bad; fi
+        natural_on=$(sed -n 's/^RECV count=[0-9][0-9]* tos_first=[^ ]* tos_set=[^ ]* in_ifindex=\([0-9]*\).*/\1/p' /tmp/s79-natural.log)
+    fi
+
+    hint "S79 mode=Driver:$driver_attaches/$want_ifaces peer=$peer_attached delivered=$delivered arrived_on=$arrived_on natural=$natural natural_on=$natural_on counters: $(grep -E "^ *($S79_SRC|$S79_DST):" /proc/net/dev 2>/dev/null | tr -s ' ' | tr '\n' ' ')"
+    s79_cleanup
+
+    [ "$driver_attaches" -eq "$want_ifaces" ] || reason="$reason native-attaches=$driver_attaches-want=$want_ifaces (the log names the mode of every attach; want one per attach interface)"
+    [ "$skb_attaches" -eq 0 ] || reason="$reason generic-attaches=$skb_attaches-want=0"
+    [ "$a_attached" = yes ] || reason="$reason fs-a-carries-no-prog/xdp"
+    [ "$peer_attached" = yes ] || reason="$reason $S79_DST-carries-no-pass-through-program"
+    [ "$delivered" = ok ] || reason="$reason redirected-lost:$(last_recv /tmp/s79-redirected.log)"
+    [ "$arrived_on" = "$o_ifindex" ] || reason="$reason arrived-on=$arrived_on want=$o_ifindex ($S79_DST, the peer of the redirect target): the native redirect never reached the peer's XDP ring"
+    [ "$natural" = ok ] || reason="$reason control-path-lost:$(last_recv /tmp/s79-natural.log)"
+    [ "$natural_on" = "$a_ifindex" ] || reason="$reason control-arrived-on=$natural_on want=$a_ifindex (fs-a)"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s80() {
+    name="S80 generic-mode-subset"
+    # F080-42 (T080-33): S58 is the only scenario that ever runs the agent in
+    # generic (SKB) mode, and it drives the inbound redirect alone. The other
+    # verdicts therefore have no generic-mode evidence at all: the outbound
+    # discard and the mark travel the TC egress hook, the inbound verdict
+    # travels the XDP ingress hook through a different kernel path than native
+    # (skb mode runs inside __netif_receive_skb_core instead of the driver),
+    # and an operator who sets --xdp-mode generic gets exactly those two paths.
+    # This scenario restarts the agent into generic mode and re-runs the three
+    # shapes as one subset - S3's discard, S5b's mark and an S57 twin (an
+    # inbound src-prefix discard) - then restores the shipped native mode so no
+    # later scenario inherits generic.
+    port_discard=7430
+    port_mark=7431
+    port_ingress=7432
+    offered=50
+    n=20
+    want_ifaces=$(agent_iface_count)
+    skb_attaches=-1
+    driver_attaches=-1
+    a_attached=no
+    discard_id=""
+    mark_id=""
+    ingress_id=""
+    discard_leaked=missing
+    discard_dropped=""
+    discard_passed=missing
+    tos=""
+    ingress_leaked=missing
+    ingress_dropped=""
+    ingress_passed=missing
+    mode_restored=no
+    restored_attaches=0
+    reason=""
+
+    if ! restart_agent --xdp-mode generic; then
+        fail "$name" "the agent did not restart in generic XDP mode: $(tail -2 "$AGENT_LOG")"
+        return
+    fi
+    # Preconditions: the mode the agent itself reports, and the kernel-side
+    # attach. Both stay in the verdict, so a leg that passes over an agent which
+    # never switched fails the scenario anyway.
+    skb_attaches=$(grep -c 'xdp program attached .*mode=Skb' "$AGENT_LOG")
+    driver_attaches=$(grep -c 'xdp program attached .*mode=Driver' "$AGENT_LOG")
+    "$IP" -d link show dev fs-a 2>/dev/null | grep -q 'prog/xdp' && a_attached=yes
+
+    # Leg 1 - S3's discard shape, the TC egress direction.
+    discard_id=$(add_rule '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32}]' '[{"kind":"discard"}]') || discard_id=""
+    if [ -n "$discard_id" ]; then
+        recv_in_netns --port "$port_discard" --timeout 3 --expect 0 >/tmp/s80-drop.log 2>&1 &
+        recv_pid=$!
+        sleep 1
+        send_flow --port "$port_discard" --count "$offered" >/tmp/s80-send-drop.log 2>&1
+        if wait "$recv_pid"; then discard_leaked=ok; else discard_leaked=bad; fi
+        discard_dropped=$(rule_stat "$discard_id" 5)
+        ctl del "$discard_id" >/dev/null 2>&1
+        ctl commit >/dev/null 2>&1
+
+        recv_in_netns --port "$port_discard" --timeout 3 --expect "$offered" >/tmp/s80-pass.log 2>&1 &
+        recv_pid=$!
+        sleep 1
+        send_flow --port "$port_discard" --count "$offered" >/tmp/s80-send-pass.log 2>&1
+        if wait "$recv_pid"; then discard_passed=ok; else discard_passed=bad; fi
+    fi
+
+    # Leg 2 - S5b's mark shape: the DSCP the mark action writes must reach the
+    # receiver as 0xb8, so a generic-mode agent that skipped its egress hook or
+    # applied the rule twice cannot pass this unnoticed.
+    mark_id=$(add_rule '[{"type":"src-prefix","addr":"'"$A_IP"'","prefix_len":32}]' '[{"kind":"mark","dscp":46}]') || mark_id=""
+    if [ -n "$mark_id" ]; then
+        recv_in_netns --port "$port_mark" --timeout 3 >/tmp/s80-mark.log 2>&1 &
+        recv_pid=$!
+        sleep 1
+        send_flow --port "$port_mark" --count 10 >/tmp/s80-send-mark.log 2>&1
+        wait "$recv_pid"
+        tos=$(sed -n 's/^RECV count=[0-9][0-9]* tos_first=\(0x[0-9a-f][0-9a-f]\) .*/\1/p' /tmp/s80-mark.log)
+        ctl del "$mark_id" >/dev/null 2>&1
+        ctl commit >/dev/null 2>&1
+    fi
+
+    # Leg 3 - the S57 twin: the inbound src-prefix discard is the XDP ingress
+    # verdict, and this is the leg that exercises the generic code path itself.
+    ingress_id=$(add_rule '[{"type":"src-prefix","addr":"'"$B_IP"'","prefix_len":32}]' '[{"kind":"discard"}]') || ingress_id=""
+    if [ -n "$ingress_id" ]; then
+        recv_local --bind "$A_IP" --port "$port_ingress" --timeout 3 --expect 0 >/tmp/s80-ingress-drop.log 2>&1 &
+        recv_pid=$!
+        sleep 1
+        send_flow_inbound --port "$port_ingress" --count "$n" --pps 100 >/tmp/s80-send-ingress.log 2>&1
+        if wait "$recv_pid"; then ingress_leaked=ok; else ingress_leaked=bad; fi
+        ingress_dropped=$(rule_stat "$ingress_id" 5)
+        ctl del "$ingress_id" >/dev/null 2>&1
+        ctl commit >/dev/null 2>&1
+
+        recv_local --bind "$A_IP" --port "$port_ingress" --timeout 3 --expect "$n" >/tmp/s80-ingress-pass.log 2>&1 &
+        recv_pid=$!
+        sleep 1
+        send_flow_inbound --port "$port_ingress" --count "$n" --pps 100 >/tmp/s80-send-ingress-pass.log 2>&1
+        if wait "$recv_pid"; then ingress_passed=ok; else ingress_passed=bad; fi
+    fi
+
+    # Restore the mode the batch ships in, and prove it from the fresh log.
+    if restart_agent --xdp-mode native; then
+        restored_attaches=$(grep -c 'xdp program attached .*mode=Driver' "$AGENT_LOG")
+        if [ "$restored_attaches" -eq "$want_ifaces" ]; then
+            mode_restored=yes
+        fi
+    fi
+
+    hint "S80 mode=Skb:$skb_attaches/$want_ifaces attached=$a_attached discard(dropped=${discard_dropped:-0} passed=$discard_passed) mark(tos=${tos:-none}) ingress(dropped=${ingress_dropped:-0} passed=$ingress_passed) restored=$mode_restored"
+
+    [ "$skb_attaches" -eq "$want_ifaces" ] || reason="$reason generic-attaches=$skb_attaches-want=$want_ifaces (the log names the mode of every attach)"
+    [ "$driver_attaches" -eq 0 ] || reason="$reason native-attaches=$driver_attaches-want=0"
+    [ "$a_attached" = yes ] || reason="$reason fs-a-carries-no-prog/xdp"
+    [ -n "$discard_id" ] || reason="$reason discard-rule-rejected"
+    [ "$discard_leaked" = ok ] || reason="$reason discard-phase-leaked:$(last_recv /tmp/s80-drop.log)"
+    case "$discard_dropped" in
+    '' | 0) reason="$reason dropped=$discard_dropped-want-non-zero (the egress verdict never reached the rule)" ;;
+    esac
+    [ "$discard_passed" = ok ] || reason="$reason pass-phase-lost:$(last_recv /tmp/s80-pass.log)"
+    [ -n "$mark_id" ] || reason="$reason mark-rule-rejected"
+    [ "$tos" = "0xb8" ] || reason="$reason tos_first=${tos:-none}-want=0xb8:$(last_recv /tmp/s80-mark.log)"
+    [ -n "$ingress_id" ] || reason="$reason ingress-rule-rejected"
+    [ "$ingress_leaked" = ok ] || reason="$reason inbound-discard-leaked:$(last_recv /tmp/s80-ingress-drop.log)"
+    [ "$ingress_dropped" = "$n" ] || reason="$reason ingress-dropped=${ingress_dropped:-0}-want=$n (the generic XDP verdict must reach the rule)"
+    [ "$ingress_passed" = ok ] || reason="$reason inbound-control-path-lost:$(last_recv /tmp/s80-ingress-pass.log)"
+    [ "$mode_restored" = yes ] || reason="$reason native-mode-restore-failed (attaches=$restored_attaches want=$want_ifaces):$(tail -2 "$AGENT_LOG")"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
