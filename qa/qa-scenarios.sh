@@ -6,6 +6,11 @@ ADAPTER=/app/flowspec-gobgpd
 INJECT=/app/flowspec-gobgp-inject
 GOBGPD=/app/gobgpd
 METRICS=/app/flowspec-metrics
+
+# The agent's tracing output wraps field names and their '=' in ANSI SGR
+# sequences, so a grep that pins "field=value" never matches the raw log;
+# every field-pattern grep goes through this strip first.
+strip_ansi() { sed 's/[^[:print:]]\[[0-9;]*m//g' "$1" 2>/dev/null; }
 SAMPLE_ID=""
 
 # receiver in the root namespace (the netns receiver crosses into fsb)
@@ -6597,8 +6602,8 @@ scenario_s79() {
         fail "$name" "the agent did not restart in native XDP mode: $(tail -2 "$AGENT_LOG")"
         return
     fi
-    driver_attaches=$(grep -c 'xdp program attached .*mode=Driver' "$AGENT_LOG")
-    skb_attaches=$(grep -c 'xdp program attached .*mode=Skb' "$AGENT_LOG")
+    driver_attaches=$(strip_ansi "$AGENT_LOG" | grep -c 'xdp program attached .*mode=Driver')
+    skb_attaches=$(strip_ansi "$AGENT_LOG" | grep -c 'xdp program attached .*mode=Skb')
     "$IP" -d link show dev fs-a 2>/dev/null | grep -q 'prog/xdp' && a_attached=yes
 
     # The peer's pass-through program: an agent process of its own whose empty
@@ -6619,7 +6624,7 @@ scenario_s79() {
         sleep 1
     done
     [ -S "$S79_PEER_SOCK" ] && peer_ready=yes
-    peer_mode=$(grep -c "xdp program attached .*iface=$S79_DST mode=Driver" "$S79_PEER_LOG")
+    peer_mode=$(strip_ansi "$S79_PEER_LOG" | grep -c "xdp program attached .*iface=$S79_DST mode=Driver")
     "$IP" -d link show dev "$S79_DST" 2>/dev/null | grep -q 'prog/xdp' && peer_attached=yes
     if [ "$peer_ready" != yes ] || [ "$peer_mode" -lt 1 ]; then
         # Preserve the evidence before the cleanup destroys it: the whole peer
@@ -6875,6 +6880,15 @@ scenario_s81() {
         tries=$((tries + 1))
         sleep 1
     done
+    # Enforcement through the default path's IPv6 flow: the rule discards the
+    # UDP packets the IPv6 FlowSpec route names.
+    recv_in_netns --bind "$B_IP6" --port 7670 --timeout 3 --expect 0 >/tmp/s81-blocked.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    "$QA" send --bind "$A_IP6" --dst "$B_IP6" --port 7670 --count 20 --pps 100 \
+        >/tmp/s81-blocked-send.log 2>&1
+    if wait "$recv_pid"; then blocked=ok; else blocked=bad; fi
+
     kill "$gobgpd_pid" 2>/dev/null
     wait "$gobgpd_pid" 2>/dev/null
 
