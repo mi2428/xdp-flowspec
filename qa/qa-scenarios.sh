@@ -6889,18 +6889,15 @@ scenario_s81() {
         >/tmp/s81-blocked-send.log 2>&1
     if wait "$recv_pid"; then blocked=ok; else blocked=bad; fi
 
-    kill "$gobgpd_pid" 2>/dev/null
-    wait "$gobgpd_pid" 2>/dev/null
-
-    # Enforcement through the default path's IPv6 flow: the rule discards the
-    # UDP packets the IPv6 FlowSpec route names.
-    recv_in_netns --bind "$B_IP6" --port 7670 --timeout 3 --expect 0 >/tmp/s81-blocked.log 2>&1 &
-    recv_pid=$!
-    sleep 1
-    "$QA" send --bind "$A_IP6" --dst "$B_IP6" --port 7670 --count 20 --pps 100 \
-        >/tmp/s81-blocked-send.log 2>&1
-    if wait "$recv_pid"; then blocked=ok; else blocked=bad; fi
-
+    # The wrong-family leg needs an empty store and a live gobgpd: the add was
+    # never withdrawn from the global table, so an adapter whose family flag
+    # gates the table must install nothing and the dump must stay clean. The
+    # still-running v6 adapter would re-install the rule on every poll, so it
+    # stops first; gobgpd dies only after this leg.
+    kill "$adapter_pid" 2>/dev/null
+    wait "$adapter_pid" 2>/dev/null
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
     "$ADAPTER" --gobgp 127.0.0.1:50051 --agent "$SOCK" --family vpn-v4 --poll-secs 1 \
         >/tmp/s81-adapter-wrong.log 2>&1 &
     wrong_pid=$!
@@ -6908,6 +6905,8 @@ scenario_s81() {
     ctl dump 2>/dev/null | grep -q '"fd00:100::2"' && wrong_leak=yes || wrong_leak=no
     kill "$wrong_pid" 2>/dev/null
     wait "$wrong_pid" 2>/dev/null
+    kill "$gobgpd_pid" 2>/dev/null
+    wait "$gobgpd_pid" 2>/dev/null
 
     ctl flush >/dev/null 2>&1
     ctl commit >/dev/null 2>&1
@@ -6926,8 +6925,6 @@ scenario_s81() {
     [ "$wrong_leak" = no ] ||
         reason="$reason a-vpn-family-adapter-served-the-global-table (the family flag must gate the table)"
     [ "$delivered" = ok ] || reason="$reason the-withdrawn-rule-still-polices:$(last_recv /tmp/s81-after.log)"
-    kill "$adapter_pid" 2>/dev/null
-    wait "$adapter_pid" 2>/dev/null
     if [ -z "$reason" ]; then
         pass "$name"
     else

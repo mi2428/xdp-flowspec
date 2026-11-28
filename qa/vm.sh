@@ -36,7 +36,7 @@ timeout --foreground --kill-after=15 "$deadline" \
     -m 4096 -smp 4 \
     -kernel "$kernel" \
     -initrd "$out/initramfs.cpio.gz" \
-    -append "console=ttyAMA0 earlycon=pl011,0x9000000 loglevel=7 panic=-1" \
+    -append "console=ttyAMA0 earlycon=pl011,0x9000000 loglevel=7 panic=-1 flowspec_scenarios=${QA_SCENARIOS:-}" \
     -display none -vga none -parallel none \
     -serial "file:$serial" -no-reboot || status=$?
 

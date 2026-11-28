@@ -298,6 +298,13 @@ stop_tracked_children() {
 # is unchanged. The direct s5c call below guards itself with the same check
 # because it must run inside S5's published state.
 SCENARIOS=${SCENARIOS:-all}
+# The kernel cmdline is the only host-to-guest carrier that survives the VM
+# boundary: vm.sh appends flowspec_scenarios=... for a single-scenario round.
+for _arg in $(cat /proc/cmdline); do
+    case "$_arg" in
+        flowspec_scenarios=*) _v=${_arg#flowspec_scenarios=} && [ -n "$_v" ] && SCENARIOS=$_v ;;
+    esac
+done
 want_scenario() {
     case ",$(printf '%s' "$SCENARIOS" | tr 'A-Z' 'a-z')," in
         *,all,*|*,"${1#scenario_}",*) return 0 ;;
