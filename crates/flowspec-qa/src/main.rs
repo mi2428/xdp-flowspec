@@ -191,12 +191,21 @@ fn frag_send(args: &FragSendArgs) -> Result<()> {
         bail!("frag-send --mode tail is IPv6 only");
     }
     paced(args.count, interval, |index| {
+        // The identification is unique per invocation, not per process: the
+        // kernel's reassembly key is (src, dst, protocol, identification) and
+        // never the ports, so a fragment that outlives its scenario (one half
+        // of a pair dropped by a rule, the other half queued in the guest)
+        // completes a later scenario's datagram and the receiver counts a
+        // delivery the data plane dropped. Mixing the destination port into
+        // the base keeps every scenario's (and S19's second leg's) fragments
+        // in their own reassembly namespace.
+        let identification_base = FRAG_ID_BASE.wrapping_add(args.port);
         let (first, second) = build_ipv4_udp_fragments(
             src,
             dst,
             RAW_SOURCE_PORT,
             args.port,
-            FRAG_ID_BASE.wrapping_add(index as u16),
+            identification_base.wrapping_add(index as u16),
             &payload,
         )
         .map_err(|err| anyhow!(err))
@@ -225,7 +234,12 @@ fn frag6_send(
     let socket = RawSocket::ipv6_hdrincl()?;
     let mut sent = 0u64;
     paced(args.count, interval, |index| {
-        let identification = FRAG6_ID_BASE.wrapping_add(index as u32);
+        // The same per-invocation identification rule as the IPv4 sender: the
+        // reassembly key ignores the ports, so the base mixes the destination
+        // port in and no two invocations share a fragment namespace.
+        let identification = FRAG6_ID_BASE
+            .wrapping_add(u32::from(args.port))
+            .wrapping_add(index as u32);
         match args.mode {
             FragMode::Pair => {
                 let (first, second) = build_ipv6_udp_fragments(
