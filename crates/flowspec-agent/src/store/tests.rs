@@ -662,6 +662,37 @@ async fn add_rule_rejects_a_duplicate_of_a_published_rule() {
     assert!(err.to_string().contains("duplicates rule 1"), "{err}");
 }
 
+/// One policy advertised twice in non-canonical wire forms — host bits above
+/// the prefix length set, an operand wider than the value needs — must spend
+/// one rule slot: the decode canonicalizes both forms to one entry, so the
+/// second add meets the existing duplicate refusal (F080-10). Before the
+/// canonical decode the two forms installed as two rules the matcher treats
+/// identically, spending two capacity slots and two adapter identities, and
+/// withdrawing one left the other.
+#[tokio::test]
+async fn non_canonical_wire_forms_of_one_policy_install_once() {
+    let mut store = store();
+    let junk = RuleJson {
+        components: Vec::new(),
+        actions: Vec::new(),
+        nlri_hex: Some("0b0114c0002f038106048119".to_owned()),
+        family: Some("ipv4".to_owned()),
+        safi: None,
+    };
+    let clean = RuleJson {
+        components: Vec::new(),
+        actions: Vec::new(),
+        nlri_hex: Some("0b0114c00020038106048119".to_owned()),
+        family: Some("ipv4".to_owned()),
+        safi: None,
+    };
+    store.add_rule(&junk).unwrap();
+    let err = store.add_rule(&clean).unwrap_err();
+    assert_eq!(err.code(), "invalid_rule");
+    assert!(err.to_string().contains("duplicates rule 1"), "{err}");
+    assert_eq!(store.staged.len(), 1);
+}
+
 /// Two rules with byte-identical components and different actions tie in the
 /// RFC 8955 §5.1 precedence, so the published order has nothing left to
 /// compare but the slot id: which action a packet gets would depend on which

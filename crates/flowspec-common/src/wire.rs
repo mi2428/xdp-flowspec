@@ -222,11 +222,13 @@ pub struct Pair {
 }
 
 impl Pair {
-    /// Build a numeric pair with the operator len bits chosen to fit `value`
-    /// (1/2/4/8 octets, RFC 8955 §4.2.1.1). `op_flags` carries lt/gt/eq (and
-    /// OP_END when the caller builds the last pair itself).
-    pub fn numeric(op_flags: u8, value: u64) -> Pair {
-        let len_bits = if value <= 0xff {
+    /// The minimal operand length in octets that carries `value` (1/2/4/8,
+    /// RFC 8955 §4.2.1.1): a value zero-extends into any wider operand, so
+    /// the shortest width that fits re-decodes to the same value. The wire
+    /// decode uses this to canonicalize an over-wide operand, so one policy
+    /// keeps one identity no matter which width a peer encoded it in.
+    pub fn minimal_len_bits(value: u64) -> u8 {
+        if value <= 0xff {
             0
         } else if value <= 0xffff {
             1
@@ -234,9 +236,15 @@ impl Pair {
             2
         } else {
             3
-        };
+        }
+    }
+
+    /// Build a numeric pair with the operator len bits chosen to fit `value`
+    /// (1/2/4/8 octets, RFC 8955 §4.2.1.1). `op_flags` carries lt/gt/eq (and
+    /// OP_END when the caller builds the last pair itself).
+    pub fn numeric(op_flags: u8, value: u64) -> Pair {
         Pair {
-            op: op_flags | (len_bits << OP_LEN_SHIFT),
+            op: op_flags | (Self::minimal_len_bits(value) << OP_LEN_SHIFT),
             value,
         }
     }

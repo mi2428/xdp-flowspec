@@ -669,12 +669,13 @@ fn an_ipv4_prefix_with_host_bits_converts_to_the_clean_pattern() {
 }
 
 // The API side of behavior (1) for the operator width: the adapter forwards
-// the octet verbatim, so the non-minimal and minimal encodings of port 80 are
-// two rules that the matcher cannot tell apart. The canonicalisation task
-// (T080-15) has to normalise the width here: this difference arrives from a
-// real peer, so a wire-form rewrite at the edge cannot absorb it.
+// the octet verbatim, so the converter's re-encode keeps the non-minimal
+// width (gobgpd v4.11.0 preserves it too — this difference arrives from a
+// real peer). The decode canonicalizes the width (T080-15), so the two wire
+// forms of one policy decode to one identity and the store's duplicate check
+// refuses the second install instead of spending a second rule slot.
 #[test]
-fn a_non_minimal_operand_width_survives_conversion_as_a_second_identity() {
+fn a_non_minimal_operand_width_collapses_in_the_adapter_decode() {
     let wide = path_of(component_rule(T_DST_PORT.into(), &[(0x91, 80)]));
     let minimal = path_of(component_rule(T_DST_PORT.into(), &[(0x81, 80)]));
     let wide = rule_from_path(&wide, Family::Ipv4).expect("the wide form converts");
@@ -683,8 +684,9 @@ fn a_non_minimal_operand_width_survives_conversion_as_a_second_identity() {
     assert_eq!(minimal.nlri_hex, "03058150");
     assert_ne!(wide.nlri_hex, minimal.nlri_hex);
 
-    // Same match, different identity: the end bit is the only bit the
-    // converter touches, and port 80 reads the same from both operands.
+    // Same match, one identity: the width bits survive the converter (gobgpd
+    // preserves them) but the decode shrinks every operand to the minimal
+    // width, so both forms land on the same entry.
     let wide = flowspec_common::nlri::parse_nlri_frame(&hex_bytes(&wide.nlri_hex), Family::Ipv4)
         .expect("the wide NLRI decodes");
     let minimal =
@@ -693,12 +695,8 @@ fn a_non_minimal_operand_width_survives_conversion_as_a_second_identity() {
     assert_eq!(wide.0.components[0].pairs[0].value, 80);
     assert_eq!(minimal.0.components[0].pairs[0].value, 80);
     assert_eq!(
-        wide.0.components[0].pairs[0].op & OP_END,
-        minimal.0.components[0].pairs[0].op & OP_END
-    );
-    assert_ne!(
         wide.0.components[0].pairs[0].op, minimal.0.components[0].pairs[0].op,
-        "the width bits are what keeps the identities apart"
+        "the decode canonicalizes the width, so one policy has one identity"
     );
 }
 
