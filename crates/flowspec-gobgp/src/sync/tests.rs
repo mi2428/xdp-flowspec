@@ -2002,3 +2002,203 @@ async fn a_failed_sweep_withdrawal_is_retried_until_it_lands() {
         "a sweep that finished clean leaves later polls alone"
     );
 }
+
+// given: an adapter installed a SAFI-133 rule and then restarted, and the
+//        route was withdrawn from BGP while it was down
+// when: the restarted adapter's first poll runs
+// then: the ownership state the previous process persisted proves the rule,
+//       and the first poll sweeps it
+#[tokio::test]
+async fn a_restarted_adapter_sweeps_a_safi_133_rule_withdrawn_while_it_was_down() {
+    let agent = FakeAgent::start(0);
+    let client = agent.client();
+
+    let mut first = Reconciler::new(None);
+    let state = first.state_dir().to_path_buf();
+    first.apply(&client, &[route(1_000.0)], Family::Ipv4).await;
+    assert_eq!(agent.published().await.len(), 1);
+    agent.requests().await;
+    drop(first);
+
+    let mut restarted = Reconciler::new(None);
+    restarted.set_state_dir(&state);
+    restarted.apply(&client, &[], Family::Ipv4).await;
+
+    assert_eq!(
+        agent.requests().await,
+        vec![del_rule(1), commit()],
+        "the restarted adapter's first poll sweeps the rule the snapshot no longer advertises"
+    );
+    assert!(agent.published().await.is_empty());
+}
+
+// given: a rule an operator installed while no adapter ran, with no ownership
+//        proof anywhere
+// when: a fresh adapter's first poll runs against an empty snapshot
+// then: the sweep leaves the rule published: the adapter cannot prove it
+//       installed it, so it never withdraws it
+#[tokio::test]
+async fn the_safi_133_sweep_spares_a_rule_it_cannot_prove_it_installed() {
+    let agent = FakeAgent::start(0);
+    let client = agent.client();
+    let operator = rule_of(&other_route());
+    agent.install_as_other_client(DEFAULT_VRF, &operator).await;
+
+    let mut reconciler = Reconciler::new(None);
+    reconciler.apply(&client, &[], Family::Ipv4).await;
+
+    assert!(
+        agent.requests().await.is_empty(),
+        "a SAFI-133 rule without ownership proof is never swept"
+    );
+    assert_eq!(agent.published().await, vec![operator]);
+}
+
+// given: the adapter restarted while its rule was still advertised
+// when: the restarted adapter reconciles and BGP later withdraws the route
+// then: the persisted ownership proof still names the rule, and the restarted
+//       adapter withdraws it
+#[tokio::test]
+async fn a_restarted_adapter_still_withdraws_its_own_rule_when_bgp_withdraws_it() {
+    let agent = FakeAgent::start(0);
+    let client = agent.client();
+
+    let mut first = Reconciler::new(None);
+    let state = first.state_dir().to_path_buf();
+    first.apply(&client, &[route(1_000.0)], Family::Ipv4).await;
+    agent.requests().await;
+    drop(first);
+
+    let mut restarted = Reconciler::new(None);
+    restarted.set_state_dir(&state);
+    restarted
+        .apply(&client, &[route(1_000.0)], Family::Ipv4)
+        .await;
+    let poll = agent.requests().await;
+    assert!(
+        poll.is_empty(),
+        "the restarted adapter adopts the still-advertised rule from the dump: {poll:?}"
+    );
+
+    restarted.apply(&client, &[], Family::Ipv4).await;
+    assert_eq!(
+        agent.requests().await,
+        vec![del_rule(1), commit()],
+        "the persisted ownership proof lets the restarted adapter withdraw the rule"
+    );
+    assert!(agent.published().await.is_empty());
+}
+
+/// An operator's published SAFI-134 rule the adapter holds no ownership proof
+/// for, plus the identical BGP route the peer advertises: the first poll
+/// adopts the operator's rule as the identity's binding from the dump.
+async fn adopt_the_operators_rule(agent: &FakeAgent, reconciler: &mut Reconciler) -> api::Path {
+    let operators = vpn_rule_of(&vpn_route(1, "192.0.2.0"));
+    agent.install_as_other_client("blue", &operators).await;
+    let peer = vpn_route(1, "192.0.2.0");
+    poll_vpn(reconciler, agent, std::slice::from_ref(&peer)).await;
+    assert!(
+        agent.requests().await.is_empty(),
+        "the adopt poll finds the rule unchanged"
+    );
+    peer
+}
+
+// given: the agent publishes a rule an operator installed, and the peer
+//        advertises the identical route
+// when: the poll binds the identity to the operator's rule from the dump, and
+//       BGP later withdraws the route
+// then: the adopted binding is never withdrawn: the operator's rule is not
+//       this adapter's to delete
+#[tokio::test]
+async fn an_adopted_identity_is_never_withdrawn_when_bgp_withdraws_the_duplicate() {
+    let agent = vpn_agent(0);
+    let mut reconciler = Reconciler::new(None);
+    let peer = adopt_the_operators_rule(&agent, &mut reconciler).await;
+    agent.requests().await;
+
+    let mut withdrawn = peer;
+    withdrawn.is_withdraw = true;
+    poll_vpn(&mut reconciler, &agent, &[withdrawn]).await;
+
+    assert!(
+        agent.requests().await.is_empty(),
+        "a BGP withdrawal must not delete the rule this adapter only adopted: {:?}",
+        agent.requests().await
+    );
+}
+
+// given: the agent publishes a rule an operator installed, and the peer
+//        advertises the identical route, which it later withdraws (F080-09)
+// when: the polls run
+// then: the operator's rule survives the withdrawal of its duplicate and no
+//       later poll touches it
+#[tokio::test]
+async fn the_operators_rule_survives_a_bgp_withdrawal_of_the_peers_duplicate() {
+    let agent = vpn_agent(0);
+    let mut reconciler = Reconciler::new(None);
+    let peer = adopt_the_operators_rule(&agent, &mut reconciler).await;
+
+    let mut withdrawn = peer.clone();
+    withdrawn.is_withdraw = true;
+    poll_vpn(&mut reconciler, &agent, &[withdrawn]).await;
+    agent.requests().await;
+
+    poll_vpn(&mut reconciler, &agent, &[]).await;
+    assert!(
+        agent.requests().await.is_empty(),
+        "later polls leave the surviving rule alone: {:?}",
+        agent.requests().await
+    );
+    assert_eq!(
+        agent.published_in("blue").await,
+        vec![vpn_rule_of(&peer)],
+        "the operator's rule outlives the BGP withdrawal of its duplicate"
+    );
+}
+
+// given: the agent publishes a rule an operator installed, and the snapshot
+//        states the same NLRI with different actions
+// when: the adapter replaces its own rule next to it, and later polls clean
+//       up interrupted replacements
+// then: the unproven rule is never deleted, neither by the replacement nor by
+//       the duplicate cleanup
+#[tokio::test]
+async fn a_replacement_leaves_a_rule_it_cannot_prove_it_installed() {
+    let agent = FakeAgent::start(0);
+    let client = agent.client();
+    let mut reconciler = Reconciler::new(None);
+    let operators = rule_of(&route(1_000.0));
+    agent.install_as_other_client(DEFAULT_VRF, &operators).await;
+
+    reconciler
+        .apply(&client, &[route(2_000.0)], Family::Ipv4)
+        .await;
+    let requests = agent.requests().await;
+    assert!(
+        !requests.iter().any(|request| matches!(
+            request,
+            Request::DelRule { rule_id, .. } if *rule_id == 1
+        )),
+        "the replacement must not delete the rule this adapter did not install: {requests:?}"
+    );
+    assert_eq!(
+        agent.published().await.len(),
+        2,
+        "the replacement is installed next to the operator's rule"
+    );
+
+    agent.requests().await;
+    reconciler
+        .apply(&client, &[route(2_000.0)], Family::Ipv4)
+        .await;
+    let requests = agent.requests().await;
+    assert!(
+        !requests.iter().any(|request| matches!(
+            request,
+            Request::DelRule { rule_id, .. } if *rule_id == 1
+        )),
+        "the interrupted-replacement cleanup must leave the unproven rule published: {requests:?}"
+    );
+    assert_eq!(agent.published().await.len(), 2);
+}

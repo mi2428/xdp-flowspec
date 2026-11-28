@@ -57,21 +57,50 @@
 //! `installed` is per-process memory, so a restart used to forget what the
 //! previous process installed: a route withdrawn while the adapter was down
 //! stayed enforced, because the stale set was computed from the new process's
-//! empty map. The first SAFI-134 poll therefore dumps every instance and
-//! withdraws the VPN rules the current snapshot does not advertise.
+//! empty map. The first poll of every SAFI therefore dumps every instance and
+//! withdraws the rules of the snapshot's own family the snapshot does not
+//! advertise.
 //!
-//! Attribution is deliberately narrow: a dumped rule is swept only when it
+//! Attribution is deliberately narrow. A SAFI-134 row is swept only when it
 //! names SAFI 134 and this adapter's family, because only a VPN rule carries
-//! the marker an operator's SAFI-133 `flowspecctl add` never sets, so a rule
-//! installed from the control plane is never touched. A VPN rule is withdrawn
-//! when every route distinguisher it covers is absent from the snapshot, which
-//! is exactly the "advertised while I was down, withdrawn before I came back"
-//! case. Two adapters serving the same agent, family and SAFI would each
-//! attribute the other's VPN rules to themselves; one adapter per
-//! (agent, family)<->(SAFI-134 table) is the documented deployment shape.
+//! the marker an operator's SAFI-133 `flowspecctl add` never sets; a VPN rule
+//! is withdrawn when every route distinguisher it covers is absent from the
+//! snapshot, which is exactly the "advertised while I was down, withdrawn
+//! before I came back" case. A SAFI-133 rule states the same shape whoever
+//! installed it, so the dump alone cannot tell an operator's add from a rule
+//! a previous adapter process installed: the sweep touches it only when the
+//! adapter's ownership state proves the identity.
+//!
+//! The ownership state is a per-family file the adapter maintains next to the
+//! agent's socket (`/run/flowspec/installed-<family>.json`), one record per
+//! installed rule: the instance, the family and the NLRI identity. It is
+//! written through a temporary file and renamed, like the unenforced-state
+//! file, and read once per process at the first poll. The records are
+//! identity-level on purpose: an agent restart renumbers rule ids, but the
+//! identity survives. A lost or unreadable file degrades to "nothing is
+//! provably ours" — the fail-safe direction, since a missing proof can only
+//! stop a withdrawal, never cause one. Two adapters serving the same agent,
+//! family and SAFI would each attribute the other's rules to themselves; one
+//! adapter per (agent, family)<->(SAFI table) is the documented deployment
+//! shape, and the per-family file keeps the v4 and v6 adapters apart.
+//!
+//! A rule the adapter cannot prove it installed is never withdrawn by any
+//! path: the sweep skips it, and a rule the dump publishes that the snapshot
+//! also advertises is only adopted — bound for comparison, never deleted when
+//! the snapshot later drops it, so a BGP withdrawal of a peer's duplicate
+//! cannot delete an operator's `flowspecctl add`. The same rule protects
+//! replacements and the interrupted-replacement cleanup: an old id the
+//! adapter did not install stays published next to the new rule.
+//!
+//! The sweep is honest about failure: a withdrawal the store refuses lands in
+//! a pending-stale set the sweep re-attempts at the top of every later poll
+//! against a fresh dump and snapshot, and the sweep clears only after a round
+//! without failures.
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use flowspec_common::proto::{rd_text, ActionJson, SAFI_FLOW_SPEC_VPN};
@@ -102,6 +131,27 @@ struct Installed {
     /// protocol's canonical text; None for a SAFI-133 rule. A withdrawal names
     /// it so a rule shared by several RDs loses only the withdrawn one.
     rd: Option<String>,
+    /// Whether the adapter can prove it installed this rule: it staged the
+    /// add itself, or the ownership state file names the identity. A rule the
+    /// dump merely publishes (an operator's `flowspecctl add`, a duplicate of
+    /// a BGP route) is only adopted — compared against, never withdrawn.
+    own: bool,
+    /// Rule ids under this identity the adapter did not install (a holding
+    /// rule a duplicate binding adopted, an unproven dump row a replacement
+    /// left). Kept published, and carried onto later bindings so no cleanup
+    /// finishes what a replacement was not allowed to start.
+    unowned_ids: Vec<u32>,
+}
+
+/// One rule this adapter installed, as the ownership state file records it:
+/// the proof a restarted process needs before it may withdraw a SAFI-133
+/// rule. Identity-level on purpose — an agent restart renumbers rule ids,
+/// but the (instance, family, NLRI) identity survives.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct OwnedProof {
+    vrf: String,
+    family: String,
+    nlri_hex: String,
 }
 
 /// One NLRI as the agent publishes it. `rule_id` is the newest id (the rule
@@ -149,6 +199,21 @@ enum Mapped {
     Unknown,
 }
 
+/// The directory the ownership state file lives in: `/run/flowspec` next to
+/// the agent socket in production, a per-test sandbox under the unit tests.
+fn default_state_dir() -> PathBuf {
+    if cfg!(test) {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        std::env::temp_dir().join(format!(
+            "flowspec-gobgp-state-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ))
+    } else {
+        PathBuf::from("/run/flowspec")
+    }
+}
+
 pub struct Reconciler {
     installed: HashMap<String, Installed>,
     /// NLRI identities the adapter could not satisfy, with the reason; logged
@@ -164,6 +229,17 @@ pub struct Reconciler {
     /// re-run at the top of every poll until one round has none; non-empty
     /// keeps `swept` unset.
     pending_stale: Vec<StaleRemoval>,
+    /// Where the ownership state file lives.
+    state_dir: PathBuf,
+    /// The ownership proofs loaded from the state file, Some once the first
+    /// poll's family is known. A rule whose identity is not in here is not
+    /// provably this adapter's, whatever the dump publishes.
+    ownership: Option<HashSet<OwnedProof>>,
+    /// The family the ownership state was loaded for; None until the first
+    /// poll.
+    ownership_family: Option<&'static str>,
+    /// The ownership state changed this poll and is written back at its end.
+    ownership_dirty: bool,
     /// Where redirect actions are applied; None refuses redirect rules.
     redirect_ifindex: Option<u32>,
     /// Instances whose staged set a cycle left unpublished (a failed commit or
@@ -186,11 +262,28 @@ impl Reconciler {
             unsatisfied: HashMap::new(),
             stale_removals: HashMap::new(),
             pending_stale: Vec::new(),
+            state_dir: default_state_dir(),
+            ownership: None,
+            ownership_family: None,
+            ownership_dirty: false,
             redirect_ifindex,
             pending_commits: BTreeSet::new(),
             orphaned_stages: BTreeSet::new(),
             swept: false,
         }
+    }
+
+    /// The directory the ownership state file lives in: a restarted
+    /// reconciler loads the file the previous process wrote.
+    #[cfg(test)]
+    fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
+    /// Point the ownership state at `dir`.
+    #[cfg(test)]
+    fn set_state_dir(&mut self, dir: &Path) {
+        self.state_dir = dir.to_owned();
     }
 
     /// Fill the ifindex of every redirect action, or refuse the rule when no
@@ -273,20 +366,29 @@ impl Reconciler {
         if !self.publish_before_reconcile(agent).await {
             return;
         }
-        if safi == Safi::FlowSpecVpn {
-            // a replacement whose old id outlived its withdrawal retries
-            // before this poll reconciles, so the retry is never queued
-            // behind a fresh state read
-            self.retry_stale_removals(agent).await;
-            if !self.swept {
-                self.startup_sweep(agent, paths, family).await;
-            }
+        let family_name = convert::family_name(family);
+        if self.ownership.is_none() {
+            self.ownership = Some(load_ownership(&ownership_path(
+                &self.state_dir,
+                family_name,
+            )));
+            self.ownership_family = Some(family_name);
         }
         // one view per instance this poll addresses: `default` for SAFI-133,
         // the RD's mapped instance for a VPN rule
         let mut views: HashMap<String, Mapped> = HashMap::new();
         // whether this cycle staged a change that is not published yet
         let mut staged = false;
+        if safi == Safi::FlowSpecVpn {
+            // a replacement whose old id outlived its withdrawal retries
+            // before this poll reconciles, so the retry is never queued
+            // behind a fresh state read
+            self.retry_stale_removals(agent).await;
+        }
+        if !self.swept {
+            self.startup_sweep(agent, paths, family, safi, &mut staged)
+                .await;
+        }
         if safi == Safi::FlowSpec {
             let view = Self::default_view(agent).await;
             self.withdraw_duplicates(agent, &view, None, safi, &mut staged)
@@ -398,7 +500,22 @@ impl Reconciler {
                 continue;
             };
             if state.family == converted.rule.family && state.actions == converted.rule.actions {
-                self.record(&hex, &view.vrf, state.rule_id, rd.as_deref());
+                // the dump publishes the rule but cannot say who installed it:
+                // the ownership state decides whether the identity is this
+                // adapter's own (a previous process's proof), or the recorded
+                // binding still names the dump's rule as this adapter's own,
+                // or the rule is only adopted
+                let own = self.proves(&view.vrf, &hex)
+                    || self
+                        .installed
+                        .get(&hex)
+                        .is_some_and(|entry| entry.own && entry.rule_id == state.rule_id);
+                let unowned = self
+                    .installed
+                    .get(&hex)
+                    .map(|entry| entry.unowned_ids.clone())
+                    .unwrap_or_default();
+                self.record(&hex, &view.vrf, state.rule_id, rd.as_deref(), own, unowned);
                 // an old id whose withdrawal is still pending means the
                 // replacement has not landed, whatever the newest rule's
                 // policy says
@@ -435,6 +552,26 @@ impl Reconciler {
             .retain(|key, _| seen.contains(key) || reported.contains(key));
         if staged {
             self.publish(agent, &mut staged).await;
+        }
+        if self.ownership_dirty {
+            self.ownership_dirty = false;
+            let path = ownership_path(&self.state_dir, family_name);
+            match save_ownership(
+                &path,
+                self.ownership
+                    .as_ref()
+                    .expect("loaded at the top of the poll"),
+            ) {
+                Ok(()) => {}
+                Err(err) => {
+                    self.ownership_dirty = true;
+                    tracing::warn!(
+                        path = %path.display(),
+                        %err,
+                        "cannot write the ownership state; a restarted adapter cannot prove it installed this poll's rules until it is written"
+                    );
+                }
+            }
         }
     }
 
@@ -479,15 +616,94 @@ impl Reconciler {
         })
     }
 
-    fn record(&mut self, nlri_hex: &str, vrf: &str, rule_id: u32, rd: Option<&str>) {
+    fn record(
+        &mut self,
+        nlri_hex: &str,
+        vrf: &str,
+        rule_id: u32,
+        rd: Option<&str>,
+        own: bool,
+        unowned_ids: Vec<u32>,
+    ) {
+        if own {
+            self.prove(vrf, nlri_hex);
+        }
         self.installed.insert(
             nlri_hex.to_owned(),
             Installed {
                 vrf: vrf.to_owned(),
                 rule_id,
                 rd: rd.map(str::to_owned),
+                own,
+                unowned_ids,
             },
         );
+    }
+
+    /// Whether the ownership state proves this adapter installed the rule for
+    /// the identity, or the recorded binding already names the dump's rule as
+    /// this adapter's own.
+    fn proves(&self, vrf: &str, nlri_hex: &str) -> bool {
+        match (&self.ownership, self.ownership_family) {
+            (Some(proofs), Some(family)) => proofs.contains(&OwnedProof {
+                vrf: vrf.to_owned(),
+                family: family.to_owned(),
+                nlri_hex: nlri_hex.to_owned(),
+            }),
+            _ => false,
+        }
+    }
+
+    fn prove(&mut self, vrf: &str, nlri_hex: &str) {
+        if let (Some(proofs), Some(family)) = (&mut self.ownership, self.ownership_family) {
+            if proofs.insert(OwnedProof {
+                vrf: vrf.to_owned(),
+                family: family.to_owned(),
+                nlri_hex: nlri_hex.to_owned(),
+            }) {
+                self.ownership_dirty = true;
+            }
+        }
+    }
+
+    fn disprove(&mut self, vrf: &str, nlri_hex: &str) {
+        if let (Some(proofs), Some(family)) = (&mut self.ownership, self.ownership_family) {
+            if proofs.remove(&OwnedProof {
+                vrf: vrf.to_owned(),
+                family: family.to_owned(),
+                nlri_hex: nlri_hex.to_owned(),
+            }) {
+                self.ownership_dirty = true;
+            }
+        }
+    }
+
+    /// Whether a recorded own binding already names this rule: the agent
+    /// re-used one of this adapter's rules (a second RD bound into it), so
+    /// the re-used rule is provably ours even though the identity is new.
+    fn owns_rule(&self, vrf: &str, rule_id: u32) -> bool {
+        self.installed
+            .values()
+            .any(|entry| entry.own && entry.vrf == vrf && entry.rule_id == rule_id)
+    }
+
+    /// The old ids under this identity the adapter must not delete: the ones
+    /// a previous binding adopted, or — when nothing is recorded and the
+    /// ownership state does not prove the identity — every id the dump
+    /// publishes. A replacement stages its new rule and leaves these
+    /// published; the ids ride along on the new binding so no later cleanup
+    /// finishes what the replacement was not allowed to start.
+    fn unowned_among(&self, nlri_hex: &str, vrf: &str, old_ids: &[u32]) -> Vec<u32> {
+        match self.installed.get(nlri_hex) {
+            Some(entry) if entry.own => entry
+                .unowned_ids
+                .iter()
+                .copied()
+                .filter(|id| old_ids.contains(id))
+                .collect(),
+            _ if self.proves(vrf, nlri_hex) => Vec::new(),
+            _ => old_ids.to_vec(),
+        }
     }
 
     /// Publish what an earlier cycle left staged, instance by instance.
@@ -569,7 +785,24 @@ impl Reconciler {
             if state.duplicates.is_empty() {
                 continue;
             }
+            // an identity the adapter only adopted keeps every dump-mate: a
+            // second id under its NLRI is as unproven as the binding itself
+            let adopted = self.installed.get(hex).is_some_and(|entry| !entry.own);
+            let unowned: Vec<u32> = self
+                .installed
+                .get(hex)
+                .map(|entry| entry.unowned_ids.clone())
+                .unwrap_or_default();
             for rule_id in &state.duplicates {
+                if adopted || unowned.contains(rule_id) {
+                    tracing::info!(
+                        nlri_hex = %hex,
+                        vrf = %view.vrf,
+                        rule_id,
+                        "leaving a duplicate flowspec rule this adapter cannot prove it installed"
+                    );
+                    continue;
+                }
                 let commit = safi == Safi::FlowSpecVpn;
                 match agent.del_rule_in(&view.vrf, *rule_id, rd, commit).await {
                     Ok(()) => {
@@ -672,9 +905,13 @@ impl Reconciler {
         }
     }
 
-    /// The first SAFI-134 poll of a process: withdraw the VPN rules the
-    /// snapshot no longer advertises. See the module docs for the attribution
-    /// rule.
+    /// The first poll of a process: withdraw the rules of the snapshot's own
+    /// family that the snapshot no longer advertises. Family-aware: a
+    /// SAFI-134 snapshot sweeps VPN rules through their route distinguishers;
+    /// a SAFI-133 snapshot sweeps plain FlowSpec rules, but only rules the
+    /// ownership state proves this adapter installed, because an operator's
+    /// `flowspecctl add` states the same shape a BGP route does and the dump
+    /// cannot tell them apart. See the module docs for the attribution rule.
     ///
     /// A withdrawal the store refuses is recorded in `pending_stale`, and the
     /// sweep re-runs at the top of every later poll while that set is
@@ -682,13 +919,14 @@ impl Reconciler {
     /// and snapshot. `swept` is set only by a round that had no failures: a
     /// sweep that could not finish stays active instead of leaving the stale
     /// rule enforced (F080-34).
-    async fn startup_sweep(&mut self, agent: &AgentClient, paths: &[api::Path], family: Family) {
-        let Some(advertised) = advertised_rds(paths) else {
-            tracing::warn!(
-                "a SAFI-134 path carries no readable route distinguisher; skipping the startup sweep this poll"
-            );
-            return;
-        };
+    async fn startup_sweep(
+        &mut self,
+        agent: &AgentClient,
+        paths: &[api::Path],
+        family: Family,
+        safi: Safi,
+        staged: &mut bool,
+    ) {
         let rows = match agent.dump_all().await {
             Ok(rows) => rows,
             Err(err) => {
@@ -699,17 +937,36 @@ impl Reconciler {
                 return;
             }
         };
+        let vpn = safi == Safi::FlowSpecVpn;
         let family_name = convert::family_name(family);
+        let advertised_rds = if vpn {
+            match advertised_rds(paths) {
+                Some(rds) => rds,
+                None => {
+                    tracing::warn!(
+                        "a SAFI-134 path carries no readable route distinguisher; skipping the startup sweep this poll"
+                    );
+                    return;
+                }
+            }
+        } else {
+            HashSet::new()
+        };
+        let advertised_nlris = if vpn {
+            HashSet::new()
+        } else {
+            advertised_nlris(paths, family)
+        };
         let mut swept = 0usize;
         let mut pending_stale = Vec::new();
         for row in rows {
-            if row.rule.safi != Some(SAFI_FLOW_SPEC_VPN)
+            if (row.rule.safi == Some(SAFI_FLOW_SPEC_VPN)) != vpn
                 || row.rule.family.as_deref() != Some(family_name)
             {
                 continue;
             }
             for rd in &row.rds {
-                if advertised.contains(rd) {
+                if advertised_rds.contains(rd) {
                     continue;
                 }
                 match agent
@@ -741,13 +998,57 @@ impl Reconciler {
                     }
                 }
             }
+            if vpn {
+                continue;
+            }
+            // a SAFI-133 row: the sweep withdraws it only when the ownership
+            // state proves this adapter installed it
+            let Some(hex) = row.rule.nlri_hex.as_deref() else {
+                continue;
+            };
+            if advertised_nlris.contains(hex) {
+                continue;
+            }
+            if !self.proves(&row.vrf, hex) {
+                tracing::info!(
+                    vrf = %row.vrf,
+                    rule_id = row.rule_id,
+                    "the startup sweep leaves a SAFI-133 rule this adapter cannot prove it installed"
+                );
+                continue;
+            }
+            match agent.del_rule_in(&row.vrf, row.rule_id, None, false).await {
+                Ok(()) => {
+                    swept += 1;
+                    *staged = true;
+                    self.disprove(&row.vrf, hex);
+                    tracing::info!(
+                        vrf = %row.vrf,
+                        rule_id = row.rule_id,
+                        "withdrew a FlowSpec rule the snapshot no longer advertises (startup sweep)"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        vrf = %row.vrf,
+                        rule_id = row.rule_id,
+                        %err,
+                        "the startup sweep could not withdraw a stale FlowSpec rule; the next poll retries"
+                    );
+                    pending_stale.push(StaleRemoval {
+                        vrf: row.vrf.clone(),
+                        rule_id: row.rule_id,
+                        rd: None,
+                    });
+                }
+            }
         }
         self.pending_stale = pending_stale;
         self.swept = self.pending_stale.is_empty();
         tracing::info!(
             withdrawn = swept,
             pending = self.pending_stale.len(),
-            "startup sweep finished: every SAFI-134 rule the snapshot does not advertise is gone"
+            "startup sweep finished: every rule of the snapshot's family that the snapshot does not advertise is gone or pending"
         );
     }
 
@@ -813,13 +1114,34 @@ impl Reconciler {
             Mapped::Unmapped | Mapped::Unknown => (false, DEFAULT_VRF.to_owned()),
         };
         if published {
-            tracing::info!(
-                nlri_hex,
-                vrf = %vrf,
-                rule_id = holding,
-                "the agent already publishes this policy; binding the identity to that rule"
-            );
-            self.record(nlri_hex, &vrf, holding, rd);
+            // the holding rule is only this adapter's own when the recorded
+            // binding already names it; otherwise the identity is adopted —
+            // bound for comparison, never withdrawn (F080-09)
+            let existing = self.installed.get(nlri_hex);
+            let own = existing.is_some_and(|prev| prev.own && prev.rule_id == holding);
+            let mut unowned = match existing {
+                Some(prev) => prev.unowned_ids.clone(),
+                None => Vec::new(),
+            };
+            if !own && !unowned.contains(&holding) {
+                unowned.push(holding);
+            }
+            if own {
+                tracing::info!(
+                    nlri_hex,
+                    vrf = %vrf,
+                    rule_id = holding,
+                    "the agent already publishes this policy under this adapter's own rule; keeping the binding"
+                );
+            } else {
+                tracing::info!(
+                    nlri_hex,
+                    vrf = %vrf,
+                    rule_id = holding,
+                    "the agent already publishes this policy; binding the identity to that rule for comparison only, so no withdrawal of this adapter will delete it"
+                );
+            }
+            self.record(nlri_hex, &vrf, holding, rd, own, unowned);
             self.mark_satisfied(nlri_hex);
         } else if rd.is_some() {
             // a committed add never leaves staged state, so a VPN duplicate the
@@ -856,7 +1178,7 @@ impl Reconciler {
                     actions = ?converted.actions,
                     "flowspec rule installed"
                 );
-                self.record(&converted.nlri_hex, &vrf, rule_id, rd);
+                self.record(&converted.nlri_hex, &vrf, rule_id, rd, true, Vec::new());
                 self.mark_satisfied(&converted.nlri_hex);
                 *staged = true;
             }
@@ -918,7 +1240,30 @@ impl Reconciler {
                     actions = ?converted.actions,
                     "vpn flowspec rule installed in its mapped VRF"
                 );
-                self.record(&converted.nlri_hex, &vrf, rule_id, rd);
+                // a fresh add answers with a new id; an id the dump already
+                // holds is one the agent re-used — an RD bound into a rule
+                // this adapter did not install, unless a recorded binding
+                // already names that rule as this adapter's own
+                let view_holds = matches!(view, Mapped::View(v) if v.by_id.contains_key(&rule_id));
+                let (own, unowned) = if self.owns_rule(&vrf, rule_id) {
+                    (true, Vec::new())
+                } else {
+                    match self.installed.get(&converted.nlri_hex) {
+                        Some(prev) if prev.own && prev.rule_id == rule_id => {
+                            (true, prev.unowned_ids.clone())
+                        }
+                        Some(prev) => {
+                            let mut unowned = prev.unowned_ids.clone();
+                            if view_holds && !unowned.contains(&rule_id) {
+                                unowned.push(rule_id);
+                            }
+                            (false, unowned)
+                        }
+                        None if view_holds => (false, vec![rule_id]),
+                        None => (true, Vec::new()),
+                    }
+                };
+                self.record(&converted.nlri_hex, &vrf, rule_id, rd, own, unowned);
                 self.mark_satisfied(&converted.nlri_hex);
             }
             Ok(AddOutcome::Duplicate(holding)) => {
@@ -948,6 +1293,7 @@ impl Reconciler {
         vrf: &str,
         rule_id: u32,
         rd: Option<&str>,
+        unowned_ids: Vec<u32>,
         staged: &mut bool,
     ) {
         tracing::info!(
@@ -957,21 +1303,31 @@ impl Reconciler {
             actions = ?converted.rule.actions,
             "flowspec rule replaced"
         );
-        self.record(&converted.nlri_hex, vrf, rule_id, rd);
+        self.record(&converted.nlri_hex, vrf, rule_id, rd, true, unowned_ids);
         self.mark_satisfied(&converted.nlri_hex);
         *staged = true;
     }
 
-    /// Stage the removal of `old_ids` (all but `keep`).
+    /// Stage the removal of `old_ids` (all but `keep`), skipping the ids the
+    /// adapter must not delete.
     async fn withdraw_ids(
         &mut self,
         agent: &AgentClient,
         nlri_hex: &str,
         old_ids: &[u32],
         keep: Option<u32>,
+        unowned: &[u32],
         staged: &mut bool,
     ) {
         for old_id in old_ids.iter().filter(|old_id| Some(**old_id) != keep) {
+            if unowned.contains(old_id) {
+                tracing::info!(
+                    nlri_hex = %nlri_hex,
+                    rule_id = %old_id,
+                    "leaving a rule this adapter did not install published next to its replacement"
+                );
+                continue;
+            }
             match agent.del_rule_in(DEFAULT_VRF, *old_id, None, false).await {
                 Ok(()) => *staged = true,
                 Err(err) => tracing::warn!(
@@ -1009,8 +1365,9 @@ impl Reconciler {
         match agent.stage_add_rule(converted.rule.clone()).await {
             Ok(AddOutcome::Installed { rule_id, vrf }) => {
                 let vrf = vrf.unwrap_or_else(|| DEFAULT_VRF.to_owned());
-                self.adopt(&converted, &vrf, rule_id, rd, staged);
-                self.withdraw_ids(agent, &hex, old_ids, Some(rule_id), staged)
+                let unowned = self.unowned_among(&hex, &vrf, old_ids);
+                self.adopt(&converted, &vrf, rule_id, rd, unowned.clone(), staged);
+                self.withdraw_ids(agent, &hex, old_ids, Some(rule_id), &unowned, staged)
                     .await;
             }
             Ok(AddOutcome::TableFull) => {
@@ -1018,12 +1375,14 @@ impl Reconciler {
                     nlri_hex = %hex,
                     "the rule table is full; withdrawing the old rule before installing its replacement"
                 );
-                self.withdraw_ids(agent, &hex, old_ids, None, staged).await;
+                let unowned = self.unowned_among(&hex, DEFAULT_VRF, old_ids);
+                self.withdraw_ids(agent, &hex, old_ids, None, &unowned, staged)
+                    .await;
                 self.installed.remove(&hex);
                 match agent.stage_add_rule(converted.rule.clone()).await {
                     Ok(AddOutcome::Installed { rule_id, vrf }) => {
                         let vrf = vrf.unwrap_or_else(|| DEFAULT_VRF.to_owned());
-                        self.adopt(&converted, &vrf, rule_id, rd, staged);
+                        self.adopt(&converted, &vrf, rule_id, rd, unowned, staged);
                     }
                     Ok(AddOutcome::TableFull) => {
                         // the slot the removal freed did not take the
@@ -1081,20 +1440,27 @@ impl Reconciler {
         match agent.committed_add_rule(converted.rule.clone()).await {
             Ok(AddOutcome::Installed { rule_id, vrf }) => {
                 let vrf = vrf.unwrap_or_else(|| old_vrf.clone());
-                self.record(&hex, &vrf, rule_id, rd);
                 // The new policy enforces from here; the replacement has only
                 // landed when every old id is gone from the instance, so each
                 // withdrawal is verified against a dump before the log line
                 // claims it (F080-30). An old id that survives is retried on
                 // later polls, with the identity reported as unenforced until
-                // then.
+                // then. Ids the adapter must not delete are left published
+                // instead: they are not the adapter's to remove.
                 let stale: Vec<u32> = old_ids
                     .iter()
                     .filter(|old_id| **old_id != rule_id)
                     .copied()
                     .collect();
+                let unowned = self.unowned_among(&hex, &old_vrf, &stale);
+                self.record(&hex, &vrf, rule_id, rd, true, unowned.clone());
+                let verifiable: Vec<u32> = stale
+                    .iter()
+                    .copied()
+                    .filter(|old_id| !unowned.contains(old_id))
+                    .collect();
                 let mut leftovers: Vec<u32> = Vec::new();
-                for old_id in &stale {
+                for old_id in &verifiable {
                     match agent.del_rule_in(&old_vrf, *old_id, rd, true).await {
                         Ok(()) => {}
                         Err(err) => {
@@ -1109,9 +1475,17 @@ impl Reconciler {
                         }
                     }
                 }
+                for old_id in &unowned {
+                    tracing::info!(
+                        nlri_hex = %hex,
+                        vrf = %old_vrf,
+                        rule_id = *old_id,
+                        "leaving a rule this adapter did not install published next to its vpn replacement"
+                    );
+                }
                 match agent.dump_vrf(&old_vrf).await {
                     Ok(rows) => {
-                        for old_id in &stale {
+                        for old_id in &verifiable {
                             if rows.iter().any(|row| row.rule_id == *old_id)
                                 && !leftovers.contains(old_id)
                             {
@@ -1135,7 +1509,7 @@ impl Reconciler {
                         // nothing is confirmed gone, so every old id is
                         // retried; a del of an already-gone rule is a
                         // withdrawal all the same
-                        leftovers = stale;
+                        leftovers = verifiable;
                     }
                 }
                 if leftovers.is_empty() {
@@ -1187,7 +1561,7 @@ impl Reconciler {
                 match agent.committed_add_rule(converted.rule.clone()).await {
                     Ok(AddOutcome::Installed { rule_id, vrf }) => {
                         let vrf = vrf.unwrap_or_else(|| old_vrf.clone());
-                        self.record(&hex, &vrf, rule_id, rd);
+                        self.record(&hex, &vrf, rule_id, rd, true, Vec::new());
                         self.mark_satisfied(&hex);
                     }
                     Ok(AddOutcome::TableFull) => {
@@ -1214,17 +1588,30 @@ impl Reconciler {
     /// the RD) it was installed in. A SAFI-133 removal is staged, so the
     /// cycle's commit publishes it together with everything else; a SAFI-134
     /// removal carries its own commit because its instance has no cycle commit.
+    /// A rule the adapter only adopted is never withdrawn: the binding goes,
+    /// the rule stays published for whoever installed it. Returns whether a
+    /// withdrawal actually reached the agent.
     async fn withdraw_identity(
         &mut self,
         agent: &AgentClient,
         nlri_hex: &str,
         staged: &mut bool,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let Some(recorded) = self.installed.get(nlri_hex) else {
             // the adapter never installed it (or the state was reset): the
             // agent's view governs, and an unknown id is a withdrawal already
-            return Ok(());
+            return Ok(false);
         };
+        if !recorded.own {
+            tracing::info!(
+                nlri_hex,
+                vrf = %recorded.vrf,
+                rule_id = recorded.rule_id,
+                "an adopted rule left the snapshot; this adapter did not install it, so it stays published"
+            );
+            self.installed.remove(nlri_hex);
+            return Ok(false);
+        }
         let vrf = recorded.vrf.clone();
         let rule_id = recorded.rule_id;
         let rd = recorded.rd.clone();
@@ -1235,6 +1622,7 @@ impl Reconciler {
         {
             Ok(()) => {
                 self.installed.remove(nlri_hex);
+                self.disprove(&vrf, nlri_hex);
                 if commit {
                     tracing::info!(
                         nlri_hex,
@@ -1247,7 +1635,7 @@ impl Reconciler {
                     *staged = true;
                     tracing::info!(nlri_hex, vrf = %vrf, rule_id, "flowspec rule withdrawn");
                 }
-                Ok(())
+                Ok(true)
             }
             Err(err) => Err(format!("{err}")),
         }
@@ -1283,13 +1671,21 @@ impl Reconciler {
                 .map(|entry| entry.vrf.clone())
                 .unwrap_or_default();
             match self.withdraw_identity(agent, &hex, staged).await {
-                Ok(()) => {
+                Ok(true) => {
                     withdrawn_from.insert(vrf.clone());
                     tracing::error!(
                         nlri_hex = %hex,
                         vrf = %vrf,
                         rd,
                         "route distinguisher is no longer mapped: the rule was withdrawn from the instance that enforced it, so it is not enforced anywhere"
+                    );
+                }
+                Ok(false) => {
+                    tracing::info!(
+                        nlri_hex = %hex,
+                        vrf = %vrf,
+                        rd,
+                        "route distinguisher is no longer mapped: the rule it covered was only adopted, so it stays published for whoever installed it"
                     );
                 }
                 Err(err) => failed.push(format!("{vrf}: {err}")),
@@ -1365,6 +1761,92 @@ fn advertised_rds(paths: &[api::Path]) -> Option<HashSet<String>> {
         out.insert(rd_text(&rd));
     }
     Some(out)
+}
+
+/// The NLRI identities the snapshot advertises, converted the way the
+/// reconciler itself converts paths: a path that does not convert is not
+/// advertised, matching the per-poll stale computation's notion of `seen`.
+fn advertised_nlris(paths: &[api::Path], family: Family) -> HashSet<String> {
+    paths
+        .iter()
+        .filter(|path| !path.is_withdraw)
+        .filter_map(|path| {
+            convert::rule_from_path(path, family)
+                .ok()
+                .map(|converted| converted.nlri_hex)
+        })
+        .collect()
+}
+
+/// The ownership state file for one family, next to the agent's socket.
+fn ownership_path(state_dir: &Path, family: &str) -> PathBuf {
+    state_dir.join(format!("installed-{family}.json"))
+}
+
+/// Read the ownership state. A missing file is the fresh-install case; an
+/// unreadable or malformed one degrades to "nothing is provably ours" — the
+/// fail-safe direction, since a missing proof can only stop a withdrawal,
+/// never cause one.
+fn load_ownership(path: &Path) -> HashSet<OwnedProof> {
+    match std::fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
+            Ok(value) => value
+                .get("rules")
+                .and_then(|rules| rules.as_array())
+                .map(|rules| {
+                    rules
+                        .iter()
+                        .filter_map(|rule| {
+                            Some(OwnedProof {
+                                vrf: rule.get("vrf")?.as_str()?.to_owned(),
+                                family: rule.get("family")?.as_str()?.to_owned(),
+                                nlri_hex: rule.get("nlri_hex")?.as_str()?.to_owned(),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    %err,
+                    "the ownership state is unreadable; no rule is provably ours until it is re-installed"
+                );
+                HashSet::new()
+            }
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => HashSet::new(),
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                %err,
+                "the ownership state cannot be read; no rule is provably ours until it is re-installed"
+            );
+            HashSet::new()
+        }
+    }
+}
+
+/// Write the ownership state through a temporary file and rename, so a crash
+/// mid-write cannot leave a half-read proof behind.
+fn save_ownership(path: &Path, proofs: &HashSet<OwnedProof>) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let rules: Vec<serde_json::Value> = proofs
+        .iter()
+        .map(|proof| {
+            serde_json::json!({
+                "vrf": proof.vrf,
+                "family": proof.family,
+                "nlri_hex": proof.nlri_hex,
+            })
+        })
+        .collect();
+    let tmp = path.with_extension("json.tmp");
+    let body = serde_json::to_vec(&serde_json::json!({ "rules": rules }))?;
+    std::fs::write(&tmp, body)?;
+    std::fs::rename(&tmp, path)
 }
 
 fn vpn_rd(path: &api::Path) -> Option<Rd> {
