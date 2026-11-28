@@ -17,7 +17,7 @@ mod vrf;
 mod test_support;
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -95,6 +95,16 @@ async fn main() -> Result<()> {
         None => None,
     };
 
+    // One owner per pin root (T080-09 / F080-35): the pin paths derive from
+    // the VRF names alone, so a second agent with its own socket used to
+    // open these same maps and reconcile the live rule set from its own
+    // divergent store, and the kernel only catches the same-interface attach
+    // (-EBUSY), never the shared pins. The lock is taken here, before the
+    // first map load, and lives on the guard until the process exits.
+    let pin_root = PathBuf::from(pins::DEFAULT_PIN_DIR);
+    let _pin_root_lock = pins::acquire_pin_root_lock(&pin_root)?;
+    tracing::info!(pin_root = %pin_root.display(), "pin root locked for this agent");
+
     // Every instance is loaded (maps, tiers and entry programs verified)
     // before the first interface is attached: a load failure must not leave
     // some interfaces policed by a process that is about to exit.
@@ -106,7 +116,7 @@ async fn main() -> Result<()> {
     // rules; the store adopts the same read-back once the interfaces are up.
     let mut pinned: BTreeMap<String, backend::PinnedImage> = BTreeMap::new();
     for (name, _) in plan.instances() {
-        let dir = vrf::pin_dir(Path::new(pins::DEFAULT_PIN_DIR), name);
+        let dir = vrf::pin_dir(&pin_root, name);
         let loading = Instant::now();
         let mut loaded =
             loader::load(&dir, name).with_context(|| format!("loading the VRF instance {name}"))?;

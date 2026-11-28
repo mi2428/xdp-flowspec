@@ -23,6 +23,8 @@
 use std::ffi::CString;
 use std::fs;
 use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::io::AsRawFd as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -102,6 +104,114 @@ pub(crate) fn ensure_pin_dir(dir: &Path) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// An exclusive flock on the pin root, held for the agent's whole lifetime.
+///
+/// The pin paths derive from the VRF names alone, so two agents with
+/// different sockets opened the same maps and each reconciled the other's
+/// live rule set from its own store (F080-35); the kernel catches only the
+/// same-interface attach (-EBUSY), never the shared pins. The lock is what
+/// makes one pin root one agent's property: it is taken before the first
+/// map load, and the kernel releases it when the process exits, so a
+/// crashed agent leaves no stale lock to clear.
+///
+/// The flock lives on the pin root directory itself, not on a `.lock` file
+/// beside the maps: bpffs has no create/mknod inode operation for plain
+/// files and its lookup refuses every name containing a dot
+/// (fs/bpf/inode.c `bpf_dir_iops`, `bpf_lookup`), so a `.lock` file cannot
+/// exist there. An flock on a directory fd is ordinary VFS locking.
+#[derive(Debug)]
+pub(crate) struct PinRootLock {
+    /// The open pin-root directory fd the flock lives on. Closing it
+    /// releases the lock, whether through this guard's drop or process exit.
+    dir: fs::File,
+}
+
+/// Take the pin root for this agent, or refuse to start.
+///
+/// On contention the refusal names the holder as far as the kernel exposes
+/// it: an flock is anonymous, and its owner is visible only through the pid
+/// column of /proc/locks ([`describe_holder`]).
+pub(crate) fn acquire_pin_root_lock(root: &Path) -> Result<PinRootLock> {
+    fs::create_dir_all(root)
+        .with_context(|| format!("creating the pin root {}", root.display()))?;
+    let dir =
+        fs::File::open(root).with_context(|| format!("opening the pin root {}", root.display()))?;
+    // SAFETY: `dir` is a valid open file descriptor for the duration of the
+    // call, which is all flock requires.
+    if unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::WouldBlock {
+            bail!(
+                "another agent owns the pin root {}: {} — one agent owns one pin root; give the second agent its own --pin-dir",
+                root.display(),
+                describe_holder(&dir)
+            );
+        }
+        return Err(err).with_context(|| format!("locking the pin root {}", root.display()));
+    }
+    Ok(PinRootLock { dir })
+}
+
+/// What the kernel will say about the holder of a contested pin root.
+///
+/// The /proc/locks entry is matched by the locked inode's `major:minor`
+/// device and inode number, so a pid reported here is the genuine flock
+/// holder and nothing else. When no such entry exists (a kernel that formats
+/// the file differently, a holder in another pid namespace) the answer says
+/// so instead of naming a guess.
+fn describe_holder(dir: &fs::File) -> String {
+    let (dev, ino) = match dir.metadata() {
+        Ok(meta) => (meta.dev(), meta.ino()),
+        Err(_) => return "the lock's own device and inode could not be read".to_owned(),
+    };
+    // The kernel prints the device of a /proc/locks entry as `%02x:%02x`
+    // of major and minor (fs/locks.c); `dev` is a glibc-style dev_t whose
+    // low bytes carry the same pair for the device numbers bpffs and tmpfs use.
+    let dev_text = format!("{:02x}:{:02x}", (dev >> 8) & 0xfff, dev & 0xff);
+    let locks = match fs::read_to_string("/proc/locks") {
+        Ok(locks) => locks,
+        Err(_) => {
+            return "the holder is not visible: /proc/locks is unreadable here".to_owned();
+        }
+    };
+    match flock_holder_pids(&locks, &dev_text, ino).first() {
+        Some(pid) => match fs::read_to_string(format!("/proc/{pid}/comm")) {
+            Ok(comm) => format!("held by pid {pid} ({})", comm.trim()),
+            Err(_) => format!("held by pid {pid}"),
+        },
+        None => "the kernel does not name the flock holder in /proc/locks; find it with lslocks or that file's pid column".to_owned(),
+    }
+}
+
+/// The pids of the FLOCK entries in a /proc/locks body that lock the given
+/// `major:minor` device and inode. A line reads
+/// `1: FLOCK ADVISORY WRITE <pid> <maj>:<min>:<ino> 0 EOF`; POSIX and lease
+/// lines are skipped by their type tag, not by field position.
+fn flock_holder_pids(locks: &str, dev: &str, ino: u64) -> Vec<u32> {
+    locks
+        .lines()
+        .filter(|line| line.contains("FLOCK"))
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            if fields.len() < 6 {
+                return None;
+            }
+            let mut parts = fields[5].split(':');
+            let matches = match (parts.next(), parts.next(), parts.next(), parts.next()) {
+                (Some(major), Some(minor), Some(inode), None) => {
+                    format!("{major}:{minor}") == dev && inode.parse::<u64>() == Ok(ino)
+                }
+                _ => false,
+            };
+            if matches {
+                fields[4].parse::<u32>().ok()
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -246,5 +356,54 @@ mod tests {
             format!("{err:#}").contains("is not on a bpffs filesystem"),
             "unexpected error: {err:#}"
         );
+    }
+
+    #[test]
+    fn the_pin_root_lock_refuses_a_second_acquirer() {
+        let scratch = Scratch::new("pin-root-lock");
+        let _first =
+            acquire_pin_root_lock(&scratch.0).expect("the first agent takes the pin root lock");
+        let err = acquire_pin_root_lock(&scratch.0).expect_err("a second acquirer is refused");
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("owns the pin root"),
+            "unexpected error: {text}"
+        );
+        assert!(
+            text.contains(&scratch.0.display().to_string()),
+            "the refusal must name the contested pin root: {text}"
+        );
+        // The first acquirer is this test process, and /proc/locks exposes
+        // the flock owner's pid: the refusal must carry it, because it is
+        // the only identity the kernel gives the operator.
+        assert!(
+            text.contains(&std::process::id().to_string()),
+            "the refusal must name the holder pid the kernel exposes: {text}"
+        );
+    }
+
+    #[test]
+    fn the_pin_root_lock_releases_when_its_guard_drops() {
+        let scratch = Scratch::new("pin-root-lock-release");
+        {
+            let _lock = acquire_pin_root_lock(&scratch.0).expect("the lock is taken");
+        }
+        acquire_pin_root_lock(&scratch.0).expect("the lock is free again once its guard dropped");
+    }
+
+    #[test]
+    fn the_holder_parser_reads_the_flock_line_and_skips_the_rest() {
+        // The /proc/locks line shape: `id: TYPE MODE OP pid maj:min:ino start end`.
+        let locks = concat!(
+            "1: FLOCK ADVISORY WRITE 4242 00:1a:1182367 0 EOF\n",
+            // a POSIX lock on the same inode is not the flock holder
+            "2: POSIX ADVISORY WRITE 555 00:1a:1182367 0 EOF\n",
+            // a flock on a different inode belongs to someone else
+            "3: FLOCK ADVISORY WRITE 777 00:1a:999 0 EOF\n",
+        );
+        assert_eq!(flock_holder_pids(locks, "00:1a", 1182367), vec![4242]);
+        assert_eq!(flock_holder_pids(locks, "00:1a", 999), vec![777]);
+        assert!(flock_holder_pids(locks, "00:1b", 1182367).is_empty());
+        assert!(flock_holder_pids("not a locks line\n", "00:1a", 1).is_empty());
     }
 }
