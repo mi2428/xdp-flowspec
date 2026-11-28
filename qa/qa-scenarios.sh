@@ -5611,3 +5611,107 @@ scenario_s74() {
         fail "$name" "$reason"
     fi
 }
+
+scenario_s75() {
+    name="S75 default-instance-unconditional"
+    # F080-12: every SAFI-133 adapter path addresses the `default` instance by
+    # name (the dump that opens each reconcile cycle, the cycle's commit, the
+    # post-commit read-back), so the instance must exist even when the
+    # operator's table maps no interface to it. The batch table maps fs-a to
+    # `default`, so this scenario restarts the agent with a table that maps
+    # only fs-e and then drives a real gobgpd through the adapter: with the
+    # store missing, the adapter's dump is refused with `unknown_vrf` (a
+    # "reading the agent's rule set failed" warning per poll in
+    # sync.rs::default_view) and the injected route never reaches the agent.
+    s75_table=/tmp/s75-vrf.json
+    cat >"$s75_table" <<'EOF'
+{
+  "ifaces": [{"iface": "fs-e", "vrf": "blue"}],
+  "rds": []
+}
+EOF
+    s75_ifaces=$AGENT_IFACES
+    s75_opts=$AGENT_OPTS
+    AGENT_IFACES="--iface fs-e"
+    AGENT_OPTS="--vrf-table $s75_table"
+    started=no
+    if restart_agent; then started=yes; fi
+
+    # The agent's answer for the instance the adapter's dump names. With the
+    # store missing this is exit 1 with "error: unknown_vrf".
+    default_ok=no
+    default_out=$(ctl --vrf default dump 2>&1)
+    default_rc=$?
+    if [ "$default_rc" -eq 0 ] && printf '%s\n' "$default_out" | grep -q '^vrf: default'; then
+        default_ok=yes
+    fi
+    installed=no
+    dump_failures=0
+    gobgp_ok=no
+    if [ "$started" = yes ] && [ "$default_ok" = yes ]; then
+        write_gobgpd_conf
+        "$GOBGPD" -f /tmp/gobgpd.conf --api-hosts 127.0.0.1:50051 --pprof-disable \
+            --metrics-path= >/tmp/s75-gobgpd.log 2>&1 &
+        gobgpd_pid=$!
+        tries=0
+        while [ "$tries" -lt 15 ]; do
+            if "$INJECT" --gobgp 127.0.0.1:50051 --family v4 list >/tmp/s75-list.log 2>&1; then
+                gobgp_ok=yes
+                break
+            fi
+            kill -0 "$gobgpd_pid" 2>/dev/null || break
+            tries=$((tries + 1))
+            sleep 1
+        done
+        if [ "$gobgp_ok" = yes ]; then
+            "$ADAPTER" --gobgp 127.0.0.1:50051 --agent "$SOCK" --family v4 --poll-secs 1 >/tmp/s75-adapter.log 2>&1 &
+            adapter_pid=$!
+            "$INJECT" --gobgp 127.0.0.1:50051 --family v4 add \
+                --nlri 060120c0a86409 --action '[{"kind":"discard"}]' >/tmp/s75-inject.log 2>&1
+            tries=0
+            while [ "$tries" -lt 8 ]; do
+                if ctl --vrf default dump 2>/dev/null | grep -q '"192.168.100.9"'; then
+                    installed=yes
+                    break
+                fi
+                tries=$((tries + 1))
+                sleep 1
+            done
+            dump_failures=$(grep -c "reading the agent's rule set failed" /tmp/s75-adapter.log 2>/dev/null || true)
+            kill "$adapter_pid" 2>/dev/null
+            wait "$adapter_pid" 2>/dev/null
+            adapter_pid=""
+        fi
+        kill "$gobgpd_pid" 2>/dev/null
+        wait "$gobgpd_pid" 2>/dev/null
+        gobgpd_pid=""
+    fi
+    ctl --vrf default flush >/dev/null 2>&1
+    ctl --vrf default commit >/dev/null 2>&1
+
+    # The batch topology comes back whatever this scenario proved: the scenario
+    # runs last, but one that hands its successor a different agent is how a
+    # failure hides inside the next one.
+    AGENT_IFACES=$s75_ifaces
+    AGENT_OPTS=$s75_opts
+    restored=no
+    if restart_agent; then restored=yes; fi
+
+    hint "S75 default dump: $(printf '%s\n' "$default_out" | head -n1) adapter-dump-failures=${dump_failures:-0} installed=$installed restored=$restored"
+    reason=""
+    [ "$started" = yes ] || reason="$reason agent-refused-the-no-default-table:[$(tail -1 "$AGENT_LOG" 2>/dev/null)]"
+    [ "$default_ok" = yes ] || reason="$reason default-dump-refused:[$(printf '%s' "$default_out" | tail -1)]"
+    # The adapter leg only ran when the two above held; a skipped leg is
+    # already reported by the reason that skipped it.
+    if [ "$started" = yes ] && [ "$default_ok" = yes ]; then
+        [ "$gobgp_ok" = yes ] || reason="$reason gobgpd-never-answered:[$(tail -1 /tmp/s75-gobgpd.log 2>/dev/null)]"
+        [ "$installed" = yes ] || reason="$reason adapter-never-installed-into-default:[$(tail -1 /tmp/s75-adapter.log 2>/dev/null)]"
+        [ "${dump_failures:-0}" -eq 0 ] || reason="$reason adapter-dump-failures=$dump_failures (the SAFI-133 cycle could not read default)"
+    fi
+    [ "$restored" = yes ] || reason="$reason batch-agent-not-restored:[$(tail -1 "$AGENT_LOG" 2>/dev/null)]"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}

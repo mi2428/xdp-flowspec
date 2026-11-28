@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
-use flowspec_common::vrf::VrfTable;
+use flowspec_common::vrf::{VrfTable, DEFAULT_VRF};
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::Mutex;
 use tracing_subscriber::EnvFilter;
@@ -86,6 +86,14 @@ async fn main() -> Result<()> {
             .as_ref()
             .map(|(path, table)| (path.as_path(), table)),
     )?;
+    // What this process loads: the plan's instances plus an unconditional
+    // `default` (F080-12). Every SAFI-133 adapter path addresses `default` by
+    // name — the dump that opens each reconcile cycle, the cycle's commit and
+    // its post-commit read-back — so the store must exist whatever the
+    // operator's table says about interfaces. An instance with no interfaces
+    // attaches nothing; the rules it holds are enforced as soon as a later
+    // start maps an interface to it, because the pins carry them.
+    let instance_names = load_order(&plan);
     let redirect = match &args.redirect_table {
         Some(path) => Some((
             path.clone(),
@@ -112,14 +120,15 @@ async fn main() -> Result<()> {
     // Every instance is loaded (maps, tiers and entry programs verified)
     // before the first interface is attached: a load failure must not leave
     // some interfaces policed by a process that is about to exit.
-    let mut instances = Vec::with_capacity(plan.len());
+    let mut instances = Vec::with_capacity(instance_names.len());
     // A reused pin set still serves the rule set a previous process published,
     // and an upgrade from a release that pinned fewer maps hands this one an
     // empty containment plan. The read-back and the walk's rebuild run here,
     // before the first attach, so no packet meets a walk that cannot see the
     // rules; the store adopts the same read-back once the interfaces are up.
     let mut pinned: BTreeMap<String, backend::PinnedImage> = BTreeMap::new();
-    for (name, _) in plan.instances() {
+    for name in &instance_names {
+        let name = name.as_str();
         let dir = vrf::pin_dir(&pin_root, name);
         let loading = Instant::now();
         let mut loaded =
@@ -208,6 +217,29 @@ async fn main() -> Result<()> {
     control.abort();
     remove_socket(&socket).await;
     Ok(())
+}
+
+/// The instances one start loads: the attach plan's, plus `default` when the
+/// operator's table mapped no interface to it.
+///
+/// `default` is unconditional because the SAFI-133 adapter addresses that
+/// name every reconcile cycle (F080-12). The plan itself stays
+/// interface-derived — it is what the attach step walks — so the extra
+/// instance is added only to the load list, and any interfaces `default`
+/// polices still come from the plan.
+fn load_order(plan: &vrf::AttachPlan) -> Vec<String> {
+    // The plan's instances, plus `default` when it is not among them.
+    let mut names = Vec::with_capacity(plan.len() + 1);
+    for (name, _) in plan.instances() {
+        names.push(name.to_owned());
+    }
+    if !names.iter().any(|name| name == DEFAULT_VRF) {
+        // The plan is byte-ordered, so the added instance joins that one
+        // sequence instead of always trailing it.
+        names.push(DEFAULT_VRF.to_owned());
+        names.sort_unstable();
+    }
+    names
 }
 
 fn init_tracing(level: &str) -> Result<()> {
@@ -424,6 +456,43 @@ async fn hook_watch_outcome(handle: Option<tokio::task::JoinHandle<Result<()>>>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn plan_for(raw: &str, ifaces: &[&str]) -> crate::vrf::AttachPlan {
+        let table = VrfTable::parse(raw).expect("the table parses");
+        let path = Path::new("/etc/flowspec/vrf-table.json");
+        let list: Vec<String> = ifaces.iter().map(|iface| (*iface).to_owned()).collect();
+        vrf::build_attach_plan(&list, Some((path, &table))).expect("the plan builds")
+    }
+
+    // F080-12: every SAFI-133 adapter path addresses `default` by name, so the
+    // load list carries it even when the table maps no interface to it.
+    #[test]
+    fn the_default_instance_is_loaded_without_an_interface_mapping() {
+        let plan = plan_for(
+            r#"{"ifaces": [{"iface": "fs-e", "vrf": "blue"}]}"#,
+            &["fs-e"],
+        );
+        assert_eq!(
+            load_order(&plan),
+            vec!["blue".to_owned(), DEFAULT_VRF.to_owned()],
+            "byte order, with `default` present and no interface behind it"
+        );
+    }
+
+    #[test]
+    fn a_table_that_maps_default_loads_it_once() {
+        let plan = plan_for(
+            r#"{"ifaces": [
+                {"iface": "fs-a", "vrf": "default"},
+                {"iface": "fs-e", "vrf": "blue"}
+            ]}"#,
+            &["fs-a", "fs-e"],
+        );
+        assert_eq!(
+            load_order(&plan),
+            vec!["blue".to_owned(), DEFAULT_VRF.to_owned()]
+        );
+    }
 
     // The watchdog's decision function: the whole liveness feature hangs on
     // these three classifications (F080-32).
