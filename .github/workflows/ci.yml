@@ -5,18 +5,14 @@ name: CI
 # at publish time), not sandboxing here.
 'on':
   push:
-    branches: [main]
+    branches: [main, develop]
     paths: &paths
       - 'crates/**'
-      - '.cargo/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
-      - 'rustfmt.toml'
-      - '.rustfmt.toml'
-      - 'clippy.toml'
-      - '.clippy.toml'
       - 'scripts/gate.sh'
+      - 'qa/**'
       - '.github/workflows/ci.yml'
       - '.github/workflows/actions.lock'
   pull_request:
