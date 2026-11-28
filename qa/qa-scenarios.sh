@@ -6840,7 +6840,7 @@ start_gobgpd_v6() {
 # The framed IPv6 FlowSpec NLRI: [len=0x15][type 01 = dst-prefix][plen 0x80]
 # [fd00:100::2][type 03 = IP protocol][op 0x81 = end + len-1][17 = UDP]. The
 # v4 twin is S7's 060120c0a86402.
-S81_V6_NLRI=1580fd0001000000000000000000000002038111
+S81_V6_NLRI=16018000fd0001000000000000000000000002038111
 
 scenario_s81() {
     name="S81 ipv6-flowspec-family"
@@ -6945,7 +6945,7 @@ start_gobgpd_vpn6() {
 # The framed VPN IPv6 FlowSpec NLRI: [len=0x1d][RD 0002:fde8:1 = as2:65000:1,
 # the blue mapping][type 01][plen 0x80][fd00:100::2][type 03][op 0x81][17].
 # The v4 twin is S39's 110000fde8000000010120c0a86402038111.
-S82_VPN6_NLRI=1d0002fde8000000010180fd0001000000000000000000000002038111
+S82_VPN6_NLRI=1e0002fde800000001018000fd000100000000000000000000000002038111
 
 scenario_s82() {
     name="S82 vpn-v6-rd-control-plane"
@@ -7065,7 +7065,7 @@ scenario_s83() {
         >/tmp/s83-adapter.log 2>&1 &
     adapter_pid=$!
     "$INJECT" --gobgp 127.0.0.1:50051 --family v4 add \
-        --nlri 060120c0a8640f --action '[{"kind":"redirect","target-as2":{"asn":65000,"local":9}}]' \
+        --nlri 060120c0a8640f --action '[{"kind":"redirect","redirect_id":9,"ifindex":99}]' \
         >/tmp/s83-inject.log 2>&1
     inject_rc=$?
     unsat=no
