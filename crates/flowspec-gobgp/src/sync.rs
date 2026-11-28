@@ -1362,20 +1362,28 @@ impl Reconciler {
             return;
         }
         let hex = converted.nlri_hex.clone();
+        // The withdrawal goes first: the store's add-time refusal reads the
+        // staged set, and a same-match rule with a different action list is
+        // refused while it is still staged (F080-02). Staging the removal
+        // first frees the match (the store does not hold a rule staged for
+        // removal), so the replacement stages over it and the cycle's one
+        // commit lands the withdrawal and the new policy together. Only a
+        // full table needs the opposite order: the staging set cannot hold
+        // both rules, so the removal goes first and frees the slot the
+        // replacement needs.
+        let unowned = self.unowned_among(&hex, DEFAULT_VRF, old_ids);
+        self.withdraw_ids(agent, &hex, old_ids, None, &unowned, staged)
+            .await;
         match agent.stage_add_rule(converted.rule.clone()).await {
             Ok(AddOutcome::Installed { rule_id, vrf }) => {
                 let vrf = vrf.unwrap_or_else(|| DEFAULT_VRF.to_owned());
-                let unowned = self.unowned_among(&hex, &vrf, old_ids);
                 self.adopt(&converted, &vrf, rule_id, rd, unowned.clone(), staged);
-                self.withdraw_ids(agent, &hex, old_ids, Some(rule_id), &unowned, staged)
-                    .await;
             }
             Ok(AddOutcome::TableFull) => {
                 tracing::warn!(
                     nlri_hex = %hex,
                     "the rule table is full; withdrawing the old rule before installing its replacement"
                 );
-                let unowned = self.unowned_among(&hex, DEFAULT_VRF, old_ids);
                 self.withdraw_ids(agent, &hex, old_ids, None, &unowned, staged)
                     .await;
                 self.installed.remove(&hex);
@@ -1714,6 +1722,14 @@ impl Reconciler {
 
 impl View {
     fn new(vrf: String, rules: Vec<flowspec_common::proto::DumpedRule>) -> Self {
+        eprintln!(
+            "VIEW-DUMP vrf={vrf} rules={} hexes={:?}",
+            rules.len(),
+            rules
+                .iter()
+                .map(|dumped| dumped.rule.nlri_hex.clone())
+                .collect::<Vec<_>>()
+        );
         let mut states: HashMap<String, AgentState> = HashMap::new();
         let mut by_id: HashMap<u32, (Option<String>, Vec<ActionJson>)> = HashMap::new();
         for dumped in rules {

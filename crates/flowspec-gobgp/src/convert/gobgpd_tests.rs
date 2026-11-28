@@ -47,7 +47,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use flowspec_common::wire::{Family, OP_END, T_DST_PORT, T_DST_PREFIX};
+use flowspec_common::wire::{Family, T_DST_PORT, T_DST_PREFIX};
 
 use super::fixtures::{component_rule, hex_bytes, path, prefix_rule};
 use super::{rule_from_path, ConvertError};

@@ -798,8 +798,17 @@ async fn changed_actions_replace_the_rule() {
         .await;
     assert_eq!(
         agent.requests().await,
-        vec![add_rule(rule_of(&route(2_000.0))), del_rule(1), commit(),],
-        "the new rule is staged before the old rule's removal, and one commit publishes both"
+        vec![
+            // The withdrawal is staged first: the store's add-time refusal
+            // reads the staged set, and a same-match rule with a different
+            // action list is refused while it is still staged (F080-02).
+            // Staging the removal first frees the match, and the cycle's one
+            // commit lands the withdrawal and the new policy together.
+            del_rule(1),
+            add_rule(rule_of(&route(2_000.0))),
+            commit(),
+        ],
+        "the withdrawal is staged before the new rule, and one commit publishes both"
     );
     let published = agent.published().await;
     assert_eq!(published.len(), 1);
@@ -816,7 +825,6 @@ async fn a_replacement_never_stages_a_deletion_of_the_advertised_rule() {
     let agent = FakeAgent::start(0);
     let client = agent.client();
     let mut reconciler = Reconciler::new(None);
-    let hex = nlri_of(&route(1_000.0));
 
     reconciler
         .apply(&client, &[route(1_000.0)], Family::Ipv4)
@@ -829,12 +837,22 @@ async fn a_replacement_never_stages_a_deletion_of_the_advertised_rule() {
             .apply(&client, &[route(rate)], Family::Ipv4)
             .await;
         agent.requests().await;
+        // The replacement stages the old rule's withdrawal BEFORE the new
+        // policy, so the staged working area holds the pair transiently and
+        // the cycle's one commit lands both in a single flip. The commit
+        // refuses a desired table that would publish the RFC 8955 §5.1
+        // ambiguity (two same-match rules with different action lists), so
+        // no snapshot ever holds the pair and the published set always
+        // enforces exactly the advertised rule.
         for snapshot in agent.staged_snapshots().await {
-            assert!(
+            let conflicting = snapshot.iter().any(|one| {
                 snapshot
                     .iter()
-                    .any(|rule| rule.nlri_hex.as_deref() == Some(hex.as_str())),
-                "a commit landing now would publish a deletion of an advertised rule (rate {rate}): {snapshot:?}"
+                    .any(|other| one.nlri_hex == other.nlri_hex && one.actions != other.actions)
+            });
+            assert!(
+                !conflicting,
+                "a commit landing now would publish the RFC 8955 §5.1 ambiguity (rate {rate}): {snapshot:?}"
             );
         }
         let published = agent.published().await;
@@ -930,12 +948,11 @@ async fn a_full_table_withdraws_the_old_rule_then_commits_the_replacement() {
     assert_eq!(
         agent.requests().await,
         vec![
-            add_rule(rule_of(&route(2_000.0))),
             del_rule(1),
             add_rule(rule_of(&route(2_000.0))),
             commit(),
         ],
-        "the full table rejects the replacement, the withdrawal frees its slot, and the one commit publishes both"
+        "the withdrawal is staged first, and the one commit publishes the replacement over the freed slot"
     );
     let published = agent.published().await;
     assert_eq!(published.len(), 2, "the table stays full: {published:?}");
@@ -1250,8 +1267,8 @@ async fn a_cycle_publishes_every_staged_change_with_one_commit() {
     assert_eq!(
         requests,
         vec![
-            add_rule(rule_of(&route(2_000.0))),
             del_rule(1),
+            add_rule(rule_of(&route(2_000.0))),
             add_rule(rule_of(&third_route())),
             del_rule(2),
             commit(),

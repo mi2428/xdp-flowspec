@@ -173,15 +173,19 @@ pub(crate) enum StoreError {
     /// The policy the rule states is already held by this instance, under the
     /// carried rule id (a second RD mapped to the same VRF states it again).
     Duplicate(u32),
-    /// The instance already holds a rule matching byte-identical traffic with
-    /// a different action list, under the carried rule id.
+    /// The desired table a commit was asked to publish holds two or more
+    /// rules matching byte-identical traffic with different action lists,
+    /// under the carried rule ids.
     ///
     /// RFC 8955 §5.1 orders a packet's matching rules independently of the
     /// order they were installed, and two rules with the same components have
     /// no precedence between them: the published order falls back to the slot
-    /// id, so the action a packet gets would depend on which add arrived
-    /// first. The store refuses the second rule instead of publishing that.
-    ConflictingAction(u32),
+    /// id, so the action a packet gets would depend on which rule landed in
+    /// which slot. The commit refuses to publish that set instead; the staged
+    /// working area may hold the pair transiently (a replacement stages its
+    /// withdrawal and its new policy one commit apart), and the caller
+    /// resolves it by deleting all but one before the next commit.
+    ConflictingAction(Vec<u32>),
     TableFull,
     IdExhausted,
     UnknownRule(u32),
@@ -207,7 +211,10 @@ impl StoreError {
     pub(crate) const fn code(&self) -> &'static str {
         match self {
             Self::InvalidRule(_) | Self::Duplicate(_) => "invalid_rule",
-            Self::ConflictingAction(_) => "conflicting_action",
+            Self::ConflictingAction(ids) => {
+                let _ = ids;
+                "conflicting_action"
+            }
             Self::TableFull => "rule_table_full",
             Self::IdExhausted => "rule_id_exhausted",
             Self::UnknownRule(_) => "unknown_rule",
@@ -226,9 +233,10 @@ impl fmt::Display for StoreError {
                 formatter,
                 "the rule duplicates rule {rule_id} (same family, components and actions)"
             ),
-            Self::ConflictingAction(rule_id) => write!(
+            Self::ConflictingAction(ids) => write!(
                 formatter,
-                "the rule matches the same traffic as rule {rule_id} (same family and components) with a different action list, so which action wins would depend on arrival order"
+                "the desired table holds rules {} (same family and components) with different action lists, so which action wins would depend on arrival order; delete all but one of them",
+                ids.iter().map(u32::to_string).collect::<Vec<_>>().join(", ")
             ),
             Self::TableFull => write!(formatter, "the rule table already holds {MAX_RULES} rules"),
             Self::IdExhausted => formatter.write_str("the rule id space is exhausted"),
@@ -557,25 +565,17 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
         // rule carries no RD at all, and the snapshot's re-add binds the RD
         // into the held rule, so a later del --rd finds it instead of
         // refusing a coverage the rule never carried.
-        //
-        // The same match with a DIFFERENT action list is refused rather than
-        // staged: see [`HeldMatch::ConflictingAction`].
-        if let Some(held) = self.held_match(
+        // The exact duplicate binds the RD instead of staging a second copy;
+        // a same-match rule with a DIFFERENT action list stages alongside it:
+        // the staged working area may hold such a pair transiently (a
+        // replacement stages its withdrawal and its new policy one commit
+        // apart), so the ambiguity is refused where it would publish - at the
+        // commit, which checks the whole desired table.
+        if let Some(duplicate) = self.duplicate_of(
             &prepared.entry,
             &prepared.redirects,
             &prepared.pending_redirects,
         ) {
-            let duplicate = match held {
-                HeldMatch::Duplicate(duplicate) => duplicate,
-                // Two rules that match the same traffic with different actions
-                // have no precedence between them, so the published order
-                // would decide the action by arrival. The refusal is the
-                // boundary: an operator who means to change the policy
-                // deletes the held rule first.
-                HeldMatch::ConflictingAction(held) => {
-                    return Err(StoreError::ConflictingAction(held));
-                }
-            };
             if let Some(rd) = prepared.rd {
                 if let Some(position) = self
                     .staged
@@ -753,6 +753,32 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
     pub(crate) async fn commit(&mut self) -> Result<CommitOutcome, StoreError> {
         self.refresh_redirect_table().await;
         self.wait_out_grace().await?;
+
+        // The desired table must never publish the RFC 8955 §5.1 ambiguity:
+        // two rules that match the same traffic with different action lists
+        // have no precedence between them, so the published order would decide
+        // the action by arrival. The staged working area may hold such a pair
+        // transiently (a replacement stages its withdrawal and its new policy
+        // one commit apart), so the check runs here, on the table the commit
+        // is about to publish, and refuses the whole commit instead.
+        let mut conflicts: Vec<u32> = Vec::new();
+        for (index, rule) in self.staged.iter().enumerate() {
+            if conflicts.contains(&rule.id) {
+                continue;
+            }
+            for other in &self.staged[index + 1..] {
+                if same_match(&rule.entry, &other.entry) && !same_actions(&rule.entry, &other.entry)
+                {
+                    conflicts.push(rule.id);
+                    conflicts.push(other.id);
+                }
+            }
+        }
+        if !conflicts.is_empty() {
+            conflicts.sort_unstable();
+            conflicts.dedup();
+            return Err(StoreError::ConflictingAction(conflicts));
+        }
 
         let active = self.backend.active_index()?;
         let buffer = match active {
@@ -1052,58 +1078,40 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
         })
     }
 
-    /// The staged or published rule that already holds the candidate's match,
-    /// if any, classified by whether it states the same policy.
+    /// The id of a staged rule with this exact entry and redirect resolution,
+    /// or of a published rule that is not staged for removal.
     ///
-    /// The staged set is consulted first, because it is the desired table: a
-    /// staged add or replacement speaks for the published rule it shadows, and
-    /// a rule staged for removal hides its published self.
-    fn held_match(
+    /// A same-match rule with a DIFFERENT action list is not a duplicate: the
+    /// staged working area may hold such a pair transiently (a replacement
+    /// stages its withdrawal and its new policy one commit apart), and the
+    /// ambiguity is refused where it would publish - at the commit, which
+    /// checks the whole desired table.
+    fn duplicate_of(
         &self,
         entry: &FsRuleEntry,
         redirects: &[(u32, u32)],
         pending_redirects: &[u32],
-    ) -> Option<HeldMatch> {
-        let classify = |rule: &StagedRule| {
-            if !same_match(&rule.entry, entry) {
-                return None;
-            }
-            if rule.entry == *entry
+    ) -> Option<u32> {
+        let same = |rule: &StagedRule| {
+            rule.entry == *entry
                 && same_redirects(
                     &rule.redirects,
                     redirects,
                     &rule.pending_redirects,
                     pending_redirects,
                 )
-            {
-                Some(HeldMatch::Duplicate(rule.id))
-            } else if !same_actions(&rule.entry, entry) {
-                Some(HeldMatch::ConflictingAction(rule.id))
-            } else {
-                // the stored and the candidate entry are identical, and they
-                // differ only in how their redirect ids resolve: the REDIR map
-                // takes one resolution per id, so `published_redirects`
-                // refuses the pair at commit if the two disagree
-                None
-            }
         };
-        self.staged.iter().find_map(classify).or_else(|| {
-            self.active
-                .iter()
-                .filter(|active| !self.staged.iter().any(|staged| staged.id == active.id))
-                .find_map(classify)
-        })
+        self.staged
+            .iter()
+            .find(|rule| same(rule))
+            .or_else(|| {
+                self.active
+                    .iter()
+                    .filter(|active| !self.staged.iter().any(|staged| staged.id == active.id))
+                    .find(|active| same(active))
+            })
+            .map(|rule| rule.id)
     }
-}
-
-/// What the stored set holds for a candidate rule's match.
-enum HeldMatch {
-    /// The same rule word for word: same family, components, actions and
-    /// redirect resolutions.
-    Duplicate(u32),
-    /// The same match with a different action list, which RFC 8955 §5.1 has no
-    /// way to order.
-    ConflictingAction(u32),
 }
 
 /// Whether two entries match the same traffic, i.e. whether RFC 8955 §5.1 has
