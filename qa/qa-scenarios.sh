@@ -4887,3 +4887,97 @@ scenario_s67() {
         fail "$name" "$reason"
     fi
 }
+
+scenario_s68() {
+    name="S68 adapter-restart-safi133-sweep"
+    # test F080-08: a SAFI-133 route withdrawn from BGP while the adapter was
+    # down stays enforced until the restarted adapter's first poll sweeps it.
+    # The sweep may only touch rules the adapter can prove it installed, which
+    # is what the ownership state the previous process persisted across the
+    # restart carries: without it the fresh process cannot attribute the rule
+    # and the discard would keep policing.
+    write_gobgpd_conf
+    "$GOBGPD" -f /tmp/gobgpd.conf --api-hosts 127.0.0.1:50051 --pprof-disable \
+        --metrics-path= >/tmp/s68-gobgpd.log 2>&1 &
+    gobgpd_pid=$!
+    ready=no
+    tries=0
+    while [ "$tries" -lt 15 ]; do
+        if "$INJECT" --gobgp 127.0.0.1:50051 --family v4 list >/tmp/s68-list.log 2>&1; then
+            ready=yes
+            break
+        fi
+        kill -0 "$gobgpd_pid" 2>/dev/null || break
+        tries=$((tries + 1))
+        sleep 1
+    done
+    if [ "$ready" != yes ]; then
+        fail "$name" "the gobgpd API never answered: $(tail -1 /tmp/s68-gobgpd.log)"
+        return
+    fi
+    "$ADAPTER" --gobgp 127.0.0.1:50051 --agent "$SOCK" --family v4 --poll-secs 1 >/tmp/s68-adapter.log 2>&1 &
+    adapter_pid=$!
+    "$INJECT" --gobgp 127.0.0.1:50051 --family v4 add \
+        --nlri 060120c0a86402 --action '[{"kind":"discard"}]' >/tmp/s68-inject.log 2>&1
+    injected=$?
+    shown=no
+    tries=0
+    while [ "$tries" -lt 8 ]; do
+        if ctl dump 2>/dev/null | grep -q "\"$B_IP\""; then
+            shown=yes
+            break
+        fi
+        tries=$((tries + 1))
+        sleep 1
+    done
+    recv_in_netns --port 9999 --timeout 3 --expect 0 >/tmp/s68-pre.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 9999 --count 20 >/dev/null 2>&1
+    if wait "$recv_pid"; then pre=ok; else pre=bad; fi
+
+    # the adapter restarts, and the route is withdrawn from BGP while it is
+    # down, so only a first poll that sweeps can stop the policing
+    kill "$adapter_pid" 2>/dev/null
+    wait "$adapter_pid" 2>/dev/null
+    "$INJECT" --gobgp 127.0.0.1:50051 --family v4 del \
+        --nlri 060120c0a86402 --action '[{"kind":"discard"}]' >/tmp/s68-del.log 2>&1
+    withdrawn=$?
+
+    "$ADAPTER" --gobgp 127.0.0.1:50051 --agent "$SOCK" --family v4 --poll-secs 1 >/tmp/s68-adapter2.log 2>&1 &
+    adapter_pid=$!
+    swept=no
+    tries=0
+    while [ "$tries" -lt 10 ]; do
+        if ! ctl dump 2>/dev/null | grep -q "\"$B_IP\""; then
+            swept=yes
+            break
+        fi
+        tries=$((tries + 1))
+        sleep 1
+    done
+    recv_in_netns --port 9999 --timeout 3 --expect 20 >/tmp/s68-post.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 9999 --count 20 >/dev/null 2>&1
+    if wait "$recv_pid"; then post=ok; else post=bad; fi
+
+    kill "$adapter_pid" "$gobgpd_pid" 2>/dev/null
+    wait "$adapter_pid" 2>/dev/null
+    wait "$gobgpd_pid" 2>/dev/null
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    reason=""
+    [ "$injected" -eq 0 ] || reason="$reason inject-failed:$(tail -1 /tmp/s68-inject.log)"
+    [ "$withdrawn" -eq 0 ] || reason="$reason withdraw-failed:$(tail -1 /tmp/s68-del.log)"
+    [ "$shown" = yes ] || reason="$reason adapter-never-installed:$(tail -1 /tmp/s68-adapter.log)"
+    [ "$pre" = ok ] || reason="$reason discard-not-applied-before-restart:$(last_recv /tmp/s68-pre.log)"
+    [ "$swept" = yes ] || reason="$reason sweep-never-withdrew:$(tail -2 /tmp/s68-adapter2.log)"
+    [ "$post" = ok ] || reason="$reason stale-rule-still-policing:$(last_recv /tmp/s68-post.log)"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
