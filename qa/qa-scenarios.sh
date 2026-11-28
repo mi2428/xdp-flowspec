@@ -1482,11 +1482,19 @@ scenario_s27() {
     send_flow --port 7351 --count 50 >/dev/null 2>&1
     if wait "$recv_pid"; then delivered=ok; else delivered=bad; fi
     arrived_on=$(sed -n 's/^RECV count=[0-9][0-9]* tos_first=[^ ]* tos_set=[^ ]* in_ifindex=\([0-9]*\).*/\1/p' /tmp/s27.log)
+    # The fail-open's data-plane half, asserted: the comment above says the
+    # rule's passed counter still advances - without the assertion the
+    # scenario could pass with a rule that never matched at all (the delivered
+    # count alone cannot tell a kernel drop from a rule that never saw the
+    # packet, because nothing delivers in either case).
+    passed=$(rule_stat "$id" 3)
     ctl del "$id" >/dev/null 2>&1
     ctl commit >/dev/null 2>&1
 
     reason=""
     [ "$delivered" = bad ] || reason="$reason unreachable-target-delivered:$(last_recv /tmp/s27.log)"
+    [ "${passed:-0}" -eq 50 ] 2>/dev/null ||
+        reason="$reason the-passed-counter-never-advanced=${passed:-unreadable}-want=50 (the data plane must have passed every packet the kernel then dropped)"
     case "$arrived_on" in
     '' | 0) ;;
     *) reason="$reason arrived-on=$arrived_on (kernel forwarded the unresolvable redirect?)" ;;
@@ -2254,6 +2262,24 @@ EOF
     ctl commit >/dev/null 2>&1
     $IP link del fs-r 2>/dev/null
 
+    # The teardown reset (T080-38, F080-50): the redirect table is a
+    # startup argument, so the reset is a restart without it - every later
+    # scenario must not inherit this one's mapping. The reset proof: a
+    # redirect rule whose target the (now absent) table cannot resolve
+    # stays unpublished with the skip warning, exactly the unlisted-target
+    # behavior this scenario pinned with the table in place.
+    if ! restart_agent; then
+        fail "$name" "the reset restart (without --redirect-table) failed: $(tail -2 \"$AGENT_LOG\")"
+        return
+    fi
+    id_reset=$(add_rule '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":7364}]' '[{"kind":"redirect","redirect_id":9,"ifindex":1}]' 2>/tmp/s37-reset.err) || id_reset=""
+    ctl commit >/tmp/s37-reset-commit.log 2>&1
+    published_reset=$(ctl dump 2>/dev/null | grep -c '7364' || true)
+    warned_reset=$(log_count 'cannot resolve' "$AGENT_LOG" 2>/dev/null)
+    ctl del "${id_reset:-0}" >/dev/null 2>&1
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
     reason=""
     [ -n "$id_a" ] || reason="$reason target-1-rejected:$(cat /tmp/s37-a.err)"
     [ -n "$id_b" ] || reason="$reason target-2-rejected:$(cat /tmp/s37-b.err)"
@@ -2814,6 +2840,14 @@ scenario_s40() {
     ctl flush >/dev/null 2>&1
     ctl commit >/dev/null 2>&1
     match='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32}]'
+    # The negative control: a rule on an address no forged frame carries. Its
+    # Dropped counter must stay 0 through every burst below - if the forge's
+    # frames bled into an unrelated rule's counters, the per-encapsulation
+    # assertions above would pass on leakage instead of classification.
+    id_neg=$(add_rule '[{"type":"dst-prefix","addr":"192.0.2.1","prefix_len":32}]' '[{"kind":"discard"}]') || {
+        fail "$name" "the agent rejected the negative-control rule"
+        return
+    }
     reason=""
     for spec in "qinq 7401" "mpls 7402" "pppoe 7403"; do
         set -- $spec
@@ -2837,13 +2871,25 @@ scenario_s40() {
         else
             forge_rc=0
         fi
+        recv_in_netns --bind "$B_IP" --port "$port" --timeout 2 --expect 0 >/tmp/s40-$encap-verdict.log 2>&1 &
+        recv_pid=$!
+        sleep 1
+        forge_send --port "$port" --count 20 --pps 100 --encap "$encap" >/dev/null 2>&1 || true
+        if wait "$recv_pid"; then verdict=ok; else verdict=bad; fi
         dropped=$(rule_stat "$id" 5)
         matched=$(rule_stat "$id" 2)
+        neg_dropped=$(rule_stat "$id_neg" 5)
         ctl del "$id" >/dev/null 2>&1
         ctl commit >/dev/null 2>&1
+        [ "$verdict" = ok ] || reason="$reason $encap-verdict=$verdict (the drop rule's frames must never deliver): $(last_recv /tmp/s40-$encap-verdict.log)"
+        dropped=$(rule_stat "$id" 5)
+        matched=$(rule_stat "$id" 2)
         [ "$dropped" = 20 ] || reason="$reason $encap-dropped=$dropped-want=20(forge_rc=$forge_rc log=$(tail -1 /tmp/s40-$encap-send.log))"
         [ "$matched" = 20 ] || reason="$reason $encap-matched=$matched-want=20(forge_rc=$forge_rc)"
+        [ "$neg_dropped" = 0 ] || reason="$reason $encap-negative-control-leaked=$neg_dropped-want=0"
     done
+    ctl del "$id_neg" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
     if [ -z "$reason" ]; then
         pass "$name"
     else
@@ -4644,7 +4690,19 @@ scenario_s63() {
         done
     ) &
     fill_pid=$!
-    sleep 1
+    # The non-vacuous guard (T080-36, F080-47): the kill must land on a
+    # NON-EMPTY staged set, or the "nothing survived" assertions below pass
+    # on an empty stage and prove nothing. Poll the staged rows until the
+    # fill has visibly landed (20 rules), then kill.
+    staged_before=0
+    tries=0
+    while [ "$tries" -lt 100 ]; do
+        staged_before=$(ctl dump 2>/dev/null | sed -n '/^staged:$/,$p' | grep -c '"rule_id"' || true)
+        [ "${staged_before:-0}" -ge 20 ] 2>/dev/null && break
+        kill -0 "$fill_pid" 2>/dev/null || break
+        tries=$((tries + 1))
+        sleep 0.2
+    done
     kill -9 "$AGENT_PID" 2>/dev/null
     wait "$AGENT_PID" 2>/dev/null
     kill "$fill_pid" 2>/dev/null
@@ -4677,6 +4735,8 @@ scenario_s63() {
     [ -n "$rebuilt" ] && [ "$rebuilt" -ge 1 ] 2>/dev/null || reason="$reason walk-not-rebuilt=${rebuilt:-unreadable}"
     [ "$rules" = 1 ] || reason="$reason published-after-restart=$rules-want=1 (the staged fill must not survive)"
     [ "$staged_rows" = 0 ] || reason="$reason staged-after-restart=$staged_rows-want=0"
+    [ "${staged_before:-0}" -ge 20 ] 2>/dev/null ||
+        reason="$reason the-staged-fill-was-vacuous=${staged_before:-0}-want-gte-20 (the kill landed before the fill staged anything)"
     [ "$post" = ok ] || reason="$reason post-restart-discard-leaked:$(last_recv /tmp/s63-post.log)"
     [ -n "$second" ] || reason="$reason a-commit-after-the-kill-was-rejected"
     [ "$rules_after" = 2 ] || reason="$reason dump-after-the-recovery-add=$rules_after-want=2"
@@ -6947,6 +7007,133 @@ scenario_s82() {
         reason="$reason the-dump-does-not-carry-the-rd:[$(grep -A2 '"rds"' /tmp/s82-blue-1.txt 2>/dev/null | tail -3 | tr '\n' ' ')]"
     [ "$withdrawn" -eq 0 ] || reason="$reason inject-del-failed:$(tail -1 /tmp/s82-del.log)"
     [ "$gone" = yes ] || reason="$reason the-withdrawn-rule-still-shows-in-the-dump"
+    [ "${published_reset:-0}" -eq 0 ] 2>/dev/null ||
+        reason="$reason the-reset-inherited-the-table (the redirect rule published: $published_reset)"
+    [ -n "${warned_reset:-}" ] && [ "${warned_reset}" -ge 1 ] 2>/dev/null ||
+        reason="$reason the-reset-warning-not-logged=${warned_reset:-unreadable}"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+# --- S83/S84: the exporter fault coverage (T080-37, F080-48/49). The
+# exporter reads the adapter's unsatisfied-state file and the agent's
+# poll health every cycle; these two scenarios drive the degraded states
+# a 0.8.0 reader needs evidence for: a real unsatisfied row reaching a
+# RUNNING exporter, and the stale series with the agent gone.
+
+write_gobgpd_conf_plain() {
+    write_gobgpd_conf
+}
+
+scenario_s83() {
+    name="S83 exporter-unsatisfied-state"
+    # The exporter starts first (it serves whatever the state file holds);
+    # the adapter then reconciles a route whose redirect target the
+    # (absent) table cannot resolve, marks it unsatisfied, publishes the
+    # state file both daemons share, and the exporter's next poll carries
+    # the row - the degraded-coverage proof the plan's F080-48 asks for.
+    if ! start_metrics; then
+        fail "$name" "the metrics endpoint never reported a successful poll: $(tail -1 /tmp/contain-metrics.log 2>/dev/null)"
+        return
+    fi
+    write_gobgpd_conf_plain
+    "$GOBGPD" -f /tmp/gobgpd.conf --api-hosts 127.0.0.1:50051 --pprof-disable \
+        --metrics-path= >/tmp/s83-gobgpd.log 2>&1 &
+    gobgpd_pid=$!
+    ready=no
+    tries=0
+    while [ "$tries" -lt 15 ]; do
+        if "$INJECT" --gobgp 127.0.0.1:50051 --family v4 list >/tmp/s83-list.log 2>&1; then
+            ready=yes
+            break
+        fi
+        kill -0 "$gobgpd_pid" 2>/dev/null || break
+        tries=$((tries + 1))
+        sleep 1
+    done
+    [ "$ready" = yes ] || {
+        fail "$name" "gobgpd never answered"
+        return
+    }
+    # The route's redirect target resolves through --redirect-table, which
+    # the batch's adapter does not run with: the reconcile marks the route
+    # unsatisfied (the resolve_redirects failure path) and publishes it.
+    "$ADAPTER" --gobgp 127.0.0.1:50051 --agent "$SOCK" --family v4 --poll-secs 1 \
+        >/tmp/s83-adapter.log 2>&1 &
+    adapter_pid=$!
+    "$INJECT" --gobgp 127.0.0.1:50051 --family v4 add \
+        --nlri 060120c0a8640f --action '[{"kind":"redirect","target-as2":{"asn":65000,"local":9}}]' \
+        >/tmp/s83-inject.log 2>&1
+    inject_rc=$?
+    unsat=no
+    tries=0
+    while [ "$tries" -lt 20 ]; do
+        wget -q -O /tmp/s83-scrape http://127.0.0.1:9106/metrics 2>/dev/null
+        if grep -q 'flowspec_unsatisfied_rules 1' /tmp/s83-scrape 2>/dev/null; then
+            unsat=yes
+            break
+        fi
+        kill -0 "$adapter_pid" 2>/dev/null || break
+        tries=$((tries + 1))
+        sleep 1
+    done
+    reason=""
+    [ "$inject_rc" -eq 0 ] || reason="$reason the-redirect-route-was-rejected-before-the-adapter:$(tail -1 /tmp/s83-inject.log)"
+    [ "$unsat" = yes ] ||
+        reason="$reason the-unsatisfied-row-never-reached-the-exporter:$(grep -c unsatisfied /tmp/s83-scrape 2>/dev/null || echo 0) rows; adapter: $(tail -1 /tmp/s83-adapter.log 2>/dev/null)"
+    kill "$adapter_pid" "$gobgpd_pid" 2>/dev/null
+    wait "$adapter_pid" 2>/dev/null
+    wait "$gobgpd_pid" 2>/dev/null
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s84() {
+    name="S84 exporter-degraded-agent-up"
+    # The exporter serves its last-read series while the agent is down,
+    # with flowspec_agent_up 0: the degraded state an operator must be able
+    # to tell from a healthy poll. The exporter starts against a live
+    # agent (agent_up 1), the agent dies, and the next scrape flips the
+    # gauge without stopping the exporter.
+    if ! start_metrics; then
+        fail "$name" "the metrics endpoint never reported a successful poll: $(tail -1 /tmp/contain-metrics.log 2>/dev/null)"
+        return
+    fi
+    alive=no
+    tries=0
+    while [ "$tries" -lt 10 ]; do
+        wget -q -O /tmp/s84-alive.txt http://127.0.0.1:9106/metrics 2>/dev/null
+        grep -q '^flowspec_agent_up 1$' /tmp/s84-alive.txt 2>/dev/null && alive=yes && break
+        tries=$((tries + 1))
+        sleep 1
+    done
+    [ "$alive" = yes ] || {
+        fail "$name" "the exporter never saw the live agent (agent_up 1)"
+        return
+    }
+    kill "$AGENT_PID" 2>/dev/null
+    wait "$AGENT_PID" 2>/dev/null
+    dead=no
+    tries=0
+    while [ "$tries" -lt 20 ]; do
+        wget -q -O /tmp/s84-dead.txt http://127.0.0.1:9106/metrics 2>/dev/null
+        grep -q '^flowspec_agent_up 0$' /tmp/s84-dead.txt 2>/dev/null && dead=yes && break
+        tries=$((tries + 1))
+        sleep 1
+    done
+    still_serving=no
+    grep -q '^flowspec_' /tmp/s84-dead.txt 2>/dev/null && still_serving=yes
+    # The batch needs a live agent again: restart before the verdict.
+    start_agent >/dev/null 2>&1
+    reason=""
+    [ "$dead" = yes ] || reason="$reason the-gauge-never-flipped-to-0-after-the-agent-died:$(grep agent_up /tmp/s84-dead.txt 2>/dev/null | tail -1)"
+    [ "$still_serving" = yes ] || reason="$reason the-exporter-stopped-serving-on-the-agent-death"
     if [ -z "$reason" ]; then
         pass "$name"
     else
