@@ -5319,8 +5319,8 @@ scenario_s72() {
     name="S72 fragment-FF-first-only"
     port=7550
     n=10
-    id4=$(add_rule '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"fragment","op":"match","mask":4}]' '[{"kind":"discard"}]') || id4=""
-    id6=$(add_rule6 '[{"type":"dst-prefix","addr":"'"$B_IP6"'","prefix_len":128},{"type":"fragment","op":"match","mask":4}]' '[{"kind":"discard"}]') || id6=""
+    id4=$(add_rule '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"fragment","op":"match","mask":4,"value":4}]' '[{"kind":"discard"}]') || id4=""
+    id6=$(add_rule6 '[{"type":"dst-prefix","addr":"'"$B_IP6"'","prefix_len":128},{"type":"fragment","op":"match","mask":4,"value":4}]' '[{"kind":"discard"}]') || id6=""
     if [ -z "$id4" ] || [ -z "$id6" ]; then
         fail "$name" "the agent rejected an FF rule (v4=${id4:-none} v6=${id6:-none})"
         return
@@ -5373,8 +5373,8 @@ scenario_s73() {
     name="S73 fragment-LF-last-only"
     port=7551
     n=10
-    id4=$(add_rule '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"fragment","op":"match","mask":8}]' '[{"kind":"discard"}]') || id4=""
-    id6=$(add_rule6 '[{"type":"dst-prefix","addr":"'"$B_IP6"'","prefix_len":128},{"type":"fragment","op":"match","mask":8}]' '[{"kind":"discard"}]') || id6=""
+    id4=$(add_rule '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"fragment","op":"match","mask":8,"value":8}]' '[{"kind":"discard"}]') || id4=""
+    id6=$(add_rule6 '[{"type":"dst-prefix","addr":"'"$B_IP6"'","prefix_len":128},{"type":"fragment","op":"match","mask":8,"value":8}]' '[{"kind":"discard"}]') || id6=""
     if [ -z "$id4" ] || [ -z "$id6" ]; then
         fail "$name" "the agent rejected an LF rule (v4=${id4:-none} v6=${id6:-none})"
         return
