@@ -1030,48 +1030,51 @@ scenario_s21() {
 scenario_s22() {
     name="S22 terminal-sample-order"
     # RFC 8955 section 7.3: evaluation stops at a rule whose terminal bit is
-    # CLEAR and continues past one with the bit SET (S28 covers continue). A
-    # sample rule WITHOUT the terminal bit must therefore stop the scan before
-    # the discard rule behind it: the flow is delivered and only sampled.
-    match='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32}]'
-    id_a=$(ctl add --match "$match" --action '[{"kind":"traffic-action","terminal":false,"sample":true}]' 2>/dev/null | sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p')
-    id_b=$(ctl add --match "$match" --action '[{"kind":"discard"}]' 2>/dev/null | sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p')
+    # CLEAR and continues past one with the bit SET (S52 covers the walk that
+    # continues past a T-set rule). The sample rule therefore states both flags
+    # in one action list, in that order: the sample collects the packet and the
+    # traffic-action with the CLEAR bit ends the walk at this rule. A second rule
+    # on this match is refused as conflicting_action (RFC 8955 §5.1 has no
+    # precedence between two rules with the same components), so what the
+    # scenario can witness is the delivery of the matched flow and the sample
+    # count of the one rule; the second add below pins the refusal, which is
+    # what now keeps a discard off this match.
+    ctl flush >/dev/null 2>&1
     ctl commit >/dev/null 2>&1
-    if [ -z "$id_a" ] || [ -z "$id_b" ]; then
-        fail "$name" "the agent rejected the terminal pair (a=$id_a b=$id_b)"
+    match='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32}]'
+    id=$(add_rule "$match" '[{"kind":"traffic-action","sample":true},{"kind":"traffic-action","terminal":false}]') || id=""
+    id_behind=$(add_rule "$match" '[{"kind":"discard"}]' 2>/tmp/s22-conflict.err) || id_behind=""
+    if [ -z "$id" ] || [ -n "$id_behind" ]; then
+        ctl flush >/dev/null 2>&1
+        ctl commit >/dev/null 2>&1
+        fail "$name" "sample=${id:-none} discard=${id_behind:-none} (the sample rule must stage, the discard on its match must not)"
         return
     fi
-    recv_in_netns --port 7342 --timeout 3 --expect 50 >/tmp/s22-live.log 2>&1 &
+    offered=50
+    recv_in_netns --port 7342 --timeout 3 --expect "$offered" >/tmp/s22-live.log 2>&1 &
     recv_pid=$!
     sleep 1
-    send_flow --port 7342 --count 50 >/dev/null 2>&1
+    send_flow --port 7342 --count "$offered" >/dev/null 2>&1
     if wait "$recv_pid"; then live=ok; else live=bad; fi
-    sampled=$(rule_stat "$id_a" 4)
-    b_dropped=$(rule_stat "$id_b" 5)
-    ctl del "$id_a" >/dev/null 2>&1
+    matched=$(rule_stat "$id" 2)
+    sampled=$(rule_stat "$id" 4)
+    conflict=$(cat /tmp/s22-conflict.err 2>/dev/null)
+    hint "S22 counters: matched=${matched:-0} sampled=${sampled:-0} refusal=[$conflict]"
+    ctl flush >/dev/null 2>&1
     ctl commit >/dev/null 2>&1
-    recv_in_netns --port 7342 --timeout 3 --expect 0 >/tmp/s22-after.log 2>&1 &
-    recv_pid=$!
-    sleep 1
-    send_flow --port 7342 --count 50 >/dev/null 2>&1
-    wait "$recv_pid"
-    b_dropped2=$(rule_stat "$id_b" 5)
-    ctl del "$id_b" >/dev/null 2>&1
-    ctl commit >/dev/null 2>&1
+    matched=${matched:-0}
+    sampled=${sampled:-0}
 
     reason=""
-    [ "$live" = ok ] || reason="$reason terminal-did-not-protect:$(last_recv /tmp/s22-live.log)"
-    case "$sampled" in
-    '' | 0) reason="$reason sampled=$sampled" ;;
+    [ "$live" = ok ] || reason="$reason delivered-nothing:$(last_recv /tmp/s22-live.log)"
+    [ -n "$id_behind" ] && reason="$reason same-match-discard-accepted=$id_behind"
+    case "$conflict" in
+    *conflicting_action*) ;;
+    '') reason="$reason same-match-discard-refused-without-a-reason" ;;
+    *) reason="$reason same-match-discard-refused-with-the-wrong-code:[$conflict]" ;;
     esac
-    case "$b_dropped" in
-    0) ;;
-    '') reason="$reason b-dropped-unreadable" ;;
-    *) reason="$reason b-dropped=$b_dropped (scan continued past a terminal-clear rule?)" ;;
-    esac
-    case "$b_dropped2" in
-    '' | 0) reason="$reason after-del=$b_dropped2 (withdrawn terminal exposed no discard)" ;;
-    esac
+    [ "$matched" = "$offered" ] || reason="$reason matched=$matched-want=$offered"
+    [ "$sampled" = "$offered" ] || reason="$reason sampled=$sampled-want=$offered (the walk did not collect every packet the rule matched)"
     if [ -z "$reason" ]; then
         pass "$name"
     else
@@ -1263,27 +1266,39 @@ scenario_s24f() {
     # cannot decode its protocol: the header it names lives in the first
     # fragment alone. RFC 8956 §7 leaves the type-3 component unenforced for
     # such a packet, so the group is satisfied and the prefix decides - the tail
-    # fragment IS policed by a rule naming TCP. The sample rule pairs sample
-    # with the terminal action (RFC 8955 §7.3: T set evaluates the subsequent
-    # Flow Specifications, T unset stops at this rule) so the walk reaches the
-    # drop rule, and its presence proves a zero Dropped cannot pass for "the
-    # frame never arrived".
+    # fragment IS policed by a rule naming TCP. One rule covers both halves of
+    # that reading through its action list: the sample first (every matched
+    # packet charges Sampled, so a zero Dropped cannot pass for "the frame never
+    # arrived") and the discard behind it, which ends the list at that action
+    # and charges Dropped. A second rule on this match is refused as
+    # conflicting_action (RFC 8955 §5.1 has no precedence between two rules with
+    # the same components), which the second add below pins; the terminal bit
+    # the pair's front rule carried has no work left once the discard sits in
+    # the same list.
     match='[{"type":"dst-prefix","addr":"'"$B_IP6"'","prefix_len":128},{"type":"ip-protocol","op":"eq","value":6}]'
-    id_seen=$(add_rule6 "$match" '[{"kind":"traffic-action","sample":true,"terminal":true}]') || id_seen=""
-    id_drop=$(add_rule6 "$match" '[{"kind":"discard"}]') || id_drop=""
-    if [ -z "$id_seen" ] || [ -z "$id_drop" ]; then
-        fail "$name" "the agent rejected the tail-fragment pair (seen=${id_seen:-none} drop=${id_drop:-none})"
+    id=$(add_rule6 "$match" '[{"kind":"traffic-action","sample":true},{"kind":"discard"}]') || id=""
+    id_behind=$(add_rule6 "$match" '[{"kind":"discard"}]' 2>/tmp/s24f-conflict.err) || id_behind=""
+    if [ -z "$id" ] || [ -n "$id_behind" ]; then
+        ctl flush >/dev/null 2>&1
+        ctl commit >/dev/null 2>&1
+        fail "$name" "rule=${id:-none} second=${id_behind:-none} (the sample+discard rule must stage, a second rule on its match must not)"
         return
     fi
     frag6_send --port 7367 --count 20 --pps 100 --mode tail --inner-next 60 >/tmp/s24f-send.log 2>&1
-    sampled=$(rule_stat "$id_seen" 4)
-    dropped=$(rule_stat "$id_drop" 5)
-    ctl del "$id_seen" >/dev/null 2>&1
-    ctl del "$id_drop" >/dev/null 2>&1
+    sampled=$(rule_stat "$id" 4)
+    dropped=$(rule_stat "$id" 5)
+    conflict=$(cat /tmp/s24f-conflict.err 2>/dev/null)
+    ctl del "$id" >/dev/null 2>&1
     ctl commit >/dev/null 2>&1
 
     reason=""
-    [ "$sampled" = 20 ] || reason="$reason sampled=$sampled-want=20 (the tail fragment must reach the walk: $(cat /tmp/s24f-send.log 2>/dev/null | tail -1))"
+    [ -n "$id_behind" ] && reason="$reason same-match-second-rule-accepted=$id_behind"
+    case "$conflict" in
+    *conflicting_action*) ;;
+    '') reason="$reason same-match-second-rule-refused-without-a-reason" ;;
+    *) reason="$reason same-match-second-rule-refused-with-the-wrong-code:[$conflict]" ;;
+    esac
+    [ "$sampled" = 20 ] || reason="$reason sampled=$sampled-want=20 (the tail fragment must reach the walk: $(tail -1 /tmp/s24f-send.log 2>/dev/null))"
     [ "$dropped" = 20 ] || reason="$reason dropped=$dropped-want=20 (the unattributable type-3 group must stay satisfied)"
     if [ -z "$reason" ]; then
         pass "$name"
@@ -1351,12 +1366,22 @@ scenario_s25() {
     ctl add --match '[{"type":"dst-prefix","addr":"192.0.2.12","prefix_len":32}]' --action '[{"kind":"rate-limit-packets","pps":-5.0}]' 2>/tmp/s25-7.log && reason="$reason negative-pps-accepted"
     ctl add --match '[{"type":"icmp-type","op":"eq","value":256}]' --action '[{"kind":"discard"}]' 2>/tmp/s25-8.log && reason="$reason icmp-256-accepted"
     ctl add --match '[{"type":"fragment","op":"match","mask":16}]' --action '[{"kind":"discard"}]' 2>/tmp/s25-9.log && reason="$reason fragment-mask-16-accepted"
-    ctl add --match '[{"type":"dst-prefix","addr":"192.0.2.13","prefix_len":32}]' --action '[{"kind":"discard"}]' --commit >/dev/null 2>&1
+    held=$(ctl add --match '[{"type":"dst-prefix","addr":"192.0.2.13","prefix_len":32}]' --action '[{"kind":"discard"}]' --commit 2>/tmp/s25-held.err |
+        sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p')
+    [ -n "$held" ] || reason="$reason conflicting-pair-head-rejected:[$(cat /tmp/s25-held.err 2>/dev/null)]"
     dup=$(ctl add --match '[{"type":"dst-prefix","addr":"192.0.2.13","prefix_len":32}]' --action '[{"kind":"discard"}]' 2>&1) && reason="$reason duplicate-accepted"
     # The same components with another action would tie in the RFC 8955 §5.1
     # precedence, leaving the effective action to arrival order, so the agent
-    # refuses it under its own error code.
-    conflict=$(ctl add --match '[{"type":"dst-prefix","addr":"192.0.2.13","prefix_len":32}]' --action '[{"kind":"rate-limit","bytes_per_sec":1000000.0}]' 2>&1) && reason="$reason conflicting-action-accepted"
+    # refuses it under its own code, names the rule that holds the match, and
+    # stages nothing: the commit below publishes only the first rule.
+    ctl add --match '[{"type":"dst-prefix","addr":"192.0.2.13","prefix_len":32}]' --action '[{"kind":"rate-limit","bytes_per_sec":1000000.0}]' \
+        >/tmp/s25-conflict.out 2>/tmp/s25-conflict.err
+    conflict_status=$?
+    ctl commit >/dev/null 2>&1
+    ctl dump >/tmp/s25-published.txt 2>/dev/null
+    published=$(sed -n '1,/^staged:$/p' /tmp/s25-published.txt | grep -c '"rule_id"' || true)
+    published_match=$(sed -n '1,/^staged:$/p' /tmp/s25-published.txt | grep -c '"addr": "192.0.2.13"' || true)
+    published_rate=$(sed -n '1,/^staged:$/p' /tmp/s25-published.txt | grep -c 'bytes_per_sec' || true)
     ctl flush >/dev/null 2>&1
     ctl commit >/dev/null 2>&1
     after=$(dump_count)
@@ -1366,10 +1391,22 @@ scenario_s25() {
     *"error: invalid_rule"*) ;;
     '' | *error*) reason="$reason duplicate-refused-without-invalid_rule:[$dup]" ;;
     esac
-    case "$conflict" in
+    [ "$conflict_status" -ne 0 ] || reason="$reason conflicting-action-accepted:[$(cat /tmp/s25-conflict.out 2>/dev/null)]"
+    case "$(cat /tmp/s25-conflict.err 2>/dev/null)" in
     *"error: conflicting_action"*) ;;
-    '' | *error*) reason="$reason conflicting-action-refused-without-its-code:[$conflict]" ;;
+    *) reason="$reason conflicting-action-refused-without-its-code:[$(cat /tmp/s25-conflict.err 2>/dev/null)]" ;;
     esac
+    case "$(cat /tmp/s25-conflict.err 2>/dev/null)" in
+    *"rule $held"*) ;;
+    *) reason="$reason conflicting-action-refusal-names-no-holding-rule(want=[$held]):[$(cat /tmp/s25-conflict.err 2>/dev/null)]" ;;
+    esac
+    if [ -z "$published" ] || [ -z "$before" ]; then
+        reason="$reason published-dump-unreadable"
+    elif [ "$published" != "$((before + 1))" ]; then
+        reason="$reason commit-published=$published-want=$((before + 1)) (the refused rule must not publish)"
+    fi
+    [ "$published_match" = 1 ] || reason="$reason published-192.0.2.13=$published_match-want=1"
+    [ "$published_rate" = 0 ] || reason="$reason refused-rate-limit-published=$published_rate-want=0"
     if [ -z "$reason" ]; then
         pass "$name"
     else
@@ -1456,30 +1493,50 @@ scenario_s27() {
 
 scenario_s28() {
     name="S28 terminal-redirect-collect"
-    # RFC 8955 7.3: a terminal rule with a redirect must still collect the
-    # later rule's mark: the packet leaves redirected AND marked
-    match='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32}]'
-    id_a=$(ctl add --match "$match" --action '[{"kind":"redirect","redirect_id":1,"ifindex":'"$FS_C_IFINDEX"'},{"kind":"traffic-action","terminal":true}]' 2>/dev/null | sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p')
-    id_b=$(ctl add --match "$match" --action '[{"kind":"mark","dscp":46}]' 2>/dev/null | sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p')
+    # RFC 8955 7.3/§7.4: a redirect and a mark on one packet both land - the
+    # packet leaves redirected AND marked. A second rule on this match is
+    # refused as conflicting_action (RFC 8955 §5.1 has no precedence between two
+    # rules with the same components), so the mark the walk collects sits in the
+    # same action list, where the data plane defers both the mark and the
+    # redirect past the walk: the pending DSCP is written before the verdict
+    # redirects the frame, so the redirected packet carries DSCP 46 whatever
+    # order the two actions arrived in.
+    ctl flush >/dev/null 2>&1
     ctl commit >/dev/null 2>&1
-    if [ -z "$id_a" ] || [ -z "$id_b" ]; then
-        fail "$name" "the agent rejected the terminal+redirect pair (a=$id_a b=$id_b)"
+    match='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32}]'
+    id=$(add_rule "$match" '[{"kind":"mark","dscp":46},{"kind":"redirect","redirect_id":1,"ifindex":'"$FS_C_IFINDEX"'}]') || id=""
+    id_behind=$(add_rule "$match" '[{"kind":"mark","dscp":46}]' 2>/tmp/s28-conflict.err) || id_behind=""
+    if [ -z "$id" ] || [ -n "$id_behind" ]; then
+        ctl flush >/dev/null 2>&1
+        ctl commit >/dev/null 2>&1
+        fail "$name" "redirect=${id:-none} second=${id_behind:-none} (the mark+redirect rule must stage, a second rule on its match must not)"
         return
     fi
-    "$IP" netns exec "$NETNS" "$QA" recv --bind "$B_IP" --port 7352 --timeout 4 --expect 50 >/tmp/s28.log 2>&1 &
+    offered=50
+    recv_in_netns --bind "$B_IP" --port 7352 --timeout 4 --expect "$offered" >/tmp/s28.log 2>&1 &
     recv_pid=$!
     sleep 1
-    send_flow --port 7352 --count 50 >/dev/null 2>&1
+    send_flow --port 7352 --count "$offered" >/dev/null 2>&1
     if wait "$recv_pid"; then delivered=ok; else delivered=bad; fi
     tos=$(sed -n 's/^RECV count=[0-9][0-9]* tos_first=\(0x[0-9a-f][0-9a-f]\) .*/\1/p' /tmp/s28.log)
     arrived_on=$(sed -n 's/^RECV count=[0-9][0-9]* tos_first=[^ ]* tos_set=[^ ]* in_ifindex=\([0-9]*\).*/\1/p' /tmp/s28.log)
-    ctl del "$id_a" >/dev/null 2>&1
-    ctl del "$id_b" >/dev/null 2>&1
+    matched=$(rule_stat "$id" 2)
+    conflict=$(cat /tmp/s28-conflict.err 2>/dev/null)
+    hint "S28 counters: matched=${matched:-0} arrived_on=$arrived_on want=$FS_D_IFINDEX tos=$tos refusal=[$conflict]"
+    ctl del "$id" >/dev/null 2>&1
     ctl commit >/dev/null 2>&1
+    matched=${matched:-0}
 
     reason=""
     [ "$delivered" = ok ] || reason="$reason redirected-lost:$(last_recv /tmp/s28.log)"
-    [ "$tos" = "0xb8" ] || reason="$reason mark-not-collected:$tos (terminal cut the scan?)"
+    [ -n "$id_behind" ] && reason="$reason same-match-second-rule-accepted=$id_behind"
+    case "$conflict" in
+    *conflicting_action*) ;;
+    '') reason="$reason same-match-second-rule-refused-without-a-reason" ;;
+    *) reason="$reason same-match-second-rule-refused-with-the-wrong-code:[$conflict]" ;;
+    esac
+    [ "$matched" = "$offered" ] || reason="$reason matched=$matched-want=$offered"
+    [ "$tos" = "0xb8" ] || reason="$reason mark-not-collected:$tos (the pending mark must be written before the redirect)"
     [ "$arrived_on" = "$FS_D_IFINDEX" ] || reason="$reason arrived-on=$arrived_on want=$FS_D_IFINDEX"
     if [ -z "$reason" ]; then
         pass "$name"
@@ -3793,22 +3850,28 @@ scenario_s52() {
 
 scenario_s53() {
     name="S53 co-match mark-then-rate"
-    # 0.7.0 dp F3 / test F4: two rules match one packet. The mark rule keeps the
-    # lower id, so it is evaluated first and records the pending mark; the rate
-    # rule then drops the policed packets. A dropped packet never reaches the
-    # wire, so it must not charge Marked: marked == offered - dropped, the whole
-    # of that number is accounted for by the two counters, and the packets that
-    # did reach the receiver carry DSCP 46. Both rules pair their primary
-    # action with the terminal action (RFC 8955 §7.3: T set evaluates the
-    # subsequent Flow Specifications, T unset stops at this rule) - without it
-    # the mark rule ends the walk and the rate rule never evaluates.
+    # 0.7.0 dp F3 / test F4: one packet is marked and then policed. The store
+    # refuses a second rule on the same match as conflicting_action (RFC 8955
+    # §5.1 has no precedence to order two rules with the same components), so the
+    # composition lives in ONE rule whose action list the walk applies in order:
+    # the mark records the pending DSCP, the rate action drops the policed
+    # packet where it finds no token, and the terminal action keeps the walk
+    # going (RFC 8955 §7.3: T set evaluates the subsequent Flow Specifications).
+    # A dropped packet never reaches the wire, so it charges no Marked: matched
+    # == offered, dropped > 0, marked == offered - dropped, and the packets that
+    # did reach the receiver carry DSCP 46.
     ctl flush >/dev/null 2>&1
     ctl commit >/dev/null 2>&1
     match='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":7521},{"type":"ip-protocol","op":"eq","value":17}]'
     id_mark=$(add_rule "$match" '[{"kind":"mark","dscp":46},{"kind":"traffic-action","terminal":true}]') || id_mark=""
-    id_rate=$(add_rule "$match" '[{"kind":"rate-limit","bytes_per_sec":2000.0},{"kind":"traffic-action","terminal":true}]') || id_rate=""
-    if [ -z "$id_mark" ] || [ -z "$id_rate" ]; then
-        fail "$name" "the agent rejected a co-match rule (mark=${id_mark:-none} rate=${id_rate:-none})"
+    id_rate=$(add_rule "$match" '[{"kind":"rate-limit","bytes_per_sec":2000.0},{"kind":"traffic-action","terminal":true}]' 2>/tmp/s53-conflict.err) || id_rate=""
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    id=$(add_rule "$match" '[{"kind":"mark","dscp":46},{"kind":"rate-limit","bytes_per_sec":2000.0},{"kind":"traffic-action","terminal":true}]') || id=""
+    if [ -z "$id_mark" ] || [ -n "$id_rate" ] || [ -z "$id" ]; then
+        ctl flush >/dev/null 2>&1
+        ctl commit >/dev/null 2>&1
+        fail "$name" "mark=${id_mark:-none} rate=${id_rate:-none} composed=${id:-none} (the mark rule and the composed rule must stage, the co-match rate rule must not)"
         return
     fi
     offered=300
@@ -3819,23 +3882,31 @@ scenario_s53() {
     wait "$recv_pid"
     received=$(sed -n 's/^RECV count=\([0-9][0-9]*\) .*/\1/p' /tmp/s53-recv.log)
     tos=$(sed -n 's/^RECV count=[0-9][0-9]* tos_first=\(0x[0-9a-f][0-9a-f]\) .*/\1/p' /tmp/s53-recv.log)
-    marked=$(rule_stat "$id_mark" 6)
-    mark_matched=$(rule_stat "$id_mark" 2)
-    dropped=$(rule_stat "$id_rate" 5)
-    rate_matched=$(rule_stat "$id_rate" 2)
-    hint "S53 counters: mark(matched=${mark_matched:-0} marked=${marked:-0}) rate(matched=${rate_matched:-0} dropped=${dropped:-0}) received=${received:-none} tos=$tos"
+    matched=$(rule_stat "$id" 2)
+    dropped=$(rule_stat "$id" 5)
+    marked=$(rule_stat "$id" 6)
+    conflict=$(cat /tmp/s53-conflict.err 2>/dev/null)
+    hint "S53 counters: matched=${matched:-0} dropped=${dropped:-0} marked=${marked:-0} received=${received:-none} tos=$tos refusal=[$conflict]"
     ctl flush >/dev/null 2>&1
     ctl commit >/dev/null 2>&1
-    marked=${marked:-0}
+    matched=${matched:-0}
     dropped=${dropped:-0}
+    marked=${marked:-0}
 
     reason=""
-    [ "$dropped" -gt 0 ] || reason="$reason dropped=$dropped (the policer collected nothing; the co-match was not policed)"
+    # the same match with another action list has no precedence in RFC 8955
+    # §5.1, so the second add stages nothing and answers under its own code
+    [ -n "$id_rate" ] && reason="$reason co-match-rate-accepted=$id_rate"
+    case "$conflict" in
+    *conflicting_action*) ;;
+    '') reason="$reason co-match-rate-refused-without-a-reason" ;;
+    *) reason="$reason co-match-rate-refused-with-the-wrong-code:[$conflict]" ;;
+    esac
+    [ "$dropped" -gt 0 ] || reason="$reason dropped=$dropped (the policer collected nothing; the composition was not policed)"
     case "$received" in
     '' | 0) reason="$reason delivered-nothing:$(last_recv /tmp/s53-recv.log)" ;;
     esac
-    [ "$mark_matched" = "$offered" ] || reason="$reason mark-matched=$mark_matched-want=$offered"
-    [ "$rate_matched" = "$offered" ] || reason="$reason rate-matched=$rate_matched-want=$offered"
+    [ "$matched" = "$offered" ] || reason="$reason matched=$matched-want=$offered"
     [ "$marked" = "$((offered - dropped))" ] || reason="$reason marked=$marked-want=$((offered - dropped)) (Marked charged dropped packets; dropped=$dropped received=$received)"
     [ "$tos" = "0xb8" ] || reason="$reason tos_first=$tos-want=0xb8"
     if [ -z "$reason" ]; then
@@ -3847,18 +3918,28 @@ scenario_s53() {
 
 scenario_s54() {
     name="S54 co-match rate-then-mark"
-    # The same policy as S53 with the two rules the other way round: the rate
-    # rule keeps the lower id and both rules carry the terminal action (RFC
-    # 8955 §7.3), so the walk reaches the mark rule for every packet the
-    # policer passes: mark.matched == delivered, and a dropped packet charges
-    # no Marked - the F3 honesty holds in either rule order.
+    # The same policy as S53 with the action list the other way round: the rate
+    # action comes first, so the policer collects the packet before the mark is
+    # recorded, and the terminal action closes the list with the walk continued
+    # (RFC 8955 §7.3). A second rule on this match is refused as
+    # conflicting_action (RFC 8955 §5.1 has no precedence for it), so the
+    # accounting sits on ONE rule: matched == offered, dropped > 0, and a
+    # policed-out packet returns out of the action list at the rate action,
+    # before the mark behind it records, so marked == offered - dropped. The two
+    # action orders report the same numbers: the mark is charged once for every
+    # packet that reaches the wire and never for one the policer discards (F3).
     ctl flush >/dev/null 2>&1
     ctl commit >/dev/null 2>&1
     match='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":7522},{"type":"ip-protocol","op":"eq","value":17}]'
     id_rate=$(add_rule "$match" '[{"kind":"rate-limit","bytes_per_sec":2000.0},{"kind":"traffic-action","terminal":true}]') || id_rate=""
-    id_mark=$(add_rule "$match" '[{"kind":"mark","dscp":46},{"kind":"traffic-action","terminal":true}]') || id_mark=""
-    if [ -z "$id_mark" ] || [ -z "$id_rate" ]; then
-        fail "$name" "the agent rejected a co-match rule (rate=${id_rate:-none} mark=${id_mark:-none})"
+    id_mark=$(add_rule "$match" '[{"kind":"mark","dscp":46},{"kind":"traffic-action","terminal":true}]' 2>/tmp/s54-conflict.err) || id_mark=""
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    id=$(add_rule "$match" '[{"kind":"rate-limit","bytes_per_sec":2000.0},{"kind":"mark","dscp":46},{"kind":"traffic-action","terminal":true}]') || id=""
+    if [ -z "$id_rate" ] || [ -n "$id_mark" ] || [ -z "$id" ]; then
+        ctl flush >/dev/null 2>&1
+        ctl commit >/dev/null 2>&1
+        fail "$name" "rate=${id_rate:-none} mark=${id_mark:-none} composed=${id:-none} (the rate rule and the composed rule must stage, the co-match mark rule must not)"
         return
     fi
     offered=300
@@ -3869,25 +3950,30 @@ scenario_s54() {
     wait "$recv_pid"
     received=$(sed -n 's/^RECV count=\([0-9][0-9]*\) .*/\1/p' /tmp/s54-recv.log)
     tos=$(sed -n 's/^RECV count=[0-9][0-9]* tos_first=\(0x[0-9a-f][0-9a-f]\) .*/\1/p' /tmp/s54-recv.log)
-    marked=$(rule_stat "$id_mark" 6)
-    mark_matched=$(rule_stat "$id_mark" 2)
-    dropped=$(rule_stat "$id_rate" 5)
-    rate_matched=$(rule_stat "$id_rate" 2)
-    hint "S54 counters: rate(matched=${rate_matched:-0} dropped=${dropped:-0}) mark(matched=${mark_matched:-0} marked=${marked:-0}) received=${received:-none} tos=$tos"
+    matched=$(rule_stat "$id" 2)
+    dropped=$(rule_stat "$id" 5)
+    marked=$(rule_stat "$id" 6)
+    conflict=$(cat /tmp/s54-conflict.err 2>/dev/null)
+    hint "S54 counters: matched=${matched:-0} dropped=${dropped:-0} marked=${marked:-0} received=${received:-none} tos=$tos refusal=[$conflict]"
     ctl flush >/dev/null 2>&1
     ctl commit >/dev/null 2>&1
-    marked=${marked:-0}
+    matched=${matched:-0}
     dropped=${dropped:-0}
-    mark_matched=${mark_matched:-0}
+    marked=${marked:-0}
 
     reason=""
-    [ "$dropped" -gt 0 ] || reason="$reason dropped=$dropped (the policer collected nothing; the co-match was not policed)"
+    [ -n "$id_mark" ] && reason="$reason co-match-mark-accepted=$id_mark"
+    case "$conflict" in
+    *conflicting_action*) ;;
+    '') reason="$reason co-match-mark-refused-without-a-reason" ;;
+    *) reason="$reason co-match-mark-refused-with-the-wrong-code:[$conflict]" ;;
+    esac
+    [ "$dropped" -gt 0 ] || reason="$reason dropped=$dropped (the policer collected nothing; the composition was not policed)"
     case "$received" in
     '' | 0) reason="$reason delivered-nothing:$(last_recv /tmp/s54-recv.log)" ;;
     esac
-    [ "$rate_matched" = "$offered" ] || reason="$reason rate-matched=$rate_matched-want=$offered"
-    [ "$mark_matched" = "$((offered - dropped))" ] || reason="$reason mark-matched=$mark_matched-want=$((offered - dropped)) (the drop must stop the walk before the mark rule)"
-    [ "$marked" = "$((offered - dropped))" ] || reason="$reason marked=$marked-want=$((offered - dropped)) (the two action orders must report the same Marked; received=$received)"
+    [ "$matched" = "$offered" ] || reason="$reason matched=$matched-want=$offered"
+    [ "$marked" = "$((offered - dropped))" ] || reason="$reason marked=$marked-want=$((offered - dropped)) (a dropped packet records no mark; dropped=$dropped received=$received)"
     [ "$tos" = "0xb8" ] || reason="$reason tos_first=$tos-want=0xb8"
     if [ -z "$reason" ]; then
         pass "$name"
@@ -3935,39 +4021,55 @@ scenario_s55() {
 
 scenario_s56() {
     name="S56 co-match double-mark"
-    # test F4: two marking rules on one packet. RFC 8955 §7.3 leaves interfering
-    # marks to the implementation and the data plane defers the packet write to
-    # the end of the walk, so the last mark in evaluation order wins: the packet
-    # carries DSCP 10, the first rule's Marked stays flat, and only the second
-    # rule's Marked advances - once per packet, not once per mark action.
+    # Two marking actions on one packet: RFC 8955 §7.3 leaves interfering marks
+    # to the implementation and the data plane defers the packet write to the
+    # end of the walk, so the last mark in the list wins - the packet carries
+    # DSCP 10 - and Marked advances once per packet, not once per mark action.
+    # A second rule on this match is refused as conflicting_action (RFC 8955
+    # §5.1 has no precedence between two rules with the same components), so
+    # both marks sit in one rule's action list and the second add below pins the
+    # refusal.
     ctl flush >/dev/null 2>&1
     ctl commit >/dev/null 2>&1
     match='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":7524},{"type":"ip-protocol","op":"eq","value":17}]'
     id_first=$(add_rule "$match" '[{"kind":"mark","dscp":46},{"kind":"traffic-action","terminal":true}]') || id_first=""
-    id_last=$(add_rule "$match" '[{"kind":"mark","dscp":10}]') || id_last=""
-    if [ -z "$id_first" ] || [ -z "$id_last" ]; then
-        fail "$name" "the agent rejected a double-mark pair (first=${id_first:-none} last=${id_last:-none})"
-        return
-    fi
-    recv_in_netns --port 7524 --timeout 4 --expect 20 >/tmp/s56-recv.log 2>&1 &
-    recv_pid=$!
-    sleep 1
-    send_flow --port 7524 --count 20 >/dev/null 2>&1
-    if wait "$recv_pid"; then delivered=ok; else delivered=bad; fi
-    tos=$(sed -n 's/^RECV count=[0-9][0-9]* tos_first=\(0x[0-9a-f][0-9a-f]\) .*/\1/p' /tmp/s56-recv.log)
-    first_marked=$(rule_stat "$id_first" 6)
-    last_marked=$(rule_stat "$id_last" 6)
-    hint "S56 counters: first(marked=${first_marked:-0}) last(marked=${last_marked:-0}) tos=$tos"
+    id_last=$(add_rule "$match" '[{"kind":"mark","dscp":10}]' 2>/tmp/s56-conflict.err) || id_last=""
     ctl flush >/dev/null 2>&1
     ctl commit >/dev/null 2>&1
-    first_marked=${first_marked:-0}
-    last_marked=${last_marked:-0}
+    id=$(add_rule "$match" '[{"kind":"mark","dscp":46},{"kind":"mark","dscp":10}]') || id=""
+    if [ -z "$id_first" ] || [ -n "$id_last" ] || [ -z "$id" ]; then
+        ctl flush >/dev/null 2>&1
+        ctl commit >/dev/null 2>&1
+        fail "$name" "first=${id_first:-none} last=${id_last:-none} composed=${id:-none} (the first mark rule and the composed rule must stage, the same-match second mark must not)"
+        return
+    fi
+    offered=20
+    recv_in_netns --port 7524 --timeout 4 --expect "$offered" >/tmp/s56-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 7524 --count "$offered" >/dev/null 2>&1
+    if wait "$recv_pid"; then delivered=ok; else delivered=bad; fi
+    tos=$(sed -n 's/^RECV count=[0-9][0-9]* tos_first=\(0x[0-9a-f][0-9a-f]\) .*/\1/p' /tmp/s56-recv.log)
+    matched=$(rule_stat "$id" 2)
+    marked=$(rule_stat "$id" 6)
+    conflict=$(cat /tmp/s56-conflict.err 2>/dev/null)
+    hint "S56 counters: matched=${matched:-0} marked=${marked:-0} tos=$tos refusal=[$conflict]"
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    matched=${matched:-0}
+    marked=${marked:-0}
 
     reason=""
+    [ -n "$id_last" ] && reason="$reason same-match-second-mark-accepted=$id_last"
+    case "$conflict" in
+    *conflicting_action*) ;;
+    '') reason="$reason same-match-second-mark-refused-without-a-reason" ;;
+    *) reason="$reason same-match-second-mark-refused-with-the-wrong-code:[$conflict]" ;;
+    esac
     [ "$delivered" = ok ] || reason="$reason delivered-nothing:$(last_recv /tmp/s56-recv.log)"
+    [ "$matched" = "$offered" ] || reason="$reason matched=$matched-want=$offered"
     [ "$tos" = "0x28" ] || reason="$reason tos_first=$tos-want=0x28 (the last mark in evaluation order must win)"
-    [ "$last_marked" = 20 ] || reason="$reason last-marked=$last_marked-want=20"
-    [ "$first_marked" = 0 ] || reason="$reason first-marked=$first_marked-want=0 (a superseded mark charged Marked)"
+    [ "$marked" = "$offered" ] || reason="$reason marked=$marked-want=$offered (Marked counts the one write that lands, not one per mark action)"
     if [ -z "$reason" ]; then
         pass "$name"
     else
