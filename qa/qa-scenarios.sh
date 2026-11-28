@@ -4705,3 +4705,185 @@ scenario_s65() {
         fail "$name" "$reason"
     fi
 }
+
+# --- S67: the restart era of a VPN rule (F080-29/F080-30). The pinned maps
+# carry neither rule ids nor route distinguishers, so the rehydrated rule
+# enforces without its RD until the adapter re-states the policy and the store
+# binds the RD into the held rule; a withdraw-by-RD and a replace-by-RD then
+# have to land for real, and a removal that does not land must never be logged
+# as a success ---
+
+scenario_s67() {
+    name="S67 vpn-restart-rd-lifecycle"
+    if ! start_gobgpd_vpn; then
+        kill "$gobgpd_pid" 2>/dev/null
+        wait "$gobgpd_pid" 2>/dev/null
+        fail "$name" "the gobgpd SAFI-134 table never answered: $(tail -1 /tmp/s39-gobgpd.log 2>/dev/null)"
+        return
+    fi
+    warm_blue
+    injected=0
+    "$INJECT" --gobgp 127.0.0.1:50051 --family vpn-v4 add --nlri "$S39_VPN_NLRI" \
+        --action '[{"kind":"discard"}]' >/tmp/s67-inject.log 2>&1 || injected=1
+    "$ADAPTER" --gobgp 127.0.0.1:50051 --agent "$SOCK" --family vpn-v4 --poll-secs 1 \
+        >/tmp/s67-adapter.log 2>&1 &
+    adapter_pid=$!
+    installed=no
+    tries=0
+    while [ "$tries" -lt 15 ]; do
+        ctl --vrf blue dump >/tmp/s67-blue-1.txt 2>/dev/null
+        if grep -q "$S39_VPN_NLRI" /tmp/s67-blue-1.txt; then
+            installed=yes
+            break
+        fi
+        kill -0 "$adapter_pid" 2>/dev/null || break
+        tries=$((tries + 1))
+        sleep 1
+    done
+
+    # enforcement before the restart: the blue path is dropped
+    recv_in_fsb2 --bind "$B_IP" --port 7570 --timeout 3 --expect 0 >/tmp/s67-blocked.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow_blue --port 7570 --count 20 >/tmp/s67-blocked-send.log 2>&1
+    if wait "$recv_pid"; then blocked=ok; else blocked=bad; fi
+
+    # The restart over the pins: the rehydrated rule keeps policing with no RD.
+    # The adapter process is restarted with the agent, so its first poll
+    # re-states the policy from the snapshot, and the re-add — a duplicate of
+    # the held rule — binds the RD back into it instead of being refused.
+    kill "$adapter_pid" 2>/dev/null
+    wait "$adapter_pid" 2>/dev/null
+    if ! restart_agent; then
+        kill "$gobgpd_pid" 2>/dev/null
+        wait "$gobgpd_pid" 2>/dev/null
+        fail "$name" "the agent did not come back after the restart: $(tail -2 "$AGENT_LOG")"
+        return
+    fi
+    "$ADAPTER" --gobgp 127.0.0.1:50051 --agent "$SOCK" --family vpn-v4 --poll-secs 1 \
+        >>/tmp/s67-adapter.log 2>&1 &
+    adapter_pid=$!
+    rebound=no
+    tries=0
+    while [ "$tries" -lt 20 ]; do
+        ctl --vrf blue dump >/tmp/s67-blue-2.txt 2>/dev/null
+        if grep -q "$S39_VPN_NLRI" /tmp/s67-blue-2.txt &&
+            grep -q '"rds"' /tmp/s67-blue-2.txt &&
+            grep -q '"as2:65000:1"' /tmp/s67-blue-2.txt; then
+            rebound=yes
+            break
+        fi
+        kill -0 "$adapter_pid" 2>/dev/null || break
+        tries=$((tries + 1))
+        sleep 1
+    done
+
+    # withdraw by RD: the row leaves the dump and the flow is delivered again
+    "$INJECT" --gobgp 127.0.0.1:50051 --family vpn-v4 del --nlri "$S39_VPN_NLRI" \
+        --action '[{"kind":"discard"}]' >/tmp/s67-del.log 2>&1
+    withdrawn=$?
+    gone=no
+    tries=0
+    while [ "$tries" -lt 15 ]; do
+        ctl --vrf blue dump >/tmp/s67-blue-3.txt 2>/dev/null
+        if ! grep -q "$S39_VPN_NLRI" /tmp/s67-blue-3.txt; then
+            gone=yes
+            break
+        fi
+        kill -0 "$adapter_pid" 2>/dev/null || break
+        tries=$((tries + 1))
+        sleep 1
+    done
+    recv_in_fsb2 --bind "$B_IP" --port 7571 --timeout 3 --expect 20 >/tmp/s67-delivered.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow_blue --port 7571 --count 20 >/tmp/s67-delivered-send.log 2>&1
+    if wait "$recv_pid"; then delivered=ok; else delivered=bad; fi
+
+    # replace by RD: the same NLRI comes back with a mark action, so the old
+    # rule is withdrawn by RD and exactly one rule — the mark — stays enforcing
+    "$INJECT" --gobgp 127.0.0.1:50051 --family vpn-v4 add --nlri "$S39_VPN_NLRI" \
+        --action '[{"kind":"discard"}]' >/tmp/s67-readd.log 2>&1
+    reinstalled=no
+    tries=0
+    while [ "$tries" -lt 15 ]; do
+        ctl --vrf blue dump >/tmp/s67-blue-4.txt 2>/dev/null
+        if grep -q "$S39_VPN_NLRI" /tmp/s67-blue-4.txt; then
+            reinstalled=yes
+            break
+        fi
+        kill -0 "$adapter_pid" 2>/dev/null || break
+        tries=$((tries + 1))
+        sleep 1
+    done
+    "$INJECT" --gobgp 127.0.0.1:50051 --family vpn-v4 add --nlri "$S39_VPN_NLRI" \
+        --action '[{"kind":"mark","dscp":46}]' >/tmp/s67-replace.log 2>&1
+    replaced=no
+    tries=0
+    while [ "$tries" -lt 15 ]; do
+        ctl --vrf blue dump >/tmp/s67-blue-5.txt 2>/dev/null
+        if [ "$(grep -c '"rule_id"' /tmp/s67-blue-5.txt 2>/dev/null || true)" = 1 ] &&
+            grep -q '"kind": "mark"' /tmp/s67-blue-5.txt; then
+            replaced=yes
+            break
+        fi
+        kill -0 "$adapter_pid" 2>/dev/null || break
+        tries=$((tries + 1))
+        sleep 1
+    done
+    replaced_rows=$(grep -c '"rule_id"' /tmp/s67-blue-5.txt 2>/dev/null || true)
+    replaced_marked=$(grep -c '"kind": "mark"' /tmp/s67-blue-5.txt 2>/dev/null || true)
+    recv_in_fsb2 --bind "$B_IP" --port 7572 --timeout 3 --expect 20 >/tmp/s67-marked.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow_blue --port 7572 --count 20 >/tmp/s67-marked-send.log 2>&1
+    if wait "$recv_pid"; then marked_delivered=ok; else marked_delivered=bad; fi
+
+    # a removal that does not land must never be logged as a success: with the
+    # agent unreachable the withdrawal fails on every poll, the warn names it,
+    # and no further success line appears
+    kill "$AGENT_PID" 2>/dev/null
+    wait "$AGENT_PID" 2>/dev/null
+    "$INJECT" --gobgp 127.0.0.1:50051 --family vpn-v4 del --nlri "$S39_VPN_NLRI" \
+        --action '[{"kind":"mark","dscp":46}]' >/tmp/s67-del-2.log 2>&1
+    tries=0
+    while [ "$tries" -lt 5 ]; do
+        sleep 1
+        tries=$((tries + 1))
+    done
+    failed_warns=$(log_count 'withdrawing a flowspec rule failed' /tmp/s67-adapter.log)
+    success_lines=$(log_count 'withdrawn from the instance that enforced it' /tmp/s67-adapter.log)
+    replaced_lines=$(log_count 'vpn flowspec rule replaced' /tmp/s67-adapter.log)
+    restart_agent
+
+    kill "$adapter_pid" 2>/dev/null
+    wait "$adapter_pid" 2>/dev/null
+    kill "$gobgpd_pid" 2>/dev/null
+    wait "$gobgpd_pid" 2>/dev/null
+
+    reason=""
+    [ "$injected" -eq 0 ] || reason="$reason inject-failed:$(tail -1 /tmp/s67-inject.log)"
+    [ "$installed" = yes ] ||
+        reason="$reason adapter-never-installed:[$(tail -1 /tmp/s67-adapter.log 2>/dev/null)]"
+    [ "$blocked" = ok ] || reason="$reason pre-restart-discard-leaked:$(last_recv /tmp/s67-blocked.log)"
+    [ "$rebound" = yes ] ||
+        reason="$reason the-rehydrated-rule-never-regained-its-rd:[$(grep -A2 '"rds"' /tmp/s67-blue-2.txt 2>/dev/null | tail -3 | tr '\n' ' ')]"
+    [ "$withdrawn" -eq 0 ] || reason="$reason inject-del-failed:$(tail -1 /tmp/s67-del.log)"
+    [ "$gone" = yes ] || reason="$reason the-withdrawn-rule-still-shows-in-the-dump"
+    [ "$delivered" = ok ] || reason="$reason withdrawal-not-effective:$(last_recv /tmp/s67-delivered.log)"
+    [ "$reinstalled" = yes ] || reason="$reason the-replacement-never-installed:$(tail -1 /tmp/s67-readd.log)"
+    [ "$replaced" = yes ] ||
+        reason="$reason the-replacement-did-not-collapse-to-one-marked-rule:rows=$replaced_rows-marked=$replaced_marked"
+    [ "$marked_delivered" = ok ] || reason="$reason the-mark-rule-dropped-traffic:$(last_recv /tmp/s67-marked.log)"
+    [ "$replaced_lines" -ge 1 ] 2>/dev/null ||
+        reason="$reason the-replacement-was-never-logged-as-landed"
+    [ "${failed_warns:-0}" -ge 1 ] 2>/dev/null ||
+        reason="$reason the-failed-removal-was-never-logged-as-a-failure"
+    [ "${success_lines:-0}" = 1 ] 2>/dev/null ||
+        reason="$reason a-success-line-appeared-for-a-removal-that-did-not-land:$success_lines"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
