@@ -4722,7 +4722,7 @@ scenario_s64() {
     send_flow --port 7551 --count 20 >/dev/null 2>&1
     if wait "$recv_pid"; then second_delivered=ok; else second_delivered=bad; fi
 
-    recovery=$(ctl add --match '[{"type":"dst-port","op":"eq","value":37200}]' \
+    recovery=$(ctl add --match '[{"type":"dst-port","op":"eq","value":42777}]' \
         --action '[{"kind":"discard"}]' --commit 2>/dev/null |
         sed -n 's/^rule \([0-9][0-9]*\) added in [a-z][a-z0-9_.-]*$/\1/p')
     recovery_rules=$(dump_count)
