@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use flowspec_common::proto::{
     ContainStatsJson, Request, Response, RuleStatsJson, SAFI_FLOW_SPEC_VPN,
 };
@@ -45,6 +45,10 @@ pub(crate) struct Router<B: FibBackend, C: Clock> {
     /// The mapping in effect; a file that no longer parses keeps the previous
     /// one instead of refusing every RD the deployment already maps.
     table: std::sync::Mutex<VrfTable>,
+    /// Test seam: one request panics at routing time, so the per-request
+    /// containment boundary is proved with a real handler panic.
+    #[cfg(test)]
+    panic_next: std::sync::atomic::AtomicBool,
 }
 
 impl<B: FibBackend, C: Clock> Router<B, C> {
@@ -60,6 +64,8 @@ impl<B: FibBackend, C: Clock> Router<B, C> {
             stores,
             table_path,
             table: std::sync::Mutex::new(table),
+            #[cfg(test)]
+            panic_next: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -72,7 +78,20 @@ impl<B: FibBackend, C: Clock> Router<B, C> {
     /// request is checked against the table the staged rules were resolved
     /// through, and only a VPN staging re-reads it.
     fn table_snapshot(&self) -> VrfTable {
-        self.table.lock().expect("the VRF table lock").clone()
+        self.table_lock().clone()
+    }
+
+    /// The table guard, recovered from a poisoned lock instead of re-panicking.
+    ///
+    /// The table is two vectors that are only ever replaced as a whole (a
+    /// refresh assigns a fully parsed table under the lock), so the value
+    /// behind a poisoned lock is still a whole table. Re-panicking here is
+    /// what let one panic wedge every later control request while the
+    /// process kept enforcing the last published set.
+    fn table_lock(&self) -> std::sync::MutexGuard<'_, VrfTable> {
+        self.table
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// The instance that holds `rule_id`: one instance, none, or several (rule
@@ -136,7 +155,7 @@ impl<B: FibBackend, C: Clock> Router<B, C> {
     /// so an out-of-band edit takes effect at the next such rule (the redirect
     /// table's cadence at its commits).
     fn refresh_table(&self) -> VrfTable {
-        let mut table = self.table.lock().expect("the VRF table lock");
+        let mut table = self.table_lock();
         let Some(path) = self.table_path.as_ref() else {
             return table.clone();
         };
@@ -154,6 +173,16 @@ impl<B: FibBackend, C: Clock> Router<B, C> {
     /// Resolve a request to its instance and its work. Every refusal happens
     /// here, before any store is touched.
     fn route(&self, request: Request) -> Result<Route<B, C>, Refused> {
+        #[cfg(test)]
+        {
+            // Test seam: a handler panic the containment boundary must survive.
+            if self
+                .panic_next
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                panic!("injected control-request panic");
+            }
+        }
         // The `rd` selector names an instance through the operator's mapping,
         // so a client that holds the route distinguisher (the BGP adapter) can
         // address the instance its VPN rule landed in without re-deriving it.
@@ -526,7 +555,7 @@ where
                 write_response(&mut stream, &response).await?;
                 return Ok(());
             }
-            let response = handle_line(&router, &line, client).await;
+            let response = handle_line_contained(Arc::clone(&router), line.freeze(), client).await;
             write_response(&mut stream, &response).await?;
         }
         if buffer.len() > MAX_REQUEST_LINE {
@@ -549,15 +578,79 @@ async fn write_response(stream: &mut UnixStream, response: &Response) -> Result<
         .context("writing the response")
 }
 
-async fn handle_line<B, C>(router: &Router<B, C>, line: &[u8], client: u64) -> Response
+/// Serve one request line behind a panic boundary.
+///
+/// The request body runs in its own task, where the runtime's own
+/// `catch_unwind` turns a handler panic into a `JoinError`: the connection
+/// answers a generic error and reads the next request instead of dying with
+/// the handler. The panic is logged with the operation that carried it.
+async fn handle_line_contained<B, C>(
+    router: Arc<Router<B, C>>,
+    line: Bytes,
+    client: u64,
+) -> Response
+where
+    B: FibBackend + 'static,
+    C: Clock + 'static,
+{
+    let request: Request = match serde_json::from_slice(&line) {
+        Ok(request) => request,
+        Err(err) => return Response::err("bad_request", format!("not a control request: {err}")),
+    };
+    let op = op_name(&request);
+    match tokio::spawn(async move { handle_request(&router, request, client).await }).await {
+        Ok(response) => response,
+        Err(err) if err.is_panic() => {
+            let payload = err.into_panic();
+            tracing::error!(
+                op,
+                panic = panic_message(payload.as_ref()),
+                "a control request handler panicked; the connection keeps serving"
+            );
+            Response::err(
+                "internal_error",
+                format!("the {op} handler panicked; the server is still serving"),
+            )
+        }
+        Err(err) => {
+            tracing::warn!(op, %err, "a control request handler was cancelled");
+            Response::err(
+                "internal_error",
+                format!("the {op} handler did not finish; the server is still serving"),
+            )
+        }
+    }
+}
+
+/// The protocol's own name for a request, so a containment log names the
+/// operation rather than only the panic payload.
+fn op_name(request: &Request) -> &'static str {
+    match request {
+        Request::AddRule { .. } => "add_rule",
+        Request::DelRule { .. } => "del_rule",
+        Request::Flush { .. } => "flush",
+        Request::Commit { .. } => "commit",
+        Request::Dump { .. } => "dump",
+        Request::Stats { .. } => "stats",
+    }
+}
+
+/// The text a panic carried, for the containment log.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        message
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.as_str()
+    } else {
+        "a non-string panic payload"
+    }
+}
+
+async fn handle_request<B, C>(router: &Router<B, C>, request: Request, client: u64) -> Response
 where
     B: FibBackend,
     C: Clock,
 {
-    let request: Request = match serde_json::from_slice(line) {
-        Ok(request) => request,
-        Err(err) => return Response::err("bad_request", format!("not a control request: {err}")),
-    };
     if request.all() {
         return handle_all(router, request).await;
     }

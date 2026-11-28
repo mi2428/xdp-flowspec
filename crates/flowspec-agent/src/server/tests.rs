@@ -1590,3 +1590,92 @@ async fn an_explicit_instance_wins_over_the_rd_selector() {
     control.abort();
     std::fs::remove_file(&path).ok();
 }
+
+// --- panic containment ---------------------------------------------------
+
+// A handler panic must cost one request, not the control plane: the connection
+// answers a generic error and the next request keeps being served.
+#[tokio::test]
+async fn a_panicking_handler_answers_an_error_and_the_connection_keeps_serving() {
+    let router = router(
+        vec![(
+            DEFAULT_VRF,
+            RuleStore::new(FakeFib::default(), ManualClock::new()),
+        )],
+        None,
+    );
+    let (path, control) = start_router(Arc::clone(&router)).await;
+    let mut client = Client::connect(&path).await;
+
+    router.panic_next.store(true, Ordering::SeqCst);
+    let panicked = client
+        .send(&add(prefix_rule("192.0.2.0", 24, 25), false))
+        .await;
+    assert!(!panicked.ok, "{panicked:?}");
+    assert_eq!(panicked.error.as_deref(), Some("internal_error"));
+
+    let next = client.send(&dump()).await;
+    assert!(next.ok, "{next:?}");
+    assert_eq!(next.rules.as_ref().map(Vec::len), Some(0));
+
+    let mut other = Client::connect(&path).await;
+    assert!(
+        other.send(&dump()).await.ok,
+        "the server keeps accepting control connections"
+    );
+
+    control.abort();
+    std::fs::remove_file(&path).ok();
+}
+
+// A panic while a handler held the VRF-table lock poisons it. The table is one
+// whole value that is only ever replaced, so recovering the guard reads a
+// consistent table instead of re-panicking every later request into a control
+// plane that answers nothing while the process keeps enforcing the last set.
+#[tokio::test]
+async fn a_poisoned_vrf_table_lock_does_not_wedge_the_control_plane() {
+    let router = router(
+        vec![
+            (
+                DEFAULT_VRF,
+                RuleStore::new(FakeFib::default(), ManualClock::new()),
+            ),
+            (
+                "blue",
+                RuleStore::new(FakeFib::default(), ManualClock::new()),
+            ),
+        ],
+        Some(vrf_table()),
+    );
+
+    // Poison the table lock exactly as a handler that panicked while holding
+    // it would leave it.
+    let poison = Arc::clone(&router);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _held = poison.table.lock().expect("the table lock starts clean");
+        panic!("poison the VRF table lock");
+    }));
+    assert!(
+        outcome.is_err(),
+        "the fixture panics while holding the lock"
+    );
+    assert!(router.table.is_poisoned(), "the fixture poisoned the lock");
+
+    let (path, control) = start_router(Arc::clone(&router)).await;
+    let mut client = Client::connect(&path).await;
+
+    // a VPN add re-reads the mapping (`refresh_table`) and snapshots it
+    let added = client.send(&add(vpn_rule(), true)).await;
+    assert!(
+        added.ok,
+        "the poisoned lock must not wedge the VPN path: {added:?}"
+    );
+    assert_eq!(added.vrf.as_deref(), Some("blue"));
+
+    let dumped = client.send(&dump_in("blue")).await;
+    assert!(dumped.ok, "{dumped:?}");
+    assert_eq!(dumped.rules.as_ref().map(Vec::len), Some(1));
+
+    control.abort();
+    std::fs::remove_file(&path).ok();
+}
