@@ -360,6 +360,7 @@ run_scenario scenario_s65
 run_scenario scenario_s67
 run_scenario scenario_s68
 run_scenario scenario_s69
+run_scenario scenario_s70
 run_scenario scenario_s71
 
 finish
