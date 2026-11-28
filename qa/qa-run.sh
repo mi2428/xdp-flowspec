@@ -394,5 +394,7 @@ run_scenario scenario_s79
 # S80 restarts the agent into generic mode and restores native at its end, so it
 # runs last: every scenario after it would otherwise depend on that restore.
 run_scenario scenario_s80
+run_scenario scenario_s81
+run_scenario scenario_s82
 
 finish

@@ -6736,3 +6736,220 @@ scenario_s80() {
         fail "$name" "$reason"
     fi
 }
+
+# --- S81/S82: the adapter's IPv6 address families (T080-34, F080-43). The
+# FamilyArg set already carries v6 (SAFI 133, AFI 2) and vpn-v6 (SAFI 134,
+# AFI 2); these scenarios drive both through a real gobgpd the way S67 drives
+# vpn-v4. S81 covers the global IPv6 FlowSpec table end to end - the install,
+# the enforcement through the default path's IPv6 flow, the withdrawal. S82
+# covers the RD-framed IPv6 table's control plane - the install into the
+# RD-mapped instance, the dump's rds attribution, the withdrawal by RD; its
+# enforcement asymmetry is a recorded BOUNDARY row (the blue path carries no
+# IPv6 policy routing in the batch topology). ---
+
+write_gobgpd_conf_v6() {
+    cat >/tmp/s81-gobgpd.conf <<'EOF'
+[global.config]
+  as = 65001
+  router-id = "192.168.100.1"
+  port = 179
+
+[[global.afi-safis]]
+  [global.afi-safis.config]
+    afi-safi-name = "ipv6-flowspec"
+EOF
+}
+
+start_gobgpd_v6() {
+    write_gobgpd_conf_v6
+    "$GOBGPD" -f /tmp/s81-gobgpd.conf --api-hosts 127.0.0.1:50051 --pprof-disable \
+        --metrics-path= >/tmp/s81-gobgpd.log 2>&1 &
+    gobgpd_pid=$!
+    tries=0
+    while [ "$tries" -lt 15 ]; do
+        if "$INJECT" --gobgp 127.0.0.1:50051 --family v6 list >/tmp/s81-boot-list.log 2>&1; then
+            return 0
+        fi
+        kill -0 "$gobgpd_pid" 2>/dev/null || break
+        tries=$((tries + 1))
+        sleep 1
+    done
+    return 1
+}
+
+# The framed IPv6 FlowSpec NLRI: [len=0x15][type 01 = dst-prefix][plen 0x80]
+# [fd00:100::2][type 03 = IP protocol][op 0x81 = end + len-1][17 = UDP]. The
+# v4 twin is S7's 060120c0a86402.
+S81_V6_NLRI=1580fd0001000000000000000000000002038111
+
+scenario_s81() {
+    name="S81 ipv6-flowspec-family"
+    if ! start_gobgpd_v6; then
+        kill "$gobgpd_pid" 2>/dev/null
+        wait "$gobgpd_pid" 2>/dev/null
+        fail "$name" "the gobgpd IPv6 FlowSpec table never answered: $(tail -1 /tmp/s81-gobgpd.log 2>/dev/null)"
+        return
+    fi
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    injected=0
+    "$INJECT" --gobgp 127.0.0.1:50051 --family v6 add --nlri "$S81_V6_NLRI" \
+        --action '[{"kind":"discard"}]' >/tmp/s81-inject.log 2>&1 || injected=1
+    "$ADAPTER" --gobgp 127.0.0.1:50051 --agent "$SOCK" --family v6 --poll-secs 1 \
+        >/tmp/s81-adapter.log 2>&1 &
+    adapter_pid=$!
+    installed=no
+    tries=0
+    while [ "$tries" -lt 15 ]; do
+        ctl dump 2>/dev/null | grep -q '"fd00:100::2"' && installed=yes && break
+        kill -0 "$adapter_pid" 2>/dev/null || break
+        tries=$((tries + 1))
+        sleep 1
+    done
+    kill "$gobgpd_pid" 2>/dev/null
+    wait "$gobgpd_pid" 2>/dev/null
+
+    # Enforcement through the default path's IPv6 flow: the rule discards the
+    # UDP packets the IPv6 FlowSpec route names.
+    recv_in_netns --bind "$B_IP6" --port 7670 --timeout 3 --expect 0 >/tmp/s81-blocked.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    "$QA" send --bind "$A_IP6" --dst "$B_IP6" --port 7670 --count 20 --pps 100 \
+        >/tmp/s81-blocked-send.log 2>&1
+    if wait "$recv_pid"; then blocked=ok; else blocked=bad; fi
+
+    "$ADAPTER" --gobgp 127.0.0.1:50051 --agent "$SOCK" --family vpn-v4 --poll-secs 1 \
+        >/tmp/s81-adapter-wrong.log 2>&1 &
+    wrong_pid=$!
+    sleep 3
+    ctl dump 2>/dev/null | grep -q '"fd00:100::2"' && wrong_leak=yes || wrong_leak=no
+    kill "$wrong_pid" 2>/dev/null
+    wait "$wrong_pid" 2>/dev/null
+
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    recv_in_netns --bind "$B_IP6" --port 7671 --timeout 3 --expect 20 >/tmp/s81-after.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    "$QA" send --bind "$A_IP6" --dst "$B_IP6" --port 7671 --count 20 --pps 100 \
+        >/tmp/s81-after-send.log 2>&1
+    if wait "$recv_pid"; then delivered=ok; else delivered=bad; fi
+
+    reason=""
+    [ "$injected" -eq 0 ] || reason="$reason inject-failed:$(tail -1 /tmp/s81-inject.log)"
+    [ "$installed" = yes ] ||
+        reason="$reason the-ipv6-flow-spec-route-never-installed:[$(tail -1 /tmp/s81-adapter.log 2>/dev/null)]"
+    [ "$blocked" = ok ] || reason="$reason the-ipv6-rule-did-not-police:$(last_recv /tmp/s81-blocked.log)"
+    [ "$wrong_leak" = no ] ||
+        reason="$reason a-vpn-family-adapter-served-the-global-table (the family flag must gate the table)"
+    [ "$delivered" = ok ] || reason="$reason the-withdrawn-rule-still-polices:$(last_recv /tmp/s81-after.log)"
+    kill "$adapter_pid" 2>/dev/null
+    wait "$adapter_pid" 2>/dev/null
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+write_gobgpd_conf_vpn6() {
+    cat >/tmp/s82-gobgpd.conf <<'EOF'
+[global.config]
+  as = 65001
+  router-id = "192.168.100.1"
+  port = 179
+
+[[global.afi-safis]]
+  [global.afi-safis.config]
+    afi-safi-name = "l3vpn-ipv6-flowspec"
+EOF
+}
+
+start_gobgpd_vpn6() {
+    write_gobgpd_conf_vpn6
+    "$GOBGPD" -f /tmp/s82-gobgpd.conf --api-hosts 127.0.0.1:50051 --pprof-disable \
+        --metrics-path= >/tmp/s82-gobgpd.log 2>&1 &
+    gobgpd_pid=$!
+    tries=0
+    while [ "$tries" -lt 15 ]; do
+        if "$INJECT" --gobgp 127.0.0.1:50051 --family vpn-v6 list >/tmp/s82-boot-list.log 2>&1; then
+            return 0
+        fi
+        kill -0 "$gobgpd_pid" 2>/dev/null || break
+        tries=$((tries + 1))
+        sleep 1
+    done
+    return 1
+}
+
+# The framed VPN IPv6 FlowSpec NLRI: [len=0x1d][RD 0002:fde8:1 = as2:65000:1,
+# the blue mapping][type 01][plen 0x80][fd00:100::2][type 03][op 0x81][17].
+# The v4 twin is S39's 110000fde8000000010120c0a86402038111.
+S82_VPN6_NLRI=1d0002fde8000000010180fd0001000000000000000000000002038111
+
+scenario_s82() {
+    name="S82 vpn-v6-rd-control-plane"
+    if ! start_gobgpd_vpn6; then
+        kill "$gobgpd_pid" 2>/dev/null
+        wait "$gobgpd_pid" 2>/dev/null
+        fail "$name" "the gobgpd l3vpn-ipv6-flowspec table never answered: $(tail -1 /tmp/s82-gobgpd.log 2>/dev/null)"
+        return
+    fi
+    injected=0
+    "$INJECT" --gobgp 127.0.0.1:50051 --family vpn-v6 add --nlri "$S82_VPN6_NLRI" \
+        --action '[{"kind":"discard"}]' >/tmp/s82-inject.log 2>&1 || injected=1
+    "$ADAPTER" --gobgp 127.0.0.1:50051 --agent "$SOCK" --family vpn-v6 --poll-secs 1 \
+        >/tmp/s82-adapter.log 2>&1 &
+    adapter_pid=$!
+    installed=no
+    tries=0
+    while [ "$tries" -lt 15 ]; do
+        ctl --vrf blue dump >/tmp/s82-blue-1.txt 2>/dev/null
+        if grep -q '"fd00:100::2"' /tmp/s82-blue-1.txt && grep -q '"rds"' /tmp/s82-blue-1.txt; then
+            installed=yes
+            break
+        fi
+        kill -0 "$adapter_pid" 2>/dev/null || break
+        tries=$((tries + 1))
+        sleep 1
+    done
+
+    # The control plane is the coverage: the install into the RD-mapped
+    # instance with the rds attribution, the withdrawal by RD, and the
+    # row leaving the dump. The enforcement asymmetry (the blue path
+    # carries no IPv6 policy routing in this batch topology) is recorded
+    # as a BOUNDARY row in residuals.list per SEQ-04.
+    "$INJECT" --gobgp 127.0.0.1:50051 --family vpn-v6 del --nlri "$S82_VPN6_NLRI" \
+        --action '[{"kind":"discard"}]' >/tmp/s82-del.log 2>&1
+    withdrawn=$?
+    gone=no
+    tries=0
+    while [ "$tries" -lt 15 ]; do
+        ctl --vrf blue dump >/tmp/s82-blue-2.txt 2>/dev/null
+        if ! grep -q '"fd00:100::2"' /tmp/s82-blue-2.txt; then
+            gone=yes
+            break
+        fi
+        kill -0 "$adapter_pid" 2>/dev/null || break
+        tries=$((tries + 1))
+        sleep 1
+    done
+    kill "$adapter_pid" 2>/dev/null
+    wait "$adapter_pid" 2>/dev/null
+    kill "$gobgpd_pid" 2>/dev/null
+    wait "$gobgpd_pid" 2>/dev/null
+
+    reason=""
+    [ "$injected" -eq 0 ] || reason="$reason inject-failed:$(tail -1 /tmp/s82-inject.log)"
+    [ "$installed" = yes ] ||
+        reason="$reason the-vpn-v6-route-never-installed:[$(tail -1 /tmp/s82-adapter.log 2>/dev/null)]"
+    grep -q '"as2:65000:1"' /tmp/s82-blue-1.txt 2>/dev/null ||
+        reason="$reason the-dump-does-not-carry-the-rd:[$(grep -A2 '"rds"' /tmp/s82-blue-1.txt 2>/dev/null | tail -3 | tr '\n' ' ')]"
+    [ "$withdrawn" -eq 0 ] || reason="$reason inject-del-failed:$(tail -1 /tmp/s82-del.log)"
+    [ "$gone" = yes ] || reason="$reason the-withdrawn-rule-still-shows-in-the-dump"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
