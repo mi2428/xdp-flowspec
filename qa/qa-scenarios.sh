@@ -5970,3 +5970,228 @@ EOF
         fail "$name" "$reason"
     fi
 }
+
+scenario_s76() {
+    name="S76 multi-queue-rps-aggregate"
+    # F080-24, the documented N-times aggregate: README's rate-limit note says
+    # that on an N-CPU box the aggregate rate can reach N times the configured
+    # value. TOKENS is a PerCpuArray indexed by CPU, and take_tokens takes the
+    # row of the CPU that ran the hook (crates/flowspec-ebpf/src/engine.rs), so
+    # every CPU holds its own bucket for the rule slot and one policed flow is
+    # admitted up to N bursts' worth at once. S51 fills two buckets with two
+    # senders pinned to two CPUs; this scenario widens that to every CPU the
+    # guest reports.
+    #
+    # The steering config is asserted instead of assumed: the scenario reads the
+    # guest's CPU count, writes an RPS mask covering exactly those CPUs to
+    # fs-a's rx-0 queue, and fails unless the kernel hands that mask back before
+    # any traffic is measured. On this veth pair the hooked path runs on the CPU
+    # that transmits into the pair (S51's note), so the buckets below are filled
+    # by one sender pinned per CPU: the mask is the operator-side steering the
+    # finding records, no assertion here credits it with spreading this traffic,
+    # and the counters below are what say each CPU reached the rule.
+    port=7517
+    n=300
+    pps=200
+    rate_pps=100
+
+    cpus=$(nproc 2>/dev/null)
+    case "$cpus" in
+    '' | *[!0-9]*) cpus=$(grep -c '^processor' /proc/cpuinfo 2>/dev/null) ;;
+    esac
+    case "$cpus" in
+    '' | *[!0-9]* | 0 | 1)
+        fail "$name" "cpu-count=${cpus:-unknown}-want-at-least-2 (a one-CPU guest has one bucket, so there is no N-times aggregate to reproduce)"
+        return
+        ;;
+    esac
+
+    # cpumask bit i for CPU i, in the hex form the sysfs attribute takes.
+    mask_num=0
+    i=0
+    while [ "$i" -lt "$cpus" ]; do
+        mask_num=$((mask_num * 2 + 1))
+        i=$((i + 1))
+    done
+    mask_hex=$(printf '%x' "$mask_num")
+    rps=/sys/class/net/fs-a/queues/rx-0/rps_cpus
+    rps_write=ok
+    rps_err=""
+    if ! printf '%s\n' "$mask_hex" >"$rps" 2>/tmp/s76-rps.err; then
+        rps_write=refused
+        rps_err=$(tail -1 /tmp/s76-rps.err 2>/dev/null)
+    fi
+    # The kernel prints a cpumask as comma-separated 32-bit groups, so the
+    # read-back is compared as a value: separators and leading zeros dropped.
+    rps_read=$(cat "$rps" 2>/dev/null)
+    rps_norm=$(printf '%s' "$rps_read" | tr -d ' ,' | tr 'A-F' 'a-f' | sed 's/^0*//')
+    [ -n "$rps_norm" ] || rps_norm=0
+    hint "S76 cpus=$cpus rps-mask=$mask_hex write=$rps_write read-back=${rps_read:-missing}"
+    if [ "$rps_write" != ok ] || [ "$rps_norm" != "$mask_hex" ]; then
+        fail "$name" "rps-mask=${rps_norm}-want=${mask_hex} (the steering mask this scenario claims was never applied): write=${rps_write} ${rps_err}"
+        return
+    fi
+
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    # Warm the path before the rule exists, so the phase-A burst is not spent on
+    # ARP resolution (S51). The warm port is not the measured one.
+    send_flow --port $((port - 1)) --count 5 --pps 50 >/dev/null 2>&1
+    match='[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"ip-protocol","op":"eq","value":17}]'
+    action='[{"kind":"rate-limit-packets","pps":'"$rate_pps"'.0}]'
+    id=$(add_rule_vrf default /tmp/s76-default.err "$match" "$action") || {
+        fail "$name" "the agent rejected the policer rule: $(cat /tmp/s76-default.err)"
+        return
+    }
+    if [ -z "$id" ]; then
+        fail "$name" "the agent returned no rule id: $(cat /tmp/s76-default.err)"
+        return
+    fi
+
+    # Phase A: one sending CPU, so one bucket decides the whole offer. 300
+    # packets at 200 pps against the 100 pps rule drain a fresh 100-packet burst
+    # plus its refill, which S51 measured into [200,300] admitted packets.
+    recv_in_netns --bind "$B_IP" --port "$port" --timeout 3 >/tmp/s76-a-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --cpu 0 --port "$port" --count "$n" --pps "$pps" >/tmp/s76-a-send.log 2>&1
+    wait "$recv_pid"
+    received_a=$(sed -n 's/^RECV count=\([0-9][0-9]*\) .*/\1/p' /tmp/s76-a-recv.log)
+    clock_a=$(sed -n 's/^SENDCLOCK elapsed_ms=\([0-9][0-9]*\) achieved_pps=\([0-9][0-9]*\)$/\1 \2/p' /tmp/s76-a-send.log | tail -1)
+    elapsed_a=${clock_a%% *}
+    offer_a=${clock_a##* }
+    matched_a=$(rule_stat "$id" 2)
+    passed_a=$(rule_stat "$id" 3)
+    dropped_a=$(rule_stat "$id" 5)
+
+    # Let the drained bucket refill to its burst, so phase B measures fresh
+    # buckets instead of a carried-over deficit.
+    sleep 1
+
+    # Phase B: the same policed flow once per CPU, so each CPU charges its own
+    # bucket with its own 300-packet offer. The offered total is what no single
+    # CPU could have admitted.
+    recv_in_netns --bind "$B_IP" --port "$port" --timeout 3 >/tmp/s76-b-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    senders=""
+    i=0
+    while [ "$i" -lt "$cpus" ]; do
+        send_flow --cpu "$i" --port "$port" --count "$n" --pps "$pps" >"/tmp/s76-b$i-send.log" 2>&1 &
+        senders="$senders $!"
+        i=$((i + 1))
+    done
+    for sender in $senders; do
+        wait "$sender"
+    done
+    wait "$recv_pid"
+    received_b=$(sed -n 's/^RECV count=\([0-9][0-9]*\) .*/\1/p' /tmp/s76-b-recv.log)
+    matched_b=$(rule_stat "$id" 2)
+    passed_b=$(rule_stat "$id" 3)
+    dropped_b=$(rule_stat "$id" 5)
+
+    # The slowest paced loop is the window the aggregate was delivered in, and
+    # every sender must report the offer it was asked to make: S34 established
+    # that a sender that fell behind reports its own rate, and a slow phase-A
+    # sender would otherwise inflate the ratio under test.
+    offer_slack=$((pps / 20))
+    window_b=0
+    clocks_b=0
+    offers_b=ok
+    i=0
+    while [ "$i" -lt "$cpus" ]; do
+        clock=$(sed -n 's/^SENDCLOCK elapsed_ms=\([0-9][0-9]*\) achieved_pps=\([0-9][0-9]*\)$/\1 \2/p' "/tmp/s76-b$i-send.log" | tail -1)
+        elapsed=${clock%% *}
+        offer=${clock##* }
+        case "$elapsed" in '' | *[!0-9]*) elapsed="" ;; esac
+        case "$offer" in '' | *[!0-9]*) offer="" ;; esac
+        if [ -z "$elapsed" ] || [ -z "$offer" ]; then
+            offers_b=not-reported
+        else
+            clocks_b=$((clocks_b + 1))
+            if [ "$elapsed" -gt "$window_b" ]; then
+                window_b=$elapsed
+            fi
+            if [ "$offer" -lt $((pps - offer_slack)) ] || [ "$offer" -gt $((pps + offer_slack)) ]; then
+                offers_b=outside
+            fi
+        fi
+        i=$((i + 1))
+    done
+
+    ctl del "$id" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    # S76 runs last in the batch, so nothing behind it inherits the mask; the
+    # reset is hygiene for anything inserted after it.
+    printf '0\n' >"$rps" 2>/dev/null
+
+    case "$elapsed_a" in '' | *[!0-9]*) elapsed_a="" ;; esac
+    case "$offer_a" in '' | *[!0-9]*) offer_a="" ;; esac
+    case "$received_a" in '' | *[!0-9]*) received_a="" ;; esac
+    case "$received_b" in '' | *[!0-9]*) received_b="" ;; esac
+    # rule_stat prints nothing when the row is absent; a missing counter reads
+    # as 0 so the arithmetic stays defined and the assertion names the gap.
+    matched_a=${matched_a:-0}
+    passed_a=${passed_a:-0}
+    dropped_a=${dropped_a:-0}
+    matched_b=${matched_b:-0}
+    passed_b=${passed_b:-0}
+    dropped_b=${dropped_b:-0}
+    matched_d=$((matched_b - matched_a))
+    passed_d=$((passed_b - passed_a))
+    dropped_d=$((dropped_b - dropped_a))
+
+    pps_a=""
+    pps_b=""
+    if [ -n "$elapsed_a" ] && [ "$elapsed_a" -gt 0 ] && [ -n "$received_a" ]; then
+        pps_a=$((received_a * 1000 / elapsed_a))
+    fi
+    if [ "$window_b" -gt 0 ] && [ -n "$received_b" ]; then
+        pps_b=$((received_b * 1000 / window_b))
+    fi
+    hint "S76 single-cpu received=${received_a:-missing} (${pps_a:-missing} pps) vs aggregate received=${received_b:-missing} (${pps_b:-missing} pps over ${window_b} ms, $cpus buckets); counters matched=$matched_a+$matched_d dropped=$dropped_a+$dropped_d"
+
+    reason=""
+    # Preconditions, in the counters: every offered packet reached the rule in
+    # both phases, so the shortfall is the policer and not a missed match; each
+    # CPU's own offer is in matched_d, so a silent CPU would show here; the
+    # baseline rule dropped, so phase A measures a policed rate and not a
+    # pass-through; and matched = passed + dropped holds for the baseline.
+    [ "$matched_a" = "$n" ] || reason="$reason baseline-matched=$matched_a-want=$n:[$(last_recv /tmp/s76-a-recv.log)]"
+    [ "$matched_d" = "$((n * cpus))" ] || reason="$reason aggregate-matched=$matched_d-want=$((n * cpus))(one-$n-packet-offer-per-cpu)"
+    [ "$dropped_a" -gt 0 ] || reason="$reason baseline-dropped=$dropped_a-want-at-least-1(the-$pps-pps-offer-was-not-policed)"
+    [ "$dropped_d" -gt 0 ] || reason="$reason aggregate-dropped=$dropped_d-want-at-least-1"
+    [ "$matched_a" = "$((passed_a + dropped_a))" ] || reason="$reason baseline-counters-matched=$matched_a-vs-passed=$passed_a+dropped=$dropped_a"
+    [ "$passed_d" -ge "${received_b:-0}" ] || reason="$reason aggregate-passed=$passed_d-below-delivered=${received_b:-missing}"
+    # The offer each sending CPU made: a sender that fell behind is a different
+    # offer and must not become a measurement in either phase.
+    if [ -z "$offer_a" ] || [ "$offer_a" -lt $((pps - offer_slack)) ] || [ "$offer_a" -gt $((pps + offer_slack)) ]; then
+        reason="$reason baseline-offer=${offer_a:-missing}-want-within-${offer_slack}-of-$pps-pps:[$(tail -1 /tmp/s76-a-send.log 2>/dev/null)]"
+    fi
+    [ "$clocks_b" = "$cpus" ] || reason="$reason aggregate-sendclocks=$clocks_b-want=$cpus"
+    [ "$offers_b" = ok ] || reason="$reason aggregate-offer-$offers_b-expected-$pps+-${offer_slack}-pps"
+
+    # The measurement, in S51's one-bucket band widened to N buckets: each CPU
+    # admits 200..300 of its 300-packet offer, so the aggregate lands in
+    # 200N..300N delivered packets.
+    if [ -z "$received_a" ] || [ "$received_a" -lt 200 ] || [ "$received_a" -gt 300 ]; then
+        reason="$reason baseline-received=${received_a:-missing}-want-in[200,300]-$(last_recv /tmp/s76-a-recv.log)"
+    fi
+    if [ -z "$received_b" ] || [ "$received_b" -lt $((200 * cpus)) ] || [ "$received_b" -gt $((300 * cpus)) ]; then
+        reason="$reason aggregate-received=${received_b:-missing}-want-in[$((200 * cpus)),$((300 * cpus))]-$(last_recv /tmp/s76-b-recv.log)"
+    fi
+    # The documented factor is N, one bucket per CPU. The bar is 0.8N, the same
+    # fraction S51 pins for N=2, because the ratio of two banded measurements
+    # carries their spread; an aggregate that reproduced N times clears it.
+    if [ -z "$pps_a" ] || [ -z "$pps_b" ]; then
+        reason="$reason achieved-pps-missing-single=${pps_a:-missing}-aggregate=${pps_b:-missing}"
+    elif [ "$pps_a" -gt 0 ]; then
+        [ "$((pps_b * 100))" -ge "$((pps_a * 80 * cpus))" ] ||
+            reason="$reason aggregate-pps=$pps_b-vs-single-pps=$pps_a-below-0.8xN(cpus=$cpus)"
+    fi
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
