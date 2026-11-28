@@ -5301,3 +5301,201 @@ scenario_s71() {
         fail "$name" "$reason"
     fi
 }
+
+# The FF and LF fragment bits (RFC 8955 §4.2.2.12 Figure 4) had no executable
+# evidence: the unit mask test covers DF only and S19 drives IsF alone, while a
+# fragmenting sender produces exactly FF on a first fragment and LF on a last
+# one. A pair send alone cannot tell them apart - FF, IsF and LF each drop one
+# of the two fragments and the datagram reassembles in neither case - so each
+# scenario pairs the reassembly verdict with the per-rule matched counter and a
+# lone tail fragment:
+#   - an IPv4/IPv6 pair send is one FF fragment and one (IsF|LF) fragment, so a
+#     bit selecting only one of them matches exactly half of the fragments;
+#   - an IPv6 --mode tail send is a lone LF fragment, which an FF rule must not
+#     match and an LF rule must.
+# The mask bits are the plan's (flowspec-common/src/wire.rs): DF=1 IsF=2 FF=4
+# LF=8.
+scenario_s72() {
+    name="S72 fragment-FF-first-only"
+    port=7550
+    n=10
+    id4=$(add_rule '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"fragment","op":"match","mask":4}]' '[{"kind":"discard"}]') || id4=""
+    id6=$(add_rule6 '[{"type":"dst-prefix","addr":"'"$B_IP6"'","prefix_len":128},{"type":"fragment","op":"match","mask":4}]' '[{"kind":"discard"}]') || id6=""
+    if [ -z "$id4" ] || [ -z "$id6" ]; then
+        fail "$name" "the agent rejected an FF rule (v4=${id4:-none} v6=${id6:-none})"
+        return
+    fi
+
+    # IPv4 pair: the first fragment is dropped, so the datagram never
+    # reassembles and nothing is delivered; exactly the n first fragments of
+    # the 2n fragments match.
+    recv_in_netns --port "$port" --timeout 3 --expect 0 >/tmp/s72-v4-pair.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    frag_send --port "$port" --count "$n" --pps 100 >/tmp/s72-v4-send.log 2>&1
+    if wait "$recv_pid"; then v4_delivered=ok; else v4_delivered=bad; fi
+    v4_matched=$(rule_stat "$id4" 2)
+
+    # The same shape on IPv6 gives the v6 FF rule a positive case before the
+    # tail leg reads its counter.
+    recv_in_netns --bind "$B_IP6" --port "$port" --timeout 3 --expect 0 >/tmp/s72-v6-pair.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    frag6_send --port "$port" --count "$n" --pps 100 >/tmp/s72-v6-send.log 2>&1
+    if wait "$recv_pid"; then v6_delivered=ok; else v6_delivered=bad; fi
+    v6_pair=$(rule_stat "$id6" 2)
+
+    # A lone non-first fragment is (IsF|LF) and never FF, so the counter must
+    # not move: this is the half that separates FF from LF.
+    frag6_send --mode tail --port "$port" --count "$n" --pps 100 >/tmp/s72-v6-tail.log 2>&1
+    sleep 1
+    v6_tail=$(rule_stat "$id6" 2)
+
+    ctl del "$id4" >/dev/null 2>&1
+    ctl del "$id6" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    hint "S72 counters: v4-first=$v4_matched v6-pair=$v6_pair v6-after-tail=$v6_tail"
+
+    reason=""
+    [ "$v4_delivered" = ok ] || reason="$reason v4-first-leaked:$(last_recv /tmp/s72-v4-pair.log)"
+    [ "$v4_matched" = "$n" ] || reason="$reason v4-ff-matched=$v4_matched-want=$n (one first fragment per pair, not both fragments)"
+    [ "$v6_delivered" = ok ] || reason="$reason v6-first-leaked:$(last_recv /tmp/s72-v6-pair.log)"
+    [ "$v6_pair" = "$n" ] || reason="$reason v6-ff-matched=$v6_pair-want=$n"
+    [ "$v6_tail" = "$v6_pair" ] || reason="$reason v6-tail-changed=$v6_pair->$v6_tail (FF must not select a last fragment)"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s73() {
+    name="S73 fragment-LF-last-only"
+    port=7551
+    n=10
+    id4=$(add_rule '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"fragment","op":"match","mask":8}]' '[{"kind":"discard"}]') || id4=""
+    id6=$(add_rule6 '[{"type":"dst-prefix","addr":"'"$B_IP6"'","prefix_len":128},{"type":"fragment","op":"match","mask":8}]' '[{"kind":"discard"}]') || id6=""
+    if [ -z "$id4" ] || [ -z "$id6" ]; then
+        fail "$name" "the agent rejected an LF rule (v4=${id4:-none} v6=${id6:-none})"
+        return
+    fi
+
+    # IPv4 pair: the last fragment is dropped, so the datagram never
+    # reassembles and exactly the n last fragments match.
+    recv_in_netns --port "$port" --timeout 3 --expect 0 >/tmp/s73-v4-pair.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    frag_send --port "$port" --count "$n" --pps 100 >/tmp/s73-v4-send.log 2>&1
+    if wait "$recv_pid"; then v4_delivered=ok; else v4_delivered=bad; fi
+    v4_matched=$(rule_stat "$id4" 2)
+
+    recv_in_netns --bind "$B_IP6" --port "$port" --timeout 3 --expect 0 >/tmp/s73-v6-pair.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    frag6_send --port "$port" --count "$n" --pps 100 >/tmp/s73-v6-send.log 2>&1
+    if wait "$recv_pid"; then v6_delivered=ok; else v6_delivered=bad; fi
+    v6_pair=$(rule_stat "$id6" 2)
+
+    # The lone tail fragment is a last fragment: LF selects it, so the counter
+    # gains one per send on top of the pair leg. S72 asserts the mirror image
+    # (an FF rule stays flat here), and the two together pin the bit from both
+    # sides.
+    frag6_send --mode tail --port "$port" --count "$n" --pps 100 >/tmp/s73-v6-tail.log 2>&1
+    sleep 1
+    v6_tail=$(rule_stat "$id6" 2)
+
+    ctl del "$id4" >/dev/null 2>&1
+    ctl del "$id6" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    hint "S73 counters: v4-last=$v4_matched v6-pair=$v6_pair v6-after-tail=$v6_tail (want $((2 * n)))"
+
+    reason=""
+    [ "$v4_delivered" = ok ] || reason="$reason v4-last-leaked:$(last_recv /tmp/s73-v4-pair.log)"
+    [ "$v4_matched" = "$n" ] || reason="$reason v4-lf-matched=$v4_matched-want=$n (one last fragment per pair, not both fragments)"
+    [ "$v6_delivered" = ok ] || reason="$reason v6-last-leaked:$(last_recv /tmp/s73-v6-pair.log)"
+    [ "$v6_pair" = "$n" ] || reason="$reason v6-lf-matched=$v6_pair-want=$n"
+    [ "$v6_tail" = "$((2 * n))" ] || reason="$reason v6-after-tail=$v6_tail-want=$((2 * n)) (LF must select a lone last fragment)"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+scenario_s74() {
+    name="S74 later-mark-dscp-baseline"
+    port=7560
+    n=20
+    # F080-05 and the unit pin eval.rs::no_mark_baseline_reads_the_parse_time_tos:
+    # a dscp-match compares the parse-time TOS until a mark has landed EARLIER
+    # in the same walk, so a mark collected by a later-evaluated rule is not
+    # retroactive. S52 covers the forward direction (mark rule first, dscp rule
+    # later, sees the marked value); this scenario orders the dscp rule before
+    # the mark rule and asserts the opposite: the packet leaves with the marked
+    # TOS while the dscp rule never matched it.
+    #
+    # The order is the walk's, and both branches share it: the /32 rule owns the
+    # deepest bucket, so the containment walk visits it before the /24 mark
+    # rule, exactly as the tier chain compares the longer prefix first (RFC 8955
+    # §5.1). The two rules also differ in prefix, so the store keeps them apart
+    # without a component tie-break.
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    id_dscp=$(add_rule '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":'"$port"'},{"type":"dscp","op":"eq","value":46}]' '[{"kind":"discard"}]') || id_dscp=""
+    id_mark=$(add_rule '[{"type":"dst-prefix","addr":"192.168.100.0","prefix_len":24},{"type":"dst-port","op":"eq","value":'"$port"'}]' '[{"kind":"mark","dscp":46}]') || id_mark=""
+    if [ -z "$id_dscp" ] || [ -z "$id_mark" ]; then
+        ctl flush >/dev/null 2>&1
+        ctl commit >/dev/null 2>&1
+        fail "$name" "the agent rejected a rule (dscp=${id_dscp:-none} mark=${id_mark:-none})"
+        return
+    fi
+
+    # Leg 1: the packet arrives unmarked. The dscp rule is evaluated first and
+    # reads DSCP 0, so it does not match; the mark rule lands and the receiver
+    # sees 0xb8. That is only possible if the dscp rule never saw the mark.
+    recv_in_netns --port "$port" --timeout 3 --expect "$n" >/tmp/s74-unmarked.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port "$port" --count "$n" --pps 100 >/tmp/s74-unmarked-send.log 2>&1
+    if wait "$recv_pid"; then delivered=ok; else delivered=bad; fi
+    tos=$(sed -n 's/^RECV count=[0-9][0-9]* tos_first=\(0x[0-9a-f][0-9a-f]\) .*/\1/p' /tmp/s74-unmarked.log)
+    dscp_matched=$(rule_stat "$id_dscp" 2)
+    dscp_dropped=$(rule_stat "$id_dscp" 5)
+    mark_matched=$(rule_stat "$id_mark" 2)
+    marked=$(rule_stat "$id_mark" 6)
+
+    # Leg 2, the positive control: the same dscp rule drops a packet that
+    # already carries DSCP 46 when it is parsed, so leg 1's flat counter is the
+    # evaluation order and not a dead component. The drop stops the walk before
+    # the mark rule, whose matched counter must not move.
+    recv_in_netns --port "$port" --timeout 3 --expect 0 >/tmp/s74-marked.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port "$port" --count "$n" --tos 0xb8 --pps 100 >/dev/null 2>&1
+    if wait "$recv_pid"; then marked_delivered=ok; else marked_delivered=bad; fi
+    dscp_matched_ctl=$(rule_stat "$id_dscp" 2)
+    dscp_dropped_ctl=$(rule_stat "$id_dscp" 5)
+    mark_after=$(rule_stat "$id_mark" 2)
+
+    ctl del "$id_dscp" >/dev/null 2>&1
+    ctl del "$id_mark" >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+    hint "S74 counters: dscp(matched=$dscp_matched->$dscp_matched_ctl dropped=$dscp_dropped->$dscp_dropped_ctl) mark(matched=$mark_matched->$mark_after marked=$marked) tos=$tos"
+
+    reason=""
+    [ "$delivered" = ok ] || reason="$reason unmarked-leaked:$(last_recv /tmp/s74-unmarked.log)"
+    [ "$tos" = "0xb8" ] || reason="$reason tos_first=$tos-want=0xb8 (the later mark rule did not land)"
+    [ "$dscp_matched" = 0 ] || reason="$reason dscp-matched=$dscp_matched-want=0 (the dscp rule saw a mark collected after it was evaluated)"
+    [ "$dscp_dropped" = 0 ] || reason="$reason dscp-dropped=$dscp_dropped-want=0"
+    [ "$mark_matched" = "$n" ] || reason="$reason mark-matched=$mark_matched-want=$n"
+    [ "$marked" = "$n" ] || reason="$reason marked=$marked-want=$n"
+    [ "$marked_delivered" = ok ] || reason="$reason parse-time-dscp-leaked:$(last_recv /tmp/s74-marked.log)"
+    [ "$dscp_matched_ctl" = "$n" ] || reason="$reason dscp-matched-control=$dscp_matched_ctl-want=$n (the dscp component never matched parse-time DSCP 46)"
+    [ "$dscp_dropped_ctl" = "$n" ] || reason="$reason dscp-dropped-control=$dscp_dropped_ctl-want=$n"
+    [ "$mark_after" = "$mark_matched" ] || reason="$reason mark-matched-moved=$mark_matched->$mark_after (the drop must stop the walk before the mark rule)"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
