@@ -84,7 +84,7 @@ pub(crate) fn build_attach_plan(
     }
     if instances.len() > MAX_VRFS {
         bail!(
-            "{} VRF instances requested ({}), which exceeds the ceiling of {MAX_VRFS} VRFs per agent; merge VRFs in the VRF table or run a second agent with its own --socket",
+            "{} VRF instances requested ({}), which exceeds the ceiling of {MAX_VRFS} VRFs per agent; merge VRFs in the VRF table or run a second agent with its own --socket and its own --pin-dir",
             instances.len(),
             instances
                 .keys()
@@ -172,7 +172,7 @@ mod tests {
         let err = build_attach_plan(&ifaces, Some((path, &table))).unwrap_err();
         assert_eq!(
             err.to_string(),
-            "9 VRF instances requested (fv0, fv1, fv2, fv3, fv4, fv5, fv6, fv7, fv8), which exceeds the ceiling of 8 VRFs per agent; merge VRFs in the VRF table or run a second agent with its own --socket"
+            "9 VRF instances requested (fv0, fv1, fv2, fv3, fv4, fv5, fv6, fv7, fv8), which exceeds the ceiling of 8 VRFs per agent; merge VRFs in the VRF table or run a second agent with its own --socket and its own --pin-dir"
         );
 
         // The ceiling counts instances, not interfaces: eight VRFs with as
