@@ -100,8 +100,12 @@ async fn main() -> Result<()> {
     // open these same maps and reconcile the live rule set from its own
     // divergent store, and the kernel only catches the same-interface attach
     // (-EBUSY), never the shared pins. The lock is taken here, before the
-    // first map load, and lives on the guard until the process exits.
-    let pin_root = PathBuf::from(pins::DEFAULT_PIN_DIR);
+    // first map load, and lives on the guard until the process exits. A
+    // second agent needs its own pin root, which --pin-dir names.
+    let pin_root = args
+        .pin_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(pins::DEFAULT_PIN_DIR));
     let _pin_root_lock = pins::acquire_pin_root_lock(&pin_root)?;
     tracing::info!(pin_root = %pin_root.display(), "pin root locked for this agent");
 

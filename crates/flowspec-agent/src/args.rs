@@ -6,12 +6,13 @@ use anyhow::{anyhow, bail, Context, Result};
 pub(crate) const DEFAULT_SOCKET: &str = "/run/flowspec/agent.sock";
 
 pub(crate) const USAGE: &str = "\
-usage: flowspec-agent --iface <IF> [--iface <IF> ...] [--vrf-table PATH] [--xdp-mode native|generic] [--socket PATH] [--redirect-table PATH] [--log-level LEVEL]
+usage: flowspec-agent --iface <IF> [--iface <IF> ...] [--vrf-table PATH] [--xdp-mode native|generic] [--socket PATH] [--pin-dir PATH] [--redirect-table PATH] [--log-level LEVEL]
 
   --iface <IF>           interface carrying the XDP and TC programs (required, repeatable)
   --vrf-table <PATH>     JSON VRF inventory: iface-to-VRF and RD-to-VRF; see README
   --xdp-mode <MODE>      native (driver XDP) or generic (SKB XDP); default generic
   --socket <PATH>        control socket; default /run/flowspec/agent.sock
+  --pin-dir <PATH>       bpffs directory the FS-FIB maps are pinned under; default /sys/fs/bpf/flowspec
   --redirect-table <PATH> JSON route-target table for redirect actions; see README
   --log-level <LEVEL>    tracing filter or level; default info (RUST_LOG wins)
 ";
@@ -28,6 +29,8 @@ pub(crate) struct Args {
     pub(crate) ifaces: Vec<String>,
     pub(crate) xdp_mode: XdpModeChoice,
     pub(crate) socket: PathBuf,
+    /// The pin root this agent owns; None keeps the packaged default.
+    pub(crate) pin_dir: Option<PathBuf>,
     pub(crate) vrf_table: Option<PathBuf>,
     pub(crate) redirect_table: Option<PathBuf>,
     pub(crate) log_level: String,
@@ -40,6 +43,7 @@ impl Args {
             ifaces: Vec::new(),
             xdp_mode: XdpModeChoice::Generic,
             socket: PathBuf::from(DEFAULT_SOCKET),
+            pin_dir: None,
             vrf_table: None,
             redirect_table: None,
             log_level: "info".to_owned(),
@@ -50,6 +54,9 @@ impl Args {
                 Some("--iface") => ifaces.push(value(&mut raw, "--iface")?),
                 Some("--xdp-mode") => args.xdp_mode = parse_mode(&value(&mut raw, "--xdp-mode")?)?,
                 Some("--socket") => args.socket = PathBuf::from(value(&mut raw, "--socket")?),
+                Some("--pin-dir") => {
+                    args.pin_dir = Some(PathBuf::from(value(&mut raw, "--pin-dir")?))
+                }
                 Some("--vrf-table") => {
                     args.vrf_table = Some(PathBuf::from(value(&mut raw, "--vrf-table")?))
                 }
@@ -127,6 +134,7 @@ mod tests {
         assert_eq!(args.socket, PathBuf::from(DEFAULT_SOCKET));
         assert_eq!(args.vrf_table, None);
         assert_eq!(args.redirect_table, None);
+        assert_eq!(args.pin_dir, None);
         assert_eq!(args.log_level, "info");
     }
 
@@ -181,6 +189,15 @@ mod tests {
         assert_eq!(args.xdp_mode, XdpModeChoice::Native);
         assert_eq!(args.socket, PathBuf::from("/tmp/agent.sock"));
         assert_eq!(args.log_level, "debug");
+    }
+
+    #[test]
+    fn pin_dir_overrides_the_pin_root() {
+        let args = parse(&["--iface", "eth0", "--pin-dir", "/sys/fs/bpf/flowspec-blue"]).unwrap();
+        assert_eq!(
+            args.pin_dir,
+            Some(PathBuf::from("/sys/fs/bpf/flowspec-blue"))
+        );
     }
 
     #[test]
