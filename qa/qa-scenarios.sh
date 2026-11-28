@@ -4981,3 +4981,80 @@ scenario_s68() {
         fail "$name" "$reason"
     fi
 }
+
+scenario_s71() {
+    name="S71 pin-root single owner"
+    # F080-35 (T080-09): the pin paths derive from the VRF name alone, so an
+    # operator who followed the old --socket-only advice started a second
+    # agent that reused the first one's maps and reconciled its live rule
+    # set from two divergent in-memory stores; the kernel catches only the
+    # same-interface attach (-EBUSY), never the shared pins. The agent now
+    # flocks its pin root before the first map load and refuses to start
+    # while another process holds it. The refusal names the holder's pid,
+    # which is the only identity the kernel exposes for an flock (the pid
+    # column of /proc/locks). The lock sits on the pin root directory itself
+    # because bpffs has no create/mknod for plain files and refuses dot
+    # names, so a .lock file cannot exist there; the lock dies with the
+    # process, leaving nothing to clean up after a crash.
+    #
+    # Part 1: a second agent with its own socket but the default pin root is
+    # refused before it loads anything, and the refusal names agent 1's pid.
+    # Part 2: the same invocation with --pin-dir of its own starts, and both
+    # agents run side by side; agent 1 keeps its socket and its policy.
+    "$AGENT" --iface fs-c --xdp-mode generic --socket /tmp/s71-second.sock \
+        >/tmp/s71-refused.log 2>&1 &
+    second_pid=$!
+    wait "$second_pid"
+    refused_rc=$?
+    refused=$(grep -c 'owns the pin root' /tmp/s71-refused.log)
+    holder=$(sed -n 's/.*held by pid \([0-9][0-9]*\).*/\1/p' /tmp/s71-refused.log | tail -1)
+
+    "$AGENT" --iface fs-c --xdp-mode generic --socket /tmp/s71-second.sock \
+        --pin-dir /sys/fs/bpf/flowspec-s71 >/tmp/s71-second.log 2>&1 &
+    second_pid=$!
+    started=no
+    tries=0
+    while [ "$tries" -lt 90 ]; do
+        if [ -S /tmp/s71-second.sock ]; then
+            started=yes
+            break
+        fi
+        if ! kill -0 "$second_pid" 2>/dev/null; then
+            break
+        fi
+        tries=$((tries + 1))
+        sleep 1
+    done
+    # The second agent's control plane answers, and the first agent lost
+    # nothing: its socket still serves and its process still lives.
+    if [ "$started" = yes ]; then
+        "$CTL" --socket /tmp/s71-second.sock dump >/tmp/s71-second-dump.log 2>&1
+        second_serves=$?
+    else
+        second_serves=1
+    fi
+    ctl dump >/tmp/s71-first-dump.log 2>&1
+    first_serves=$?
+    if kill -0 "$AGENT_PID" 2>/dev/null; then first_alive=yes; else first_alive=no; fi
+
+    # Cleanup before the verdict: the batch's next scenarios need agent 1's
+    # pin root untouched and no second agent's pins left on bpffs.
+    kill "$second_pid" 2>/dev/null
+    wait "$second_pid" 2>/dev/null
+    rm -f /tmp/s71-second.sock
+    rm -rf /sys/fs/bpf/flowspec-s71
+
+    reason=""
+    [ "$refused_rc" -ne 0 ] || reason="$reason second-agent-was-not-refused"
+    [ "$refused" -ge 1 ] || reason="$reason refusal-not-named:$(tail -1 /tmp/s71-refused.log)"
+    [ "$holder" = "$AGENT_PID" ] || reason="$reason holder-pid=${holder:-none} (want $AGENT_PID)"
+    [ "$started" = yes ] || reason="$reason second-agent-never-started:$(tail -1 /tmp/s71-second.log)"
+    [ "$second_serves" = 0 ] || reason="$reason second-agent-not-serving:$(tail -1 /tmp/s71-second-dump.log)"
+    [ "$first_serves" = 0 ] || reason="$reason first-agent-not-serving:$(tail -1 /tmp/s71-first-dump.log)"
+    [ "$first_alive" = yes ] || reason="$reason first-agent-died"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
