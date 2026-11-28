@@ -1445,58 +1445,73 @@ impl Reconciler {
                 }
             },
         };
-        match agent.committed_add_rule(converted.rule.clone()).await {
-            Ok(AddOutcome::Installed { rule_id, vrf }) => {
-                let vrf = vrf.unwrap_or_else(|| old_vrf.clone());
-                // The new policy enforces from here; the replacement has only
-                // landed when every old id is gone from the instance, so each
-                // withdrawal is verified against a dump before the log line
-                // claims it (F080-30). An old id that survives is retried on
-                // later polls, with the identity reported as unenforced until
-                // then. Ids the adapter must not delete are left published
-                // instead: they are not the adapter's to remove.
-                let stale: Vec<u32> = old_ids
-                    .iter()
-                    .filter(|old_id| **old_id != rule_id)
-                    .copied()
-                    .collect();
-                let unowned = self.unowned_among(&hex, &old_vrf, &stale);
-                self.record(&hex, &vrf, rule_id, rd, true, unowned.clone());
-                let verifiable: Vec<u32> = stale
-                    .iter()
-                    .copied()
-                    .filter(|old_id| !unowned.contains(old_id))
-                    .collect();
-                let mut leftovers: Vec<u32> = Vec::new();
-                for old_id in &verifiable {
-                    match agent.del_rule_in(&old_vrf, *old_id, rd, true).await {
-                        Ok(()) => {}
-                        Err(err) => {
-                            tracing::warn!(
-                                nlri_hex = %hex,
-                                vrf = %old_vrf,
-                                rule_id = *old_id,
-                                %err,
-                                "withdrawing the replaced vpn flowspec rule failed; the next poll retries"
-                            );
-                            leftovers.push(*old_id);
-                        }
-                    }
-                }
-                for old_id in &unowned {
-                    tracing::info!(
+        // The withdrawal is staged BEFORE the new policy: the store refuses
+        // an add whose match a published rule already holds with a different
+        // action list (F080-02), so a replacement add that lands while the old
+        // rule is still published is refused every poll and never recovers
+        // (the F080-30 collapse). The staged removals and the add share the
+        // instance's staging set, so the add's one commit publishes them
+        // together; if the add is refused, the removals stay staged-only and
+        // the old policy keeps enforcing until a later poll retries. A rule
+        // this adapter did not install is never staged for removal: when it
+        // holds the same traffic with a different action list, the replacement
+        // stays refused and the identity reports unsatisfied - deleting a
+        // foreign rule is the operator's step, not the adapter's.
+        let unowned = self.unowned_among(&hex, &old_vrf, old_ids);
+        let verifiable: Vec<u32> = old_ids
+            .iter()
+            .copied()
+            .filter(|old_id| !unowned.contains(old_id))
+            .collect();
+        let mut staged_removals: Vec<u32> = Vec::new();
+        let mut unstageable: Vec<u32> = Vec::new();
+        for old_id in &verifiable {
+            match agent.del_rule_in(&old_vrf, *old_id, rd, false).await {
+                Ok(()) => staged_removals.push(*old_id),
+                Err(err) => {
+                    tracing::warn!(
                         nlri_hex = %hex,
                         vrf = %old_vrf,
                         rule_id = *old_id,
-                        "leaving a rule this adapter did not install published next to its vpn replacement"
+                        %err,
+                        "staging the replaced vpn rule's withdrawal failed; the old rule keeps enforcing beside whatever the replacement publishes"
                     );
+                    unstageable.push(*old_id);
                 }
+            }
+        }
+        for old_id in &unowned {
+            tracing::info!(
+                nlri_hex = %hex,
+                vrf = %old_vrf,
+                rule_id = *old_id,
+                "leaving a rule this adapter did not install published next to its vpn replacement"
+            );
+        }
+        match agent.committed_add_rule(converted.rule.clone()).await {
+            Ok(AddOutcome::Installed { rule_id, vrf }) => {
+                let vrf = vrf.unwrap_or_else(|| old_vrf.clone());
+                // The replacement has only landed when every staged removal is
+                // gone from the instance, so each one is verified against a
+                // dump before the log line claims it (F080-30). An id that
+                // survives is retried on later polls, with the identity
+                // reported as unenforced until then. An id the add reused
+                // (the withdrawal freed its slot) names the new rule, not a
+                // leftover. Ids the adapter must not delete are left published
+                // instead: they are not the adapter's to remove.
+                self.record(&hex, &vrf, rule_id, rd, true, unowned.clone());
+                let survivors: Vec<u32> = staged_removals
+                    .iter()
+                    .copied()
+                    .filter(|old_id| *old_id != rule_id)
+                    .collect();
+                // An id whose staged withdrawal was refused still enforces the
+                // old policy whatever the dump says (F080-30).
+                let mut leftovers: Vec<u32> = unstageable.clone();
                 match agent.dump_vrf(&old_vrf).await {
                     Ok(rows) => {
-                        for old_id in &verifiable {
-                            if rows.iter().any(|row| row.rule_id == *old_id)
-                                && !leftovers.contains(old_id)
-                            {
+                        for old_id in &survivors {
+                            if rows.iter().any(|row| row.rule_id == *old_id) {
                                 tracing::warn!(
                                     nlri_hex = %hex,
                                     vrf = %old_vrf,
@@ -1514,10 +1529,12 @@ impl Reconciler {
                             %err,
                             "the replacement's withdrawals could not be verified against a dump; the next poll retries"
                         );
-                        // nothing is confirmed gone, so every old id is
-                        // retried; a del of an already-gone rule is a
+                        // nothing is confirmed gone, so every staged removal
+                        // is retried alongside the ids whose staging was
+                        // refused; a del of an already-gone rule is a
                         // withdrawal all the same
-                        leftovers = verifiable;
+                        leftovers = survivors;
+                        leftovers.extend_from_slice(&unstageable);
                     }
                 }
                 if leftovers.is_empty() {

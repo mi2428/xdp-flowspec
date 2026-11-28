@@ -741,6 +741,19 @@ fn del_vpn_rule(rule_id: u32, vrf: &str, rd: &str) -> Request {
     }
 }
 
+/// The staged removal a VPN replacement sends: it shares the replacement's
+/// commit, so the store's same-match refusal (F080-02) never sees the old rule
+/// published next to the new policy it is being replaced by (F080-30).
+fn staged_del_vpn_rule(rule_id: u32, vrf: &str, rd: &str) -> Request {
+    Request::DelRule {
+        rule_id,
+        vrf: Some(vrf.to_owned()),
+        rd: Some(rd.to_owned()),
+        force: false,
+        commit: false,
+    }
+}
+
 fn commit() -> Request {
     Request::Commit {
         vrf: Some(DEFAULT_VRF.to_owned()),
@@ -1607,10 +1620,10 @@ async fn a_changed_vpn_action_set_replaces_the_rule_in_its_instance() {
     assert_eq!(
         agent.requests().await,
         vec![
+            staged_del_vpn_rule(1, "blue", "as2:65000:1"),
             committed_add_rule(vpn_rule_of(&replacement)),
-            del_vpn_rule(1, "blue", "as2:65000:1"),
         ],
-        "the new rule commits before the old one is withdrawn, and both are scoped to blue"
+        "the withdrawal is staged before the new policy so the store's same-match refusal never fires, and the add's one commit publishes both together"
     );
     let published = agent.published_in("blue").await;
     assert_eq!(
@@ -1860,10 +1873,10 @@ async fn a_failed_dump_withdraws_nothing() {
 }
 
 // F080-30: a replacement has only landed when the old id is really gone. The
-// new rule commits first, so a refusal of the old rule's withdrawal (or a
-// dump that still lists it) means both policies enforce — the replacement
-// must report that unenforced state and retry on later polls instead of
-// logging the replacement as landed.
+// withdrawal is staged with the replacement's commit, so a refusal of the
+// staged withdrawal (or a dump that still lists the old id) means both
+// policies enforce - the replacement must report that unenforced state and
+// retry on later polls instead of logging the replacement as landed.
 #[tokio::test]
 async fn a_vpn_replacement_is_landed_only_when_the_old_id_is_verified_gone() {
     let agent = vpn_agent(0);
@@ -1888,10 +1901,10 @@ async fn a_vpn_replacement_is_landed_only_when_the_old_id_is_verified_gone() {
     assert_eq!(
         agent.requests().await,
         vec![
+            staged_del_vpn_rule(1, "blue", "as2:65000:1"),
             committed_add_rule(replacement_rule.clone()),
-            del_vpn_rule(1, "blue", "as2:65000:1"),
         ],
-        "the new rule commits and the old withdrawal is attempted, scoped to blue"
+        "the withdrawal is staged before the new policy and the refused staging leaves the old rule policing"
     );
     assert_eq!(
         agent.published_in("blue").await.len(),
