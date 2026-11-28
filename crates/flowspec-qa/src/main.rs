@@ -196,10 +196,10 @@ fn frag_send(args: &FragSendArgs) -> Result<()> {
         // never the ports, so a fragment that outlives its scenario (one half
         // of a pair dropped by a rule, the other half queued in the guest)
         // completes a later scenario's datagram and the receiver counts a
-        // delivery the data plane dropped. Mixing the destination port into
-        // the base keeps every scenario's (and S19's second leg's) fragments
-        // in their own reassembly namespace.
-        let identification_base = FRAG_ID_BASE.wrapping_add(args.port);
+        // delivery the data plane dropped. The destination port strides the
+        // base by 16 slots, so two invocations' identification ranges stay
+        // disjoint for fragment counts up to 16 within one 4096-port block.
+        let identification_base = FRAG_ID_BASE.wrapping_add(args.port << 4);
         let (first, second) = build_ipv4_udp_fragments(
             src,
             dst,
@@ -235,10 +235,11 @@ fn frag6_send(
     let mut sent = 0u64;
     paced(args.count, interval, |index| {
         // The same per-invocation identification rule as the IPv4 sender: the
-        // reassembly key ignores the ports, so the base mixes the destination
-        // port in and no two invocations share a fragment namespace.
+        // reassembly key ignores the ports, so the base strides the
+        // destination port by 16 slots and no two invocations share an
+        // identification (the 32-bit v6 field makes the disjointness total).
         let identification = FRAG6_ID_BASE
-            .wrapping_add(u32::from(args.port))
+            .wrapping_add(u32::from(args.port) << 4)
             .wrapping_add(index as u32);
         match args.mode {
             FragMode::Pair => {
