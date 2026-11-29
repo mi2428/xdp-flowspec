@@ -935,6 +935,52 @@ async fn a_refused_replacement_restores_the_rule_it_had_staged_for_removal() {
     assert_eq!(published[0].actions, rule_of(&route(1_000.0)).actions);
 }
 
+// given: a VPN discard rule installed in blue, and the snapshot replacing it
+//        with a sub-1 rate the agent refuses
+// when: the adapter replaces the rule (the withdrawal staged first, the add
+//       refused)
+// then: the refused add stages the old rule's policy back, so the desired
+//       table keeps the discard and no later commit of this instance drops a
+//       rule the snapshot still advertises; the refusal is named
+#[tokio::test]
+async fn a_refused_vpn_replacement_restores_the_rule_it_had_staged_for_removal() {
+    let agent = vpn_agent(0);
+    let route = vpn_route(1, "192.168.100.0");
+    let mut reconciler = Reconciler::new(None);
+    poll_vpn(&mut reconciler, &agent, std::slice::from_ref(&route)).await;
+    assert_eq!(agent.published_in("blue").await.len(), 1);
+    agent.requests().await;
+
+    let replacement = vpn_route_with_rate(1, "192.168.100.0", 0.5);
+    poll_vpn(&mut reconciler, &agent, std::slice::from_ref(&replacement)).await;
+    assert_eq!(
+        agent.requests().await,
+        vec![
+            staged_del_vpn_rule(1, "blue", "as2:65000:1"),
+            committed_add_rule(vpn_rule_of(&replacement)),
+            add_rule(vpn_rule_of(&route)),
+        ],
+        "a refused replacement stages the working rule back, never its removal alone"
+    );
+    let published = agent.published_in("blue").await;
+    assert_eq!(published.len(), 1, "{published:?}");
+    assert_eq!(published[0], vpn_rule_of(&route));
+    let unsatisfied = reconciler.unsatisfied_summary();
+    assert_eq!(unsatisfied.len(), 1, "{unsatisfied:?}");
+    assert!(
+        unsatisfied[0].1.contains("rate-limit"),
+        "the refusal is named, not swallowed: {unsatisfied:?}"
+    );
+
+    // the next poll retries the same refused replacement and keeps the policy
+    // again, so the restore is a steady state rather than a one-poll repair
+    agent.requests().await;
+    poll_vpn(&mut reconciler, &agent, std::slice::from_ref(&replacement)).await;
+    let published = agent.published_in("blue").await;
+    assert_eq!(published.len(), 1, "{published:?}");
+    assert_eq!(published[0], vpn_rule_of(&route));
+}
+
 // given: a rule advertised with one action set and installed by the adapter
 // when: gobgpd advertises different actions for the same NLRI
 // then: the staged set covers the advertised NLRI after every request, so a

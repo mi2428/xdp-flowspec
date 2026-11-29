@@ -189,6 +189,10 @@ struct RuleFacts {
     nlri_hex: Option<String>,
     family: Option<String>,
     actions: Vec<ActionJson>,
+    /// The SAFI selector the dump carried: a restored VPN rule must re-stage
+    /// under SAFI 134 or its add routes to the default instance and the
+    /// mapped instance's staging set keeps the withdrawal.
+    safi: Option<u16>,
 }
 
 /// What one instance publishes: the rules keyed by NLRI, and the policy each
@@ -1461,7 +1465,7 @@ impl Reconciler {
                         .unwrap_or_else(|| nlri_hex.to_owned()),
                 ),
                 family: facts.family.clone(),
-                safi: None,
+                safi: facts.safi,
             };
             match agent.stage_add_rule(rule).await {
                 Ok(AddOutcome::Installed { rule_id, vrf }) => {
@@ -1769,7 +1773,23 @@ impl Reconciler {
                     Ok(AddOutcome::Duplicate(holding)) => {
                         self.mark_duplicate(&hex, holding, view, rd)
                     }
-                    Err(err) => self.mark_unsatisfied(&hex, &format!("{err}")),
+                    Err(err) => {
+                        // The retry's pre-withdrawal removed the old rules
+                        // with a committed del, so they are gone from the data
+                        // plane; staging the old policies back is what keeps
+                        // the next commit from publishing their absence.
+                        let restored = self
+                            .restore_withdrawn(agent, &hex, view, old_ids, rd, &[])
+                            .await;
+                        if !restored {
+                            tracing::error!(
+                                nlri_hex = %hex,
+                                vrf = %old_vrf,
+                                "the table-full retry was refused and the old rules it removed could not be restaged; the next commit of this instance publishes their absence until a restore lands"
+                            );
+                        }
+                        self.mark_unsatisfied(&hex, &format!("{err}"));
+                    }
                 }
             }
             Err(err) => {
@@ -1778,6 +1798,23 @@ impl Reconciler {
                     %err,
                     "replacing a vpn flowspec rule failed"
                 );
+                // The staged removals share the refused add's staging set: a
+                // later commit of this instance would publish them without the
+                // replacement, and the still-advertised rule would stop
+                // enforcing - the SAFI-134 twin of the fail-open 729c9f2
+                // closed for SAFI-133. The restore stages the old policy
+                // back, so the desired table keeps the rule whatever the next
+                // commit publishes.
+                let restored = self
+                    .restore_withdrawn(agent, &hex, view, &staged_removals, rd, &unowned)
+                    .await;
+                if !restored && !staged_removals.is_empty() {
+                    tracing::error!(
+                        nlri_hex = %hex,
+                        vrf = %old_vrf,
+                        "the replacement was refused and its staged withdrawals could not be undone; a commit of this instance before a successful restore would drop a still-advertised rule"
+                    );
+                }
                 self.mark_unsatisfied(&hex, &format!("{err}"));
             }
         }
@@ -1959,6 +1996,7 @@ impl View {
                     nlri_hex: dumped.rule.nlri_hex.clone(),
                     family: dumped.rule.family.clone(),
                     actions: dumped.rule.actions.clone(),
+                    safi: dumped.rule.safi,
                 },
             );
             let Some(hex) = dumped.rule.nlri_hex.clone() else {
