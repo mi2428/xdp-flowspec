@@ -7625,7 +7625,11 @@ scenario_s87() {
     # poll cycle; one more poll interval makes it visible in the data plane.
     sleep 2
 
-    ctl --vrf blue dump >/tmp/s87-blue-2.txt 2>/dev/null
+    # The restore re-stages the old policy (commit=false), so the refused
+    # replacement's poll leaves the published set holding the original rule
+    # and the staged section holding its restored copy: read the published
+    # section alone, the shape S86 reads, and count the working rate there.
+    ctl --vrf blue dump 2>/dev/null | sed -n '1,/^staged:$/p' >/tmp/s87-blue-2.txt
     rows=$(grep -c '"rule_id"' /tmp/s87-blue-2.txt 2>/dev/null || true)
     kept=$(grep -c '"bytes_per_sec": '"$S87_RATE" /tmp/s87-blue-2.txt 2>/dev/null || true)
     refused_rate=$(grep -c '"bytes_per_sec": '"$S87_REFUSED_RATE" /tmp/s87-blue-2.txt 2>/dev/null || true)
