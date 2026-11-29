@@ -103,9 +103,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use flowspec_common::proto::{rd_text, ActionJson, SAFI_FLOW_SPEC_VPN};
+use flowspec_common::proto::{rd_text, ActionJson, RuleJson, SAFI_FLOW_SPEC_VPN};
 use flowspec_common::vrf::DEFAULT_VRF;
-use flowspec_common::wire::{Family, Rd};
+use flowspec_common::wire::{Family, Rd, RD_LEN};
 
 use crate::agent_client::{AddOutcome, AgentClient, RdState};
 use crate::api;
@@ -178,13 +178,23 @@ impl AgentState {
     }
 }
 
+/// What one dump row says about a rule id: the fields a recorded identity is
+/// compared against, plus the NLRI the row publishes. The NLRI is what lets the
+/// recorded-id fallback prove the id still names the same policy after an agent
+/// restart renumbered it (`state_for`).
+struct RuleFacts {
+    nlri_hex: Option<String>,
+    family: Option<String>,
+    actions: Vec<ActionJson>,
+}
+
 /// What one instance publishes: the rules keyed by NLRI, and the policy each
 /// rule id holds. The second map is what lets a recorded identity be
 /// reconciled even when the dump frames its rule with another RD.
 struct View {
     vrf: String,
     states: HashMap<String, AgentState>,
-    by_id: HashMap<u32, (Option<String>, Vec<ActionJson>)>,
+    by_id: HashMap<u32, RuleFacts>,
 }
 
 /// The state a per-RD dump left the reconciler with.
@@ -597,6 +607,14 @@ impl Reconciler {
     /// dump's own row for the NLRI, or — when the dump frames the rule with
     /// another RD — the rule the identity is recorded against, so a changed
     /// action set is still a replacement.
+    ///
+    /// The recorded id is process-local: rule ids are handed out in published
+    /// slot order, so an agent restart makes the id a previous poll bound name
+    /// some other rule. The fallback therefore only counts when the row at
+    /// that id publishes the same policy body. Without the check a stale id was
+    /// read as this identity's rule, the identity was re-recorded against it,
+    /// and the real rule was never adopted, re-framed or withdrawn (it kept
+    /// policing while every poll reported the identity as satisfied).
     fn state_for(&self, hex: &str, view: &View) -> Option<AgentState> {
         if let Some(state) = view.states.get(hex) {
             return Some(AgentState {
@@ -607,12 +625,31 @@ impl Reconciler {
             });
         }
         let recorded = self.installed.get(hex)?;
-        let (family, actions) = view.by_id.get(&recorded.rule_id)?;
+        let facts = view.by_id.get(&recorded.rule_id)?;
+        let published = facts.nlri_hex.as_deref()?;
+        // Two RDs over one instance state one policy, and the dump frames that
+        // rule with the first RD only, so one identity's own row is another's
+        // "same body, different RD". A SAFI-133 identity has no RD frame to
+        // strip: its own row carries its exact NLRI.
+        let corroborated = match recorded.rd {
+            Some(_) => same_policy_body(hex, published),
+            None => published == hex,
+        };
+        if !corroborated {
+            tracing::info!(
+                nlri_hex = %hex,
+                vrf = %view.vrf,
+                recorded_rule_id = recorded.rule_id,
+                published_nlri = %published,
+                "the recorded rule id no longer names this identity's policy (an agent restart renumbers rule ids); treating the identity as unenforced"
+            );
+            return None;
+        }
         Some(AgentState {
             rule_id: recorded.rule_id,
             duplicates: Vec::new(),
-            family: family.clone(),
-            actions: actions.clone(),
+            family: facts.family.clone(),
+            actions: facts.actions.clone(),
         })
     }
 
@@ -1114,11 +1151,15 @@ impl Reconciler {
             Mapped::Unmapped | Mapped::Unknown => (false, DEFAULT_VRF.to_owned()),
         };
         if published {
-            // the holding rule is only this adapter's own when the recorded
-            // binding already names it; otherwise the identity is adopted —
-            // bound for comparison, never withdrawn (F080-09)
+            // the holding rule is this adapter's own when the durable ownership
+            // proof names the identity, or when the recorded binding already
+            // names the holding id: an agent restart renumbers rule ids, so the
+            // id alone cannot say whose rule it is (F080-09). Without the proof
+            // a restarted process adopted its own rehydrated rule for
+            // comparison only, and the withdrawal left it policing.
             let existing = self.installed.get(nlri_hex);
-            let own = existing.is_some_and(|prev| prev.own && prev.rule_id == holding);
+            let own = self.proves(&vrf, nlri_hex)
+                || existing.is_some_and(|prev| prev.own && prev.rule_id == holding);
             let mut unowned = match existing {
                 Some(prev) => prev.unowned_ids.clone(),
                 None => Vec::new(),
@@ -1243,8 +1284,11 @@ impl Reconciler {
                 // a fresh add answers with a new id; an id the dump already
                 // holds is one the agent re-used — an RD bound into a rule
                 // this adapter did not install, unless a recorded binding
-                // already names that rule as this adapter's own
+                // already names that rule as this adapter's own, or the
+                // durable proof says this adapter installed the identity (the
+                // id is then whatever the restarted agent renumbered it to)
                 let view_holds = matches!(view, Mapped::View(v) if v.by_id.contains_key(&rule_id));
+                let proven = self.proves(&vrf, &converted.nlri_hex);
                 let (own, unowned) = if self.owns_rule(&vrf, rule_id) {
                     (true, Vec::new())
                 } else {
@@ -1254,11 +1298,12 @@ impl Reconciler {
                         }
                         Some(prev) => {
                             let mut unowned = prev.unowned_ids.clone();
-                            if view_holds && !unowned.contains(&rule_id) {
+                            if !proven && view_holds && !unowned.contains(&rule_id) {
                                 unowned.push(rule_id);
                             }
-                            (false, unowned)
+                            (proven, unowned)
                         }
+                        None if view_holds && proven => (true, Vec::new()),
                         None if view_holds => (false, vec![rule_id]),
                         None => (true, Vec::new()),
                     }
@@ -1309,7 +1354,9 @@ impl Reconciler {
     }
 
     /// Stage the removal of `old_ids` (all but `keep`), skipping the ids the
-    /// adapter must not delete.
+    /// adapter must not delete. Returns the ids whose withdrawal is now staged:
+    /// a refused replacement has to stage their policy back before the cycle's
+    /// commit publishes the removals.
     async fn withdraw_ids(
         &mut self,
         agent: &AgentClient,
@@ -1318,7 +1365,8 @@ impl Reconciler {
         keep: Option<u32>,
         unowned: &[u32],
         staged: &mut bool,
-    ) {
+    ) -> Vec<u32> {
+        let mut withdrawn: Vec<u32> = Vec::new();
         for old_id in old_ids.iter().filter(|old_id| Some(**old_id) != keep) {
             if unowned.contains(old_id) {
                 tracing::info!(
@@ -1329,7 +1377,10 @@ impl Reconciler {
                 continue;
             }
             match agent.del_rule_in(DEFAULT_VRF, *old_id, None, false).await {
-                Ok(()) => *staged = true,
+                Ok(()) => {
+                    *staged = true;
+                    withdrawn.push(*old_id);
+                }
                 Err(err) => tracing::warn!(
                     nlri_hex = %nlri_hex,
                     vrf = DEFAULT_VRF,
@@ -1339,15 +1390,105 @@ impl Reconciler {
                 ),
             }
         }
+        withdrawn
+    }
+
+    /// Stage the policy a refused replacement had already staged for removal
+    /// back, so the cycle's commit keeps it published.
+    ///
+    /// The withdrawal has to be staged before the new rule (F080-02: the store
+    /// refuses an add whose match the staged old rule still holds with another
+    /// action list), so an add the agent refuses would otherwise leave the
+    /// removal as the cycle's only change: the commit then publishes exactly
+    /// that, and the previously working policy is gone while the traffic it
+    /// policed passes unthrottled. The store has no unstage request, so the
+    /// restore re-adds what the dump says each withdrawn id enforced. The add
+    /// takes a fresh id, and it lands beside the withdrawal in the same
+    /// commit, so the data plane never drops the policy. Returns whether a
+    /// restore landed, which is the caller's staging flag to raise.
+    async fn restore_withdrawn(
+        &mut self,
+        agent: &AgentClient,
+        nlri_hex: &str,
+        view: &Mapped,
+        withdrawn: &[u32],
+        rd: Option<&str>,
+        unowned: &[u32],
+    ) -> bool {
+        let Mapped::View(mapped) = view else {
+            tracing::warn!(
+                nlri_hex,
+                "the instance's rule set could not be read, so the withdrawal a refused replacement staged cannot be undone"
+            );
+            return false;
+        };
+        let mut restored = false;
+        let mut done: HashSet<u32> = HashSet::new();
+        for old_id in withdrawn.iter().filter(|old_id| done.insert(**old_id)) {
+            let Some(facts) = mapped.by_id.get(old_id) else {
+                tracing::warn!(
+                    nlri_hex,
+                    rule_id = %old_id,
+                    "the dump no longer names the rule a refused replacement staged for removal, so its policy cannot be restored"
+                );
+                continue;
+            };
+            // The dump states the rule in the raw-NLRI shape the adapter
+            // installs, so re-staging those fields is the removal's exact
+            // inverse (the agent normalizes both shapes into one entry).
+            let rule = RuleJson {
+                components: Vec::new(),
+                actions: facts.actions.clone(),
+                nlri_hex: Some(
+                    facts
+                        .nlri_hex
+                        .clone()
+                        .unwrap_or_else(|| nlri_hex.to_owned()),
+                ),
+                family: facts.family.clone(),
+                safi: None,
+            };
+            match agent.stage_add_rule(rule).await {
+                Ok(AddOutcome::Installed { rule_id, vrf }) => {
+                    let vrf = vrf.unwrap_or_else(|| DEFAULT_VRF.to_owned());
+                    tracing::info!(
+                        nlri_hex,
+                        vrf = %vrf,
+                        rule_id,
+                        withdrawn_rule_id = %old_id,
+                        actions = ?facts.actions,
+                        "restored the working flowspec rule a refused replacement had staged for removal"
+                    );
+                    restored = true;
+                    self.record(nlri_hex, &vrf, rule_id, rd, true, unowned.to_vec());
+                }
+                // an identical policy already held means the traffic keeps
+                // the same enforcement, so the identity binds to that rule
+                Ok(AddOutcome::Duplicate(holding)) => {
+                    self.mark_duplicate(nlri_hex, holding, view, rd)
+                }
+                Ok(AddOutcome::TableFull) => tracing::error!(
+                    nlri_hex,
+                    rule_id = %old_id,
+                    "the rule table is full; the working flowspec rule a refused replacement staged for removal could not be restored"
+                ),
+                Err(err) => tracing::error!(
+                    nlri_hex,
+                    rule_id = %old_id,
+                    %err,
+                    "restoring the working flowspec rule a refused replacement staged for removal failed"
+                ),
+            }
+        }
+        restored
     }
 
     /// Replace the rule(s) the agent publishes for one NLRI with the
     /// snapshot's rule. A SAFI-133 replacement stages both mutations and lands
-    /// them in the cycle's single commit; the new rule is staged first so a
-    /// commit landing in between still publishes a set that enforces an
-    /// advertised rule. Only a full table needs the opposite order: the
-    /// staging set cannot hold both rules, so the removal goes first and frees
-    /// the slot the replacement needs.
+    /// them in the cycle's single commit. The withdrawal is staged first (the
+    /// store refuses the new policy while the old one still holds the match),
+    /// so an add the agent refuses stages the removed policy back before the
+    /// commit: the cycle then publishes the working rule, never its absence.
     async fn replace(
         &mut self,
         agent: &AgentClient,
@@ -1367,12 +1508,13 @@ impl Reconciler {
         // refused while it is still staged (F080-02). Staging the removal
         // first frees the match (the store does not hold a rule staged for
         // removal), so the replacement stages over it and the cycle's one
-        // commit lands the withdrawal and the new policy together. Only a
-        // full table needs the opposite order: the staging set cannot hold
-        // both rules, so the removal goes first and frees the slot the
-        // replacement needs.
+        // commit lands the withdrawal and the new policy together. The same
+        // order is what makes a refused add cost nothing but a retry: the
+        // ids this staged are restaged from the dump below, so the commit
+        // publishes the working policy again instead of only its removal.
         let unowned = self.unowned_among(&hex, DEFAULT_VRF, old_ids);
-        self.withdraw_ids(agent, &hex, old_ids, None, &unowned, staged)
+        let mut withdrawn = self
+            .withdraw_ids(agent, &hex, old_ids, None, &unowned, staged)
             .await;
         match agent.stage_add_rule(converted.rule.clone()).await {
             Ok(AddOutcome::Installed { rule_id, vrf }) => {
@@ -1384,13 +1526,15 @@ impl Reconciler {
                     nlri_hex = %hex,
                     "the rule table is full; withdrawing the old rule before installing its replacement"
                 );
-                self.withdraw_ids(agent, &hex, old_ids, None, &unowned, staged)
-                    .await;
+                withdrawn.extend(
+                    self.withdraw_ids(agent, &hex, old_ids, None, &unowned, staged)
+                        .await,
+                );
                 self.installed.remove(&hex);
                 match agent.stage_add_rule(converted.rule.clone()).await {
                     Ok(AddOutcome::Installed { rule_id, vrf }) => {
                         let vrf = vrf.unwrap_or_else(|| DEFAULT_VRF.to_owned());
-                        self.adopt(&converted, &vrf, rule_id, rd, unowned, staged);
+                        self.adopt(&converted, &vrf, rule_id, rd, unowned.clone(), staged);
                     }
                     Ok(AddOutcome::TableFull) => {
                         // the slot the removal freed did not take the
@@ -1407,7 +1551,18 @@ impl Reconciler {
                     Ok(AddOutcome::Duplicate(holding)) => {
                         self.mark_duplicate(&hex, holding, view, rd)
                     }
-                    Err(err) => self.mark_unsatisfied(&hex, &format!("{err}")),
+                    Err(err) => {
+                        tracing::warn!(
+                            nlri_hex = %hex,
+                            %err,
+                            "replacing a flowspec rule failed"
+                        );
+                        let restored = self
+                            .restore_withdrawn(agent, &hex, view, &withdrawn, rd, &unowned)
+                            .await;
+                        *staged = *staged || restored;
+                        self.mark_unsatisfied(&hex, &format!("{err}"));
+                    }
                 }
             }
             Ok(AddOutcome::Duplicate(holding)) => self.mark_duplicate(&hex, holding, view, rd),
@@ -1417,6 +1572,10 @@ impl Reconciler {
                     %err,
                     "replacing a flowspec rule failed"
                 );
+                let restored = self
+                    .restore_withdrawn(agent, &hex, view, &withdrawn, rd, &unowned)
+                    .await;
+                *staged = *staged || restored;
                 self.mark_unsatisfied(&hex, &format!("{err}"));
             }
         }
@@ -1641,10 +1800,25 @@ impl Reconciler {
         let rule_id = recorded.rule_id;
         let rd = recorded.rd.clone();
         let commit = rd.is_some();
-        match agent
+        let mut outcome = agent
             .del_rule_in(&vrf, rule_id, rd.as_deref(), commit)
-            .await
-        {
+            .await;
+        if outcome.is_err() && rd.is_some() && self.coverage_lost(agent, &vrf, rule_id).await {
+            // The rule is published without any route distinguisher, which no
+            // retry of the RD-scoped del can change: a restart that could not
+            // rehydrate the coverage (a pin set written before the RD table)
+            // leaves the id as the only handle. Naming the RD forever is how
+            // such a rule kept policing after the route was gone.
+            tracing::warn!(
+                nlri_hex,
+                vrf = %vrf,
+                rule_id,
+                rd = rd.as_deref().unwrap_or("-"),
+                "the published rule carries no route distinguisher coverage; withdrawing it by id so it cannot keep policing"
+            );
+            outcome = agent.del_rule_in(&vrf, rule_id, None, true).await;
+        }
+        match outcome {
             Ok(()) => {
                 self.installed.remove(nlri_hex);
                 self.disprove(&vrf, nlri_hex);
@@ -1663,6 +1837,28 @@ impl Reconciler {
                 Ok(true)
             }
             Err(err) => Err(format!("{err}")),
+        }
+    }
+
+    /// Whether the instance publishes `rule_id` without any route distinguisher
+    /// coverage: the shape a restart rehydrates from a pin set written before the
+    /// RD table existed. Such a rule can never be named by an RD again, so the
+    /// withdrawal falls back to its id.
+    async fn coverage_lost(&self, agent: &AgentClient, vrf: &str, rule_id: u32) -> bool {
+        match agent.dump_vrf(vrf).await {
+            Ok(rows) => rows
+                .iter()
+                .find(|row| row.rule_id == rule_id)
+                .is_some_and(|row| row.rds.is_empty()),
+            Err(err) => {
+                tracing::warn!(
+                    vrf,
+                    rule_id,
+                    %err,
+                    "reading the instance before falling back to an id-scoped withdrawal failed; keeping the RD-scoped one"
+                );
+                false
+            }
         }
     }
 
@@ -1739,20 +1935,16 @@ impl Reconciler {
 
 impl View {
     fn new(vrf: String, rules: Vec<flowspec_common::proto::DumpedRule>) -> Self {
-        eprintln!(
-            "VIEW-DUMP vrf={vrf} rules={} hexes={:?}",
-            rules.len(),
-            rules
-                .iter()
-                .map(|dumped| dumped.rule.nlri_hex.clone())
-                .collect::<Vec<_>>()
-        );
         let mut states: HashMap<String, AgentState> = HashMap::new();
-        let mut by_id: HashMap<u32, (Option<String>, Vec<ActionJson>)> = HashMap::new();
+        let mut by_id: HashMap<u32, RuleFacts> = HashMap::new();
         for dumped in rules {
             by_id.insert(
                 dumped.rule_id,
-                (dumped.rule.family.clone(), dumped.rule.actions.clone()),
+                RuleFacts {
+                    nlri_hex: dumped.rule.nlri_hex.clone(),
+                    family: dumped.rule.family.clone(),
+                    actions: dumped.rule.actions.clone(),
+                },
             );
             let Some(hex) = dumped.rule.nlri_hex.clone() else {
                 continue;
@@ -1782,6 +1974,21 @@ impl View {
         }
         Self { vrf, states, by_id }
     }
+}
+
+/// The NLRI frame's length octet plus its route distinguisher, counted in the
+/// hex text both the adapter and the agent's dump carry (`[len][RD][body]`):
+/// the policy body starts here.
+const VPN_FRAME_PREFIX_HEX: usize = 2 + 2 * RD_LEN;
+
+/// Whether two SAFI-134 NLRI identities publish the same policy body under
+/// different route distinguishers. Two RDs mapped to one instance and stating
+/// one policy are one rule, and the dump frames it with the first RD, so this
+/// is how one identity recognises its own rule in the other's row.
+fn same_policy_body(left: &str, right: &str) -> bool {
+    left.len() == right.len()
+        && left.len() > VPN_FRAME_PREFIX_HEX
+        && left[VPN_FRAME_PREFIX_HEX..] == right[VPN_FRAME_PREFIX_HEX..]
 }
 
 /// Every route distinguisher the snapshot advertises, in the protocol's
