@@ -77,6 +77,21 @@ pub(crate) trait FibBackend: Send {
     /// Program the REDIR entries the published rule set resolves to
     /// (REDIR map key = redirect id, value = egress ifindex).
     fn write_redirects(&mut self, entries: &[(u32, u32)]) -> Result<()>;
+    /// Write the route distinguisher coverage of the rules `write_rules` just
+    /// put into `buffer` into that generation's half of the pinned slot table.
+    ///
+    /// The coverage is userspace-only state (the RD decides nothing on the data
+    /// plane, and an [`FsRuleEntry`] has no room for it), so the pin is the one
+    /// place a restarted process can find out which VPNs a rule it adopts
+    /// polices. It travels with the generation, like the rules: the store calls
+    /// this while `buffer` is still retired, so an interrupted commit leaves the
+    /// ACTIVE half's coverage next to the ACTIVE half's rules.
+    fn write_rule_rds(&mut self, buffer: u32, rds: &[Vec<Rd>]) -> Result<()>;
+    /// The RD coverage of the ACTIVE generation's first `count` slots, in slot
+    /// order: what the last commit wrote, read back before the store adopts the
+    /// pinned image. A slot the pins carry no coverage for reads as empty, which
+    /// is also the shape of a pin set written before the table existed.
+    fn read_rule_rds(&mut self, count: usize) -> Result<Vec<Vec<Rd>>>;
     /// Write the containment tables of `buffer`'s generation: each family's
     /// prefix trie (the keys the trie holds and this plan lacks are removed
     /// first), the bucket rows, and the boundaries row. The store calls this
@@ -272,6 +287,11 @@ pub(crate) enum ReconcileError {
     /// A redirect action whose id the REDIR map does not hold: the data plane
     /// would redirect that traffic nowhere.
     UnresolvedRedirect { slot: usize, redirect_id: u32 },
+    /// The pinned RD table could not be read. Adopting the rules without their
+    /// coverage would hand the store a VPN rule whose dump does not frame it and
+    /// whose RD a `del` cannot name, so the startup refuses instead of serving a
+    /// half-known image.
+    Pin(anyhow::Error),
 }
 
 impl fmt::Display for ReconcileError {
@@ -285,6 +305,7 @@ impl fmt::Display for ReconcileError {
                 formatter,
                 "the published rule in slot {slot} redirects to id {redirect_id}, which the {MAP_REDIR} map does not hold"
             ),
+            Self::Pin(err) => write!(formatter, "the pinned RD coverage cannot be read: {err}"),
         }
     }
 }
@@ -430,13 +451,19 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
     /// with whatever the operator staged, instead of replacing it with a
     /// one-rule set.
     ///
-    /// The maps carry no rule id and no route distinguisher (an
-    /// [`FsRuleEntry`] has neither, and the RD is userspace-only state), so a
-    /// rehydrated rule cannot get its original id back: ids are handed out in
-    /// published slot order — which is also the slot its counters live in —
-    /// and `next_id` continues after them. A SAFI-134 rule is kept, because it
-    /// is enforcing, but its RD is gone, so `dump` shows it unframed and a
-    /// withdraw cannot name it by RD.
+    /// The maps carry no rule id (an [`FsRuleEntry`] has none), so a rehydrated
+    /// rule cannot get its original id back: ids are handed out in published
+    /// slot order — which is also the slot its counters live in — and `next_id`
+    /// continues after them.
+    ///
+    /// A SAFI-134 rule's route distinguisher coverage travels beside the rule.
+    /// It is userspace-only state the entry cannot carry, so the commit writes
+    /// it into the pinned RD table ([`FibBackend::write_rule_rds`]) and the
+    /// adoption reads the ACTIVE generation's half back: a rehydrated VPN rule
+    /// keeps framing its NLRI, keeps its `safi` marker, and a `del --rd` names
+    /// the coverage it has. A pin set written before that table existed reads
+    /// back empty, which leaves the rule enforcing without its RD — the state
+    /// the adapter repairs by re-stating the policy at its next poll.
     ///
     /// A redirect action keeps the ifindex the `REDIR` map holds, which is the
     /// pair the data plane was already redirecting to, rather than re-resolving
@@ -460,10 +487,15 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
         if entries.is_empty() {
             return Ok(0);
         }
+        let pinned_rds = self
+            .backend
+            .read_rule_rds(entries.len())
+            .map_err(ReconcileError::Pin)?;
         let mut adopted: Vec<StagedRule> = Vec::with_capacity(entries.len());
         let mut union: Vec<(u32, u32)> = Vec::new();
         let mut next_id = 1u32;
-        for entry in entries {
+        let mut with_rds = 0usize;
+        for (slot, entry) in entries.iter().enumerate() {
             let mut resolved: Vec<(u32, u32)> = Vec::new();
             for action in &entry.actions[..usize::from(entry.action_count)] {
                 if action.kind != ACTION_REDIRECT
@@ -482,10 +514,14 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
                 resolved.push((action.redirect_id, ifindex));
             }
             union.extend(resolved.iter().copied());
+            let rds = pinned_rds.get(slot).cloned().unwrap_or_default();
+            if !rds.is_empty() {
+                with_rds += 1;
+            }
             adopted.push(StagedRule {
                 id: next_id,
                 entry: *entry,
-                rds: Vec::new(),
+                rds,
                 redirects: resolved,
                 pending_redirects: Vec::new(),
                 staged_by: None,
@@ -507,8 +543,9 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
         self.undo_generation += 1;
         tracing::warn!(
             rules,
+            with_rds,
             redirects = self.active_redirects.len(),
-            "reconciled the pinned rule set: the maps carry no rule ids or route distinguishers, so ids follow the published slot order and a rehydrated SAFI-134 rule keeps enforcing without its RD"
+            "reconciled the pinned rule set: the maps carry no rule ids, so ids follow the published slot order, and the pinned RD table carried the route distinguisher coverage of {with_rds} of the {rules} rule(s)"
         );
         Ok(rules)
     }
@@ -881,6 +918,12 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
             "commit: writing the retired rule buffer"
         );
         self.backend.write_rules(buffer, &entries)?;
+        // The RD coverage belongs to the same generation as the rules just
+        // written: a restart reads the ACTIVE half of both tables, so an
+        // interrupted commit can never pair one set's rules with another's
+        // coverage.
+        let coverage: Vec<Vec<Rd>> = published.iter().map(|rule| rule.rds.clone()).collect();
+        self.backend.write_rule_rds(buffer, &coverage)?;
         // The containment tables belong to the same retired generation, so the
         // first packet that pins `buffer` finds the tries, the bucket rows and
         // the family boundaries that match the slots it walks. The backend

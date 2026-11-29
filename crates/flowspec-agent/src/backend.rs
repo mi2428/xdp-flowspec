@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use aya::maps::lpm_trie::{Key, LpmTrie};
 use aya::maps::{Array, HashMap, MapError, PerCpuArray, PerCpuValues};
 use aya::util::nr_cpus;
@@ -8,6 +8,7 @@ use flowspec_common::fib::{
     MAP_BUCKETSB, MAP_CONTAIN_CFG, MAP_CONTAIN_STATS, MAP_LPM4A, MAP_LPM4B, MAP_LPM6A, MAP_LPM6B,
     MAP_REDIR, MAP_RULES0, MAP_RULES1, MAP_STATS, MAP_TOKENS, MAX_RULES,
 };
+use flowspec_common::wire::{Rd, RD_LEN};
 
 use crate::contain::{stale_keys, warn_containment_limits, ContainPlan, FamilyPlan, PrefixKey};
 use crate::store::{validate_pinned, FibBackend, SlotMove};
@@ -54,6 +55,83 @@ struct MapContainCfg(ContainCfg);
 // SAFETY: as `MapBucket`: a `#[repr(C)]` struct of six `u32`s.
 unsafe impl Pod for MapContainCfg {}
 
+/// The pinned map holding every published rule's route distinguisher coverage,
+/// declared in the eBPF object (`maps.rs`) but read and written only from here.
+///
+/// The name lives on this side as well as on the ELF's: aya resolves a map by
+/// the name its static carries, and the agent must name the map whether it is
+/// adopting a pinned image or writing a commit.
+pub(crate) const MAP_RULE_RDS: &str = "RULE_RDS";
+
+/// The most route distinguishers one rule keeps across a restart. Mirror of the
+/// eBPF-side `MAX_RULE_RDS` (maps.rs): aya refuses a map whose value size is not
+/// the one this struct has, so a build that disagrees with its own ELF fails the
+/// load instead of silently truncating coverage.
+const MAX_RULE_RDS: usize = 8;
+
+/// One published slot's route distinguisher coverage.
+///
+/// Mirror of the eBPF-side `RuleRds` (maps.rs). The RDs travel as their RFC 4364
+/// §4.2 octets: the shared `Rd` is an enum over the three encodings, and the pin
+/// holds the wire form both sides already agree on.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MapRuleRds {
+    /// Number of used entries in `rds`.
+    count: u32,
+    /// The coverage in binding order.
+    rds: [[u8; RD_LEN]; MAX_RULE_RDS],
+}
+
+// SAFETY: `#[repr(C)]` over a `u32` and an array of byte arrays: no pointers,
+// no `Drop`, and every bit pattern is a valid value.
+unsafe impl Pod for MapRuleRds {}
+
+// The value aya checks against the pinned map's value size: a build whose eBPF
+// side disagrees fails the load naming this table.
+const _: () = assert!(core::mem::size_of::<MapRuleRds>() == 4 + RD_LEN * MAX_RULE_RDS);
+
+impl MapRuleRds {
+    /// The value one rule's coverage occupies in the table.
+    fn from_coverage(coverage: &[Rd]) -> Self {
+        let mut value = MapRuleRds {
+            count: 0,
+            rds: [[0u8; RD_LEN]; MAX_RULE_RDS],
+        };
+        for (slot, rd) in coverage.iter().take(MAX_RULE_RDS).enumerate() {
+            // RD::write into an eight-octet buffer cannot be short
+            let _ = rd.write(&mut value.rds[slot]);
+        }
+        value.count = u32::try_from(coverage.len().min(MAX_RULE_RDS)).expect("the RD cap fits u32");
+        if coverage.len() > MAX_RULE_RDS {
+            tracing::warn!(
+                bound = coverage.len(),
+                kept = MAX_RULE_RDS,
+                "a rule enforces more route distinguishers than the pinned table holds; a restart keeps only the first ones"
+            );
+        }
+        value
+    }
+
+    /// The coverage this value holds, or the reason it is not a value this
+    /// agent writes.
+    fn coverage(&self, key: u32) -> Result<Vec<Rd>> {
+        let count = usize::try_from(self.count).unwrap_or(usize::MAX);
+        if count > MAX_RULE_RDS {
+            bail!(
+                "{MAP_RULE_RDS}[{key}] claims {count} route distinguishers but the table holds {MAX_RULE_RDS}"
+            );
+        }
+        let mut coverage = Vec::with_capacity(count);
+        for octets in &self.rds[..count] {
+            coverage.push(Rd::parse(octets).with_context(|| {
+                format!("{MAP_RULE_RDS}[{key}] holds an unreadable route distinguisher")
+            })?);
+        }
+        Ok(coverage)
+    }
+}
+
 pub(crate) struct AyaFib {
     bpf: Ebpf,
 }
@@ -94,6 +172,52 @@ impl FibBackend for AyaFib {
         // the ACTIVE set keeps running with its counters and token buckets.
         // The store resets only the slots whose entry changed, after the flip.
         Ok(())
+    }
+
+    fn write_rule_rds(&mut self, buffer: u32, rds: &[Vec<Rd>]) -> Result<()> {
+        let map = self
+            .bpf
+            .map_mut(MAP_RULE_RDS)
+            .ok_or_else(|| anyhow!("the eBPF object has no {MAP_RULE_RDS} map"))?;
+        let mut table: Array<_, MapRuleRds> = Array::try_from(map)
+            .with_context(|| format!("{MAP_RULE_RDS} does not hold RD coverage values"))?;
+        let base = buffer
+            .checked_mul(rule_slots()?)
+            .context("RD slot index overflow")?;
+        for (slot, coverage) in rds.iter().enumerate() {
+            let slot = u32::try_from(slot).context("rule slot index exceeds u32")?;
+            let key = base.checked_add(slot).context("RD slot index overflow")?;
+            table
+                .set(key, &MapRuleRds::from_coverage(coverage), 0)
+                .with_context(|| format!("writing {MAP_RULE_RDS}[{key}]"))?;
+        }
+        // The slots past the published run keep whatever this buffer held
+        // last: adoption reads exactly the run the rule buffer publishes, so
+        // they are never paired with a rule.
+        Ok(())
+    }
+
+    fn read_rule_rds(&mut self, count: usize) -> Result<Vec<Vec<Rd>>> {
+        let active = active_index(&mut self.bpf)?;
+        let map = self
+            .bpf
+            .map_mut(MAP_RULE_RDS)
+            .ok_or_else(|| anyhow!("the eBPF object has no {MAP_RULE_RDS} map"))?;
+        let table: Array<_, MapRuleRds> = Array::try_from(map)
+            .with_context(|| format!("{MAP_RULE_RDS} does not hold RD coverage values"))?;
+        let base = active
+            .checked_mul(rule_slots()?)
+            .context("RD slot index overflow")?;
+        let mut coverage = Vec::with_capacity(count);
+        for slot in 0..count {
+            let slot = u32::try_from(slot).context("rule slot index exceeds u32")?;
+            let key = base.checked_add(slot).context("RD slot index overflow")?;
+            let value = table
+                .get(&key, 0)
+                .with_context(|| format!("reading {MAP_RULE_RDS}[{key}]"))?;
+            coverage.push(value.coverage(key)?);
+        }
+        Ok(coverage)
     }
 
     fn flip_active(&mut self, buffer: u32) -> Result<()> {
@@ -329,6 +453,12 @@ impl AyaFib {
 
 fn stats_stride() -> Result<u32> {
     u32::try_from(StatsKind::COUNT).context("stats kind count exceeds u32")
+}
+
+/// One rule buffer's slot count, the stride between the two generations in the
+/// RD table (`buffer * slots + slot`).
+fn rule_slots() -> Result<u32> {
+    u32::try_from(MAX_RULES).context("rule slot count exceeds u32")
 }
 
 /// The rule set a previous process published into the pinned maps, read back at

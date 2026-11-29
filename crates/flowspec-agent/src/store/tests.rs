@@ -400,13 +400,14 @@ async fn a_queued_redirect_removal_runs_before_the_new_entries_are_written() {
     store.commit().await.unwrap();
 
     let calls = &store.backend.calls;
-    let tail = &calls[calls.len() - 7..];
+    let tail = &calls[calls.len() - 8..];
     assert_eq!(
         tail,
         [
             "remove_redirects",
             "write_redirects",
             "write_rules",
+            "write_rule_rds",
             "write_containment",
             "migrate_rule_state",
             "flip_active",
@@ -1338,14 +1339,68 @@ async fn dropping_an_rd_the_rule_does_not_cover_is_rd_not_bound() {
     assert_eq!(err.code(), "rd_not_bound", "{err}");
     assert_eq!(store.drop_rd(99, rd(1)).unwrap_err().code(), "unknown_rule");
 
-    // a rehydrated rule covers no RD at all, and the answer names the missing
-    // coverage instead of claiming the whole rule is unknown (a fresh store:
-    // adopt_pinned insists on an empty staging set)
+    // a rehydrated rule whose pin carried no RD table covers no RD at all, and
+    // the answer names the missing coverage instead of claiming the whole rule
+    // is unknown (a fresh store: adopt_pinned insists on an empty staging set)
     let mut rehydrated = RuleStore::new(FakeFib::default(), ManualClock::new());
     let entries = published_entries(&[vpn_rule(1)]);
     rehydrated.adopt_pinned(&entries, &[]).unwrap();
     let err = rehydrated.drop_rd(1, rd(1)).unwrap_err();
     assert_eq!(err.code(), "rd_not_bound", "{err}");
+}
+
+// The RD coverage is userspace-only state the rule entry cannot carry, so a
+// commit writes it into the pinned slot table and the adoption reads that half
+// back. This is what keeps a rehydrated SAFI-134 rule framed, marked SAFI 134,
+// and deletable by RD after an agent-only restart: without it the rule keeps
+// policing under a coverage no dump row and no del can name.
+#[tokio::test]
+async fn a_committed_rd_coverage_survives_the_pinned_restart() {
+    let mut first = store();
+    first
+        .stage(prepare_rule(&vpn_rule(1)).unwrap(), None)
+        .unwrap();
+    first
+        .stage(prepare_rule(&vpn_rule(2)).unwrap(), None)
+        .unwrap();
+    assert_eq!(first.commit().await.unwrap().published, 1);
+    let buffer = usize::try_from(first.backend.active).expect("a buffer index");
+    assert_eq!(
+        first.backend.rule_rds[buffer],
+        vec![vec![rd(1), rd(2)]],
+        "the commit pinned the published rule's coverage beside its slot"
+    );
+
+    // the restart: the same maps, a store that has adopted nothing
+    let pinned_entries = first.backend.buffers[buffer].clone();
+    let mut restarted = RuleStore::new(first.backend, ManualClock::new());
+    assert_eq!(restarted.adopt_pinned(&pinned_entries, &[]).unwrap(), 1);
+
+    assert_eq!(
+        restarted.rule_rds(1),
+        Some(vec![rd(1), rd(2)]),
+        "the rehydrated rule keeps the coverage the commit pinned"
+    );
+    let (rules, _) = restarted.dump();
+    assert_eq!(rules[0].rds, vec!["as2:65000:1", "as2:65000:2"]);
+    assert_eq!(
+        rules[0].rule.safi,
+        Some(flowspec_common::proto::SAFI_FLOW_SPEC_VPN),
+        "the row still names SAFI 134, so the startup sweep can attribute it"
+    );
+    assert_eq!(
+        rules[0].rule.nlri_hex.as_deref(),
+        Some("100000fde8000000010118c00002038106"),
+        "the row is framed with the first RD again, the identity the adapter matches"
+    );
+
+    // a del --rd names the coverage the rule actually carries, so the
+    // withdrawal takes one VPN down without touching the other
+    restarted.drop_rd(1, rd(2)).unwrap();
+    assert_eq!(restarted.commit().await.unwrap().published, 1);
+    restarted.drop_rd(1, rd(1)).unwrap();
+    assert_eq!(restarted.commit().await.unwrap().published, 0);
+    assert!(restarted.dump().0.is_empty());
 }
 
 // The restart era of a VPN rule (F080-29): the pinned maps carry no RD, so

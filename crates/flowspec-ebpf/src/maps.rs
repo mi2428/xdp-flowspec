@@ -6,6 +6,7 @@ use flowspec_common::fib::{
     FsRuleEntry, StatsKind, CONTAIN_STATS_ROWS, MAX_CONTAIN_CANDIDATES, MAX_CONTAIN_DEPTH,
     MAX_RULES, TIER_COUNT,
 };
+use flowspec_common::wire::RD_LEN;
 
 // The two containment value layouts are the shared contract's, so the control
 // plane that populates them reads and writes exactly these bytes.
@@ -30,6 +31,36 @@ pub static RULES0: Array<FsRuleEntry> = Array::with_max_entries(RULE_SLOTS, 0);
 
 #[map]
 pub static RULES1: Array<FsRuleEntry> = Array::with_max_entries(RULE_SLOTS, 0);
+
+// The route distinguishers each published rule enforces, one value per slot per
+// rule buffer: `buffer * RULE_SLOTS + slot` belongs to the rule at that slot of
+// that generation, so the table follows the same generation discipline as the
+// rule buffers it describes. The entry has no room for this (an FsRuleEntry
+// carries only what the walk matches, and the RD decides nothing on the data
+// plane), and it is userspace-only state no program reads, so this is the one
+// place a restarted agent can find out which VPNs a pinned rule polices.
+//
+// Changing this value's shape or count changes a pinned map: bump the layout
+// stamp's version beside the other pins with it, or a restart fails to reopen
+// the map instead of parking the set.
+
+/// The most route distinguishers one published rule keeps across a restart.
+/// The entries past the count travel zeroed, so a rule that binds more than this
+/// is truncated at the pin (a restart then loses the excess, which is the state
+/// a pin set from before this table had for every RD).
+pub const MAX_RULE_RDS: usize = 8;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RuleRds {
+    /// Number of used entries in `rds`; 0 for a SAFI-133 rule.
+    pub count: u32,
+    /// The coverage in binding order: the first frames the dumped NLRI.
+    pub rds: [[u8; RD_LEN]; MAX_RULE_RDS],
+}
+
+#[map]
+pub static RULE_RDS: Array<RuleRds> = Array::with_max_entries(2 * RULE_SLOTS, 0);
 
 #[map]
 pub static ACTIVE: Array<u32> = Array::with_max_entries(1, 0);

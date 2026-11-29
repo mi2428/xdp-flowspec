@@ -53,6 +53,14 @@ pub(crate) const DEFAULT_PIN_DIR: &str = "/sys/fs/bpf/flowspec";
 /// tries, bucket tables, boundaries and counters do: a restart republishes a
 /// generation whose previous content it never saw, and both the trie clean-up
 /// and the counter continuity depend on the maps holding that content.
+///
+/// RULE_RDS is the userspace-only slot table that carries each published rule's
+/// route distinguisher coverage (`backend::MAP_RULE_RDS`). It is pinned for the
+/// same reason the rules are: without it a restarted agent adopts a VPN rule it
+/// can no longer frame, name by RD, or sweep. It joined the plan after the
+/// layout stamp existed and is additive — a pin set that predates it is reused,
+/// the map is created empty beside the rules, and the adoption reports the rules
+/// without coverage instead of refusing to start.
 pub(crate) const PINNED_MAPS: &[&str] = &[
     MAP_RULES0,
     MAP_RULES1,
@@ -68,6 +76,7 @@ pub(crate) const PINNED_MAPS: &[&str] = &[
     MAP_BUCKETSB,
     MAP_CONTAIN_CFG,
     MAP_CONTAIN_STATS,
+    crate::backend::MAP_RULE_RDS,
 ];
 
 /// The (map, absolute pin path) pairs handed to `EbpfLoader::map_pin_path`.
@@ -607,6 +616,13 @@ mod tests {
         assert!(named.contains(MAP_RULES0) && named.contains(MAP_RULES1));
         assert!(
             named.contains(MAP_STATS) && named.contains(MAP_TOKENS) && named.contains(MAP_REDIR)
+        );
+        // The RD table left out of the plan is created empty on restart while
+        // the rules it describes stay pinned: a rehydrated VPN rule would lose
+        // its framing, its safi marker and the RD a del names.
+        assert!(
+            named.contains(crate::backend::MAP_RULE_RDS),
+            "the RD coverage table must be pinned with the rules it describes"
         );
         // A containment map left out of the plan is emptied on restart while
         // ACTIVE still names a generation whose trie is gone: the rule table
