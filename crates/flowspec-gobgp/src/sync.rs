@@ -605,9 +605,51 @@ impl Reconciler {
         // the installed entries, so the next poll's stale loop re-delivers
         // instead of forgetting the withdrawal.
         if !staged {
-            for (vrf, hex) in std::mem::take(&mut self.pending_withdraw) {
-                self.installed.remove(&hex);
-                self.disprove(&vrf, &hex);
+            // The cycle's commit answered Ok, but an Ok from an agent that
+            // restarted inside the del-to-commit window publishes the adopted
+            // pins instead of the staged removals: the withdrawal the pending
+            // list describes may be back in the data plane. The discharge
+            // therefore trusts the data plane, not the commit's answer - the
+            // same verify-after-acceptance idiom retry_stale_removals runs.
+            // One dump per withdrawing poll; a read failure holds every entry
+            // (the records and the proofs stay, and the next poll's stale loop
+            // re-delivers - the same principle the corroboration's hold
+            // follows).
+            let pending = std::mem::take(&mut self.pending_withdraw);
+            if !pending.is_empty() {
+                match agent.dump_vrf(DEFAULT_VRF).await {
+                    Ok(rows) => {
+                        for (vrf, hex) in pending {
+                            if rows
+                                .iter()
+                                .any(|row| row.rule.nlri_hex.as_deref() == Some(hex.as_str()))
+                            {
+                                // the rule the commit was meant to withdraw is
+                                // still enforced: keep the identity and its
+                                // proof so the next poll's stale loop
+                                // re-delivers the withdrawal
+                                tracing::warn!(
+                                    nlri_hex = %hex,
+                                    "the withdrawn flowspec rule is still enforced after the cycle commit; holding the identity for the next poll"
+                                );
+                                continue;
+                            }
+                            self.installed.remove(&hex);
+                            self.disprove(&vrf, &hex);
+                            tracing::info!(
+                                nlri_hex = %hex,
+                                "flowspec rule withdrawal landed after the cycle commit"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            count = pending.len(),
+                            %err,
+                            "reading the instance to verify the landed withdrawals failed; holding the identities for the next poll"
+                        );
+                    }
+                }
             }
         }
         self.pending_withdraw.clear();

@@ -124,6 +124,10 @@ struct FakeAgent {
     fail_dels: Arc<AtomicUsize>,
     /// While set, every dump is refused (an agent that cannot answer a read).
     fail_dumps: Arc<AtomicBool>,
+    /// One-shot: after the next staged (commit=false) del is answered, restore
+    /// `staged = active` — the adopt_pinned shape an agent restart produces
+    /// between the del's acceptance and the adapter's cycle commit.
+    readopt_on_del: Arc<AtomicBool>,
     /// The `default` instance's staged set after every non-dump request: a
     /// commit by another client publishes exactly that set, which is what the
     /// ordering assertions read.
@@ -165,6 +169,7 @@ impl FakeAgent {
         let fail_commits = Arc::new(AtomicUsize::new(0));
         let fail_dels = Arc::new(AtomicUsize::new(0));
         let fail_dumps = Arc::new(AtomicBool::new(false));
+        let readopt_on_del = Arc::new(AtomicBool::new(false));
         let staged_log: Arc<Mutex<Vec<Vec<RuleJson>>>> = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&requests);
         let shared_instances = Arc::clone(&instances);
@@ -172,6 +177,7 @@ impl FakeAgent {
         let shared_fail_commits = Arc::clone(&fail_commits);
         let shared_fail_dels = Arc::clone(&fail_dels);
         let shared_fail_dumps = Arc::clone(&fail_dumps);
+        let shared_readopt = Arc::clone(&readopt_on_del);
         let shared_staged_log = Arc::clone(&staged_log);
         let server = tokio::spawn(async move {
             let mut adds = 0usize;
@@ -243,6 +249,20 @@ impl FakeAgent {
                     }
                     _ => Response::err("bad_request", "unexpected request"),
                 };
+                // The one-shot adoption knob: model an agent restart that
+                // completes after a staged del was answered but before the
+                // adapter's cycle commit reaches the store - adopt_pinned
+                // restores the published rules into the staging set,
+                // discarding the staged removals.
+                if let Request::DelRule { commit: false, .. } = &request {
+                    if shared_readopt.swap(false, Ordering::SeqCst) {
+                        let mut instances = shared_instances.lock().await;
+                        if let Some(instance) = instances.get_mut(DEFAULT_VRF) {
+                            instance.staged = instance.active.clone();
+                            instance.staged_rds = instance.active_rds.clone();
+                        }
+                    }
+                }
                 if !matches!(request, Request::Dump { .. }) {
                     let snapshot = shared_instances
                         .lock()
@@ -270,6 +290,7 @@ impl FakeAgent {
             fail_commits,
             fail_dels,
             fail_dumps,
+            readopt_on_del,
             staged_log,
             server,
         }
@@ -384,6 +405,10 @@ impl FakeAgent {
 
     fn fail_next_del(&self) {
         self.fail_dels.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn readopt_after_next_staged_del(&self) {
+        self.readopt_on_del.store(true, Ordering::SeqCst);
     }
 
     async fn break_dumps(&self) {
@@ -2543,6 +2568,57 @@ async fn a_failed_corroboration_dump_holds_the_withdrawal_until_the_dump_heals()
         "the healed dump re-points the withdrawal at the id the dump publishes"
     );
     assert!(agent.published().await.is_empty());
+}
+
+// given: a staged SAFI-133 withdrawal whose agent restarts after the del was
+//        answered but before the cycle commit reaches the store - adoption
+//        restores the rule into the staging set, so the commit publishes the
+//        rule back and answers Ok
+// when: the poll's discharge runs
+// then: the discharge trusts the data plane, not the commit's answer - the
+//       identity and its proof survive (the rule is still enforced), and the
+//       next poll's stale loop re-delivers the withdrawal instead of
+//       stranding a policed route with no handle
+#[tokio::test]
+async fn the_discharge_holds_an_identity_the_restarted_agent_published_back() {
+    let agent = FakeAgent::start(0);
+    let client = agent.client();
+    let mut reconciler = Reconciler::new(None);
+    let state = reconciler.state_dir().to_path_buf();
+    reconciler
+        .apply(&client, &[route(1_000.0)], Family::Ipv4)
+        .await;
+    assert_eq!(agent.published().await.len(), 1);
+    agent.requests().await;
+
+    // the agent restart inside the del-to-commit span: adoption puts the rule
+    // back into the staging set, so the cycle's commit republishes it
+    agent.readopt_after_next_staged_del();
+    reconciler.apply(&client, &[], Family::Ipv4).await;
+    assert_eq!(
+        agent.published().await.len(),
+        1,
+        "the restarted agent's commit republished the rule"
+    );
+    let hex = rule_of(&route(1_000.0))
+        .nlri_hex
+        .expect("the fixture frames its NLRI");
+    let file = std::fs::read_to_string(state.join("installed-ipv4.json"))
+        .expect("the ownership state file exists");
+    assert!(
+        file.contains(&hex),
+        "the discharge holds the identity the data plane still enforces: {file}"
+    );
+
+    // the next poll's stale loop re-delivers the withdrawal and it lands
+    reconciler.apply(&client, &[], Family::Ipv4).await;
+    assert!(agent.published().await.is_empty());
+    let file = std::fs::read_to_string(state.join("installed-ipv4.json"))
+        .expect("the ownership state file exists");
+    assert!(
+        !file.contains(&hex),
+        "the proof went with the completed withdrawal: {file}"
+    );
 }
 
 /// The recorded-id fallback of [`Reconciler::state_for`] is what lets one
