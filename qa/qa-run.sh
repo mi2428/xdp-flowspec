@@ -426,5 +426,6 @@ run_scenario scenario_s83
 run_scenario scenario_s84
 run_scenario scenario_s85
 run_scenario scenario_s86
+run_scenario scenario_s87
 
 finish

@@ -7546,3 +7546,132 @@ scenario_s86() {
         fail "$name" "$reason"
     fi
 }
+
+# --- S87: a VPN replacement the agent refuses must not take the working rule
+# with it - the SAFI-134 twin of S86. The adapter stages the old rule's
+# withdrawal in the mapped instance before it commits the replacement (the
+# store refuses a new add whose match a published rule still holds with a
+# different action list), so a refused add used to leave that removal in the
+# instance's staging set: the next commit of the instance published it, and the
+# still-advertised rule stopped enforcing. The restore stages the old policy
+# back, and the proof is the data plane plus the dump: after the poll cycle the
+# blue flow is still policed at the original rate and the dump still holds the
+# rule, and the replacement is never logged as landed. ---
+
+# The VPN FlowSpec NLRI S87 rides: S39's frame, [len=0x11 = 17]
+# [RD as2:65000:1, the blue mapping][type 01][plen 0x20][192.168.100.2]
+# [type 03][op 0x81][17 = IP protocol UDP] - any UDP datagram to
+# 192.168.100.2 matches, which is what the rate polices.
+S87_VPN_NLRI=$S39_VPN_NLRI
+S87_RATE=2000.0
+S87_REFUSED_RATE=0.5
+
+scenario_s87() {
+    name="S87 vpn-refused-replacement-restore"
+    start_gobgpd_vpn
+    if ! kill -0 "$gobgpd_pid" 2>/dev/null; then
+        fail "$name" "the gobgpd l3vpn-ipv4-flowspec table never answered: $(tail -1 /tmp/s39-gobgpd.log 2>/dev/null)"
+        return
+    fi
+    ctl --vrf blue flush >/dev/null 2>&1
+    ctl --vrf blue commit >/dev/null 2>&1
+
+    "$ADAPTER" --gobgp 127.0.0.1:50051 --agent "$SOCK" --family vpn-v4 --poll-secs 1 \
+        >/tmp/s87-adapter.log 2>&1 &
+    adapter_pid=$!
+
+    "$INJECT" --gobgp 127.0.0.1:50051 --family vpn-v4 add --nlri "$S87_VPN_NLRI" \
+        --action '[{"kind":"rate-limit","bytes_per_sec":'"$S87_RATE"'}]' \
+        >/tmp/s87-inject.log 2>&1
+    injected=$?
+    installed=no
+    tries=0
+    while [ "$tries" -lt 15 ]; do
+        ctl --vrf blue dump >/tmp/s87-blue-1.txt 2>/dev/null
+        if grep -q '"bytes_per_sec": '"$S87_RATE" /tmp/s87-blue-1.txt 2>/dev/null; then
+            installed=yes
+            break
+        fi
+        kill -0 "$adapter_pid" 2>/dev/null || break
+        tries=$((tries + 1))
+        sleep 1
+    done
+
+    # Positive control: the installed rate really polices the blue flow, so a
+    # leaked flow afterwards is a change and not a rule that never worked.
+    recv_in_fsb2 --bind "$B_IP" --port 7630 --timeout 4 >/tmp/s87-before-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow_blue --port 7630 --count 200 --size 1000 --pps 100 >/tmp/s87-before-send.log 2>&1
+    wait "$recv_pid"
+    received_before=$(sed -n 's/^RECV count=\([0-9][0-9]*\) .*/\1/p' /tmp/s87-before-recv.log)
+
+    "$INJECT" --gobgp 127.0.0.1:50051 --family vpn-v4 add --nlri "$S87_VPN_NLRI" \
+        --action '[{"kind":"rate-limit","bytes_per_sec":'"$S87_REFUSED_RATE"'}]' \
+        >/tmp/s87-replace.log 2>&1
+    replaced_inject=$?
+    refused=0
+    restored=0
+    tries=0
+    while [ "$tries" -lt 20 ]; do
+        refused=$(log_count 'replacing a vpn flowspec rule failed' /tmp/s87-adapter.log)
+        restored=$(log_count 'restored the working flowspec rule a refused replacement had staged for removal' /tmp/s87-adapter.log)
+        [ "${refused:-0}" -ge 1 ] && [ "${restored:-0}" -ge 1 ] && break
+        kill -0 "$adapter_pid" 2>/dev/null || break
+        tries=$((tries + 1))
+        sleep 1
+    done
+    # The commit that lands the (undone) withdrawal runs at the end of the
+    # poll cycle; one more poll interval makes it visible in the data plane.
+    sleep 2
+
+    ctl --vrf blue dump >/tmp/s87-blue-2.txt 2>/dev/null
+    rows=$(grep -c '"rule_id"' /tmp/s87-blue-2.txt 2>/dev/null || true)
+    kept=$(grep -c '"bytes_per_sec": '"$S87_RATE" /tmp/s87-blue-2.txt 2>/dev/null || true)
+    refused_rate=$(grep -c '"bytes_per_sec": '"$S87_REFUSED_RATE" /tmp/s87-blue-2.txt 2>/dev/null || true)
+    landed=$(log_count 'vpn flowspec rule replaced' /tmp/s87-adapter.log)
+    unsatisfied=$(log_count 'a FlowSpec rule is NOT enforced' /tmp/s87-adapter.log)
+
+    recv_in_fsb2 --bind "$B_IP" --port 7631 --timeout 4 >/tmp/s87-after-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow_blue --port 7631 --count 200 --size 1000 --pps 100 >/tmp/s87-after-send.log 2>&1
+    wait "$recv_pid"
+    received_after=$(sed -n 's/^RECV count=\([0-9][0-9]*\) .*/\1/p' /tmp/s87-after-recv.log)
+
+    kill "$adapter_pid" 2>/dev/null
+    wait "$adapter_pid" 2>/dev/null
+    kill "$gobgpd_pid" 2>/dev/null
+    wait "$gobgpd_pid" 2>/dev/null
+    ctl --vrf blue flush >/dev/null 2>&1
+    ctl --vrf blue commit >/dev/null 2>&1
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    reason=""
+    [ "$injected" -eq 0 ] || reason="$reason inject-failed:$(tail -1 /tmp/s87-inject.log)"
+    [ "$installed" = yes ] ||
+        reason="$reason the-vpn-rate-rule-never-installed:[$(tail -1 /tmp/s87-adapter.log 2>/dev/null)]"
+    [ -n "$received_before" ] && [ "$received_before" -gt 0 ] && [ "$received_before" -lt 120 ] ||
+        reason="$reason the-working-rate-never-policed:received=$received_before $(last_recv /tmp/s87-before-recv.log)"
+    [ "$replaced_inject" -eq 0 ] ||
+        reason="$reason the-replacement-advertisement-was-rejected:$(tail -1 /tmp/s87-replace.log)"
+    [ "${refused:-0}" -ge 1 ] 2>/dev/null ||
+        reason="$reason the-adapter-never-attempted-the-replacement:$(tail -1 /tmp/s87-adapter.log 2>/dev/null)"
+    [ "${restored:-0}" -ge 1 ] 2>/dev/null ||
+        reason="$reason the-refused-replacement-never-restored-the-working-rule"
+    [ "${landed:-0}" -eq 0 ] 2>/dev/null ||
+        reason="$reason the-refused-replacement-was-logged-as-landed:$landed"
+    [ "${unsatisfied:-0}" -ge 1 ] 2>/dev/null ||
+        reason="$reason the-refusal-was-not-reported-as-unenforced"
+    [ "$rows" = 1 ] || reason="$reason dump-rows-after-refusal=$rows (want the one restored rule)"
+    [ "$kept" = 1 ] || reason="$reason the-working-rate-left-the-dump:$kept row(s)"
+    [ "$refused_rate" = 0 ] || reason="$reason the-refused-rate-was-published:$refused_rate row(s)"
+    [ -n "$received_after" ] && [ "$received_after" -gt 0 ] && [ "$received_after" -lt 120 ] ||
+        reason="$reason the-refused-replacement-failed-open:received=$received_after $(last_recv /tmp/s87-after-recv.log)"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
