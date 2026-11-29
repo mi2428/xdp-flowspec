@@ -1106,12 +1106,24 @@ impl Reconciler {
                 Ok(()) => {
                     swept += 1;
                     *staged = true;
-                    // The removal is staged, not published: the ownership
-                    // proof stays until the cycle's commit lands (the same
-                    // lifetime the staged-withdrawal fix gave the everyday
-                    // path). Revoking it here would strand the rule if the
-                    // commit failed or the agent restarted before the
-                    // publish.
+                    // The removal is staged, not published: the identity stays
+                    // installed and provable until the cycle's commit lands.
+                    // Recording the installed entry is what makes the failed
+                    // publish recoverable - without it a failed commit drops
+                    // the pending list and leaves the proof outliving the
+                    // rule, which would let a later poll prove an identity
+                    // this adapter no longer holds and delete an operator's
+                    // re-stated rule (the loop-2 security lane's c2 edge).
+                    self.installed.insert(
+                        hex.to_owned(),
+                        Installed {
+                            vrf: row.vrf.clone(),
+                            rule_id: row.rule_id,
+                            rd: None,
+                            own: true,
+                            unowned_ids: Vec::new(),
+                        },
+                    );
                     self.pending_withdraw
                         .push((row.vrf.clone(), hex.to_owned()));
                     tracing::info!(

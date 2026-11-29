@@ -2215,6 +2215,65 @@ async fn a_restarted_adapter_sweeps_a_safi_133_rule_withdrawn_while_it_was_down(
     assert!(agent.published().await.is_empty());
 }
 
+// given: a SAFI-133 rule the startup sweep staged for withdrawal while the
+//        adapter was down, and the cycle's commit failing on the same poll
+// when: the adapter restarts and polls again
+// then: the failed publish kept both the proof and the installed entry, and
+//       the next poll's stale loop re-delivers the withdrawal - the proof does
+//       not outlive the rule (the loop-2 security lane's c2 edge)
+#[tokio::test]
+async fn a_sweep_withdrawal_survives_a_failed_commit_and_re_delivers() {
+    let agent = FakeAgent::start(0);
+    let client = agent.client();
+    let mut first = Reconciler::new(None);
+    let state = first.state_dir().to_path_buf();
+    first.apply(&client, &[route(1_000.0)], Family::Ipv4).await;
+    agent.requests().await;
+    drop(first);
+
+    // the rule is withdrawn from BGP while the adapter is down; the restarted
+    // adapter's startup sweep stages the removal and the commit fails
+    let mut restarted = Reconciler::new(None);
+    restarted.set_state_dir(&state);
+    agent.fail_next_commit();
+    restarted.apply(&client, &[], Family::Ipv4).await;
+    agent.requests().await;
+
+    // the proof and the installed entry both survived the failed publish
+    let file = std::fs::read_to_string(state.join("installed-ipv4.json"))
+        .expect("the ownership state file exists");
+    let hex = rule_of(&route(1_000.0))
+        .nlri_hex
+        .expect("the fixture frames its NLRI");
+    assert!(
+        file.contains(&hex),
+        "the proof survives the failed commit: {file}"
+    );
+
+    // the next poll re-delivers the withdrawal through the pending-commit
+    // retry: the agent's staged removal from the failed cycle is still there,
+    // so publish_before_reconcile publishes it before the reconcile runs
+    restarted.apply(&client, &[], Family::Ipv4).await;
+    assert_eq!(
+        agent.requests().await,
+        vec![commit()],
+        "the pending-commit retry lands the staged withdrawal"
+    );
+    assert!(agent.published().await.is_empty());
+
+    // and the ownership file no longer names the withdrawn rule: the proof
+    // dropped with the publication
+    let file = std::fs::read_to_string(state.join("installed-ipv4.json"))
+        .expect("the ownership state file exists");
+    let hex = rule_of(&route(1_000.0))
+        .nlri_hex
+        .expect("the fixture frames its NLRI");
+    assert!(
+        !file.contains(&hex),
+        "the proof went with the completed withdrawal: {file}"
+    );
+}
+
 // given: a rule an operator installed while no adapter ran, with no ownership
 //        proof anywhere
 // when: a fresh adapter's first poll runs against an empty snapshot
