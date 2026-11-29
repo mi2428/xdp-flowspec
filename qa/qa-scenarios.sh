@@ -2274,7 +2274,7 @@ EOF
     # stays unpublished with the skip warning, exactly the unlisted-target
     # behavior this scenario pinned with the table in place.
     if ! restart_agent; then
-        fail "$name" "the reset restart (without --redirect-table) failed: $(tail -2 \"$AGENT_LOG\")"
+        fail "$name" "the reset restart (without --redirect-table) failed: $(tail -2 "$AGENT_LOG")"
         return
     fi
     id_reset=$(add_rule '[{"type":"dst-prefix","addr":"'"$B_IP"'","prefix_len":32},{"type":"dst-port","op":"eq","value":7364}]' '[{"kind":"redirect","redirect_id":9}]' 2>/tmp/s37-reset.err) || id_reset=""
@@ -2296,6 +2296,14 @@ EOF
     [ "$on_e" = 1 ] || reason="$reason fs-r-ifindex-lines=$on_e want=1"
     [ "$unlisted" = 0 ] || reason="$reason unlisted-target-published=$unlisted"
     [ "$unlisted_staged" = 1 ] || reason="$reason unlisted-target-not-visible-as-staged=$unlisted_staged want=1"
+    # The reset receipt (F080-50): the restart without the table dropped the
+    # mapping, so the rule that named it never published and the skip warning
+    # is the proof. Both numbers belong to this verdict, not to a later
+    # scenario reading the variables this function left behind.
+    [ "$published_reset" -eq 0 ] 2>/dev/null ||
+        reason="$reason the-reset-inherited-the-table (the redirect rule published: ${published_reset:-unreadable})"
+    [ -n "$warned_reset" ] && [ "$warned_reset" -ge 1 ] 2>/dev/null ||
+        reason="$reason the-reset-warning-not-logged=${warned_reset:-unreadable}"
     [ -n "$warned" ] && [ "$warned" -ge 1 ] 2>/dev/null || reason="$reason skip-warning-not-logged=${warned:-unreadable}"
     [ "${commit_named:-0}" -ge 1 ] 2>/dev/null ||
         reason="$reason commit-did-not-name-the-skipped-rule:[$(tail -1 /tmp/s37-commit.log 2>/dev/null)]"
@@ -4837,6 +4845,12 @@ scenario_s64() {
     hint "S64: caught=$caught commit_rc=$commit_rc staged=$staged published-after-restart=$rules second=$second_delivered log=[$(tail -1 /tmp/s64-commit.log 2>/dev/null)]"
 
     reason=""
+    # The two measurements this scenario exists for: the staged fill has to
+    # land (a kill inside a trivial commit measures nothing), and the kill has
+    # to hit the retired-buffer write it aims at within the measured window.
+    [ "$staged" -ge 1 ] 2>/dev/null ||
+        reason="$reason staged-fill-never-landed=$staged (the kill needs a large retired buffer to have a window)"
+    [ "$caught" = yes ] || reason="$reason the-kill-missed-the-retired-buffer-write (caught=$caught)"
     [ "$pre" = ok ] || reason="$reason pre-kill-discard-leaked:$(last_recv /tmp/s64-pre.log)"
     [ -n "$rebuilt" ] && [ "$rebuilt" -ge 1 ] 2>/dev/null || reason="$reason walk-not-rebuilt=${rebuilt:-unreadable}"
     [ -n "$second" ] || reason="$reason the-second-generation-rule-was-rejected"
@@ -6748,19 +6762,25 @@ scenario_s80() {
     ingress_dropped=""
     ingress_passed=missing
     mode_restored=no
-    restored_attaches=0
     reason=""
 
     if ! restart_agent --xdp-mode generic; then
         fail "$name" "the agent did not restart in generic XDP mode: $(tail -2 "$AGENT_LOG")"
         return
     fi
-    # Preconditions: the mode the agent itself reports, and the kernel-side
-    # attach. Both stay in the verdict, so a leg that passes over an agent which
-    # never switched fails the scenario anyway.
-    # The attach evidence is the kernel's own prog/xdp: a restart that reuses
-    # the pinned maps does not reprint the mode= lines the fresh load prints,
-    # so the log grep reads 0 on an attach that happened.
+    # Preconditions: the mode the agent itself reports for every attach, and
+    # the kernel-side attach. Both feed the verdict, so a leg that passes over
+    # an agent which never switched mode fails the scenario anyway. The attach
+    # lines are this run's own (start_agent truncates the log, and every start
+    # prints one per interface under RUST_LOG=debug), so the counts prove the
+    # mode the kernel was actually asked for. The kernel's prog/xdp proves the
+    # attach reached the interface independently of the mode string.
+    skb_attaches=$(strip_ansi "$AGENT_LOG" | grep -c 'xdp program attached .*mode=Skb')
+    driver_attaches=$(strip_ansi "$AGENT_LOG" | grep -c 'xdp program attached .*mode=Driver')
+    [ "$skb_attaches" -ge 1 ] 2>/dev/null ||
+        reason="$reason generic-mode-attach-missing (mode=Skb:$skb_attaches want>=1)"
+    [ "$driver_attaches" -eq 0 ] 2>/dev/null ||
+        reason="$reason generic-mode-run-attached-natively (mode=Driver:$driver_attaches want=0)"
     "$IP" -d link show dev fs-a 2>/dev/null | grep -q 'prog/xdp' && a_attached=yes
 
     # Leg 1 - S3's discard shape, the TC egress direction.
@@ -6817,15 +6837,17 @@ scenario_s80() {
         if wait "$recv_pid"; then ingress_passed=ok; else ingress_passed=bad; fi
     fi
 
-    # Restore the mode the batch ships in, and prove it from the fresh log.
+    # Restore the mode the batch ships in, and prove it from the fresh log:
+    # the restart truncates it, so a mode=Driver line per attach here is the
+    # restored run's own evidence.
     if restart_agent --xdp-mode native; then
         "$IP" -d link show dev fs-a 2>/dev/null | grep -q 'prog/xdp' && mode_restored=yes
+        driver_attaches=$(strip_ansi "$AGENT_LOG" | grep -c 'xdp program attached .*mode=Driver')
     fi
 
-    hint "S80 mode=Skb:$skb_attaches/$want_ifaces attached=$a_attached discard(dropped=${discard_dropped:-0} passed=$discard_passed) mark(tos=${tos:-none}) ingress(dropped=${ingress_dropped:-0} passed=$ingress_passed) restored=$mode_restored"
+    hint "S80 mode=Skb:$skb_attaches/$want_ifaces attached=$a_attached discard(dropped=${discard_dropped:-0} passed=$discard_passed) mark(tos=${tos:-none}) ingress(dropped=${ingress_dropped:-0} passed=$ingress_passed) restored=$mode_restored(Driver:$driver_attaches/$want_ifaces)"
 
     [ "$a_attached" = yes ] || reason="$reason fs-a-carries-no-prog/xdp (the generic attach never reached the kernel)"
-    [ "$a_attached" = yes ] || reason="$reason fs-a-carries-no-prog/xdp"
     [ -n "$discard_id" ] || reason="$reason discard-rule-rejected"
     [ "$discard_leaked" = ok ] || reason="$reason discard-phase-leaked:$(last_recv /tmp/s80-drop.log)"
     case "$discard_dropped" in
@@ -6838,7 +6860,9 @@ scenario_s80() {
     [ "$ingress_leaked" = ok ] || reason="$reason inbound-discard-leaked:$(last_recv /tmp/s80-ingress-drop.log)"
     [ "$ingress_dropped" = "$n" ] || reason="$reason ingress-dropped=${ingress_dropped:-0}-want=$n (the generic XDP verdict must reach the rule)"
     [ "$ingress_passed" = ok ] || reason="$reason inbound-control-path-lost:$(last_recv /tmp/s80-ingress-pass.log)"
-    [ "$mode_restored" = yes ] || reason="$reason native-mode-restore-failed (attaches=$restored_attaches want=$want_ifaces):$(tail -2 "$AGENT_LOG")"
+    [ "$mode_restored" = yes ] || reason="$reason native-mode-restore-failed (attaches=$driver_attaches want=$want_ifaces):$(tail -2 "$AGENT_LOG")"
+    [ "$driver_attaches" -ge 1 ] 2>/dev/null ||
+        reason="$reason native-restore-attach-missing (mode=Driver:$driver_attaches want>=1):$(tail -2 "$AGENT_LOG")"
     if [ -z "$reason" ]; then
         pass "$name"
     else
@@ -7063,10 +7087,6 @@ scenario_s82() {
         reason="$reason the-dump-does-not-carry-the-rd:[$(grep -A2 '"rds"' /tmp/s82-blue-1.txt 2>/dev/null | tail -3 | tr '\n' ' ')]"
     [ "$withdrawn" -eq 0 ] || reason="$reason inject-del-failed:$(tail -1 /tmp/s82-del.log)"
     [ "$gone" = yes ] || reason="$reason the-withdrawn-rule-still-shows-in-the-dump"
-    [ "${published_reset:-0}" -eq 0 ] 2>/dev/null ||
-        reason="$reason the-reset-inherited-the-table (the redirect rule published: $published_reset)"
-    [ -n "${warned_reset:-}" ] && [ "${warned_reset}" -ge 1 ] 2>/dev/null ||
-        reason="$reason the-reset-warning-not-logged=${warned_reset:-unreadable}"
     if [ -z "$reason" ]; then
         pass "$name"
     else
