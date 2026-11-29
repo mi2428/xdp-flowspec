@@ -5115,7 +5115,25 @@ scenario_s66() {
         wait "$recv_pid" 2>/dev/null || true
         elapsed_ms=$((t1 - t0))
         delivered=$(last_recv /tmp/s66-recv-"$cand".log | sed -n 's/^RECV count=\([0-9][0-9]*\).*$/\1/p')
-        after=$(contain_counters) || after=""
+        # The exporter polls once a second, so one scrape can still carry the
+        # previous poll's cache while the wire has already gone quiet: the
+        # walked and candidate columns would then tear by the packets the last
+        # poll missed. Read until two consecutive scrapes agree - the same
+        # settle the base read uses - so the delta covers exactly the window's
+        # fully-exported state. A genuine walk/candidate disagreement survives
+        # the settle and still fails the assertions below.
+        after=""
+        prev=""
+        tries=0
+        while [ "$tries" -lt 6 ]; do
+            after=$(contain_counters) || after=""
+            if [ -n "$after" ] && [ "$after" = "$prev" ]; then
+                break
+            fi
+            prev=$after
+            sleep 1
+            tries=$((tries + 1))
+        done
         deltas=$(contain_deltas "$base" "$after") || true
         walked=$(counter_at "$deltas" 1)
         fallbacks=$(counter_at "$deltas" 2)
@@ -5232,15 +5250,55 @@ scenario_s67() {
         sleep 1
     done
 
-    # withdraw by RD: the row leaves the dump and the flow is delivered again
+    # withdraw by RD: the row leaves the dump and the flow is delivered again.
+    # The del is only meaningful once the fresh adapter has re-bound the
+    # identity as its own: the dump already shows the rule the agent
+    # rehydrated, so rebound=yes can fire a poll before the adapter's first
+    # pass, and a del that lands in that window is answered by an adapter that
+    # holds no record for the identity (it logs nothing and withdraws nothing).
+    # The own-binding line is that record; wait for it, and fail loudly if the
+    # adapter instead bound the identity for comparison only - that would mean
+    # the durable ownership proof did not survive the restart, which is the
+    # defect this scenario exists to catch (F080-29/F080-30).
+    rebound_own=0
+    tries=0
+    while [ "$tries" -lt 10 ]; do
+        rebound_own=$(log_count "the dump already publishes the snapshot's policy; the identity is bound as this adapter's own from the ownership state" /tmp/s67-adapter.log 2>/dev/null)
+        [ "${rebound_own:-0}" -ge 1 ] 2>/dev/null && break
+        grep -q 'binding the identity to that rule for comparison only' /tmp/s67-adapter.log 2>/dev/null && break
+        kill -0 "$adapter_pid" 2>/dev/null || break
+        tries=$((tries + 1))
+        sleep 1
+    done
+    # The re-bind receipt, on the serial in every run: which binding the fresh
+    # adapter chose, and what the ownership state file held when it decided.
+    # A file that lost the identity between the restarts is the defect shape;
+    # a file that holds it while the adapter still bound comparison-only
+    # points at the load, not the write.
+    comparison_only=$(grep -c 'binding the identity to that rule for comparison only' /tmp/s67-adapter.log 2>/dev/null || true)
+    file_identities=$(grep -o '"nlri_hex":"[^"]*"' /run/flowspec/installed-*.json 2>/dev/null | tr '\n' ' ')
+    file_has_identity=no
+    case "$file_identities" in *"$S39_VPN_NLRI"*) file_has_identity=yes ;; esac
+    installed_lines=$(grep -c 'flowspec rule installed' /tmp/s67-adapter.log 2>/dev/null || true)
+    reject_lines=$(grep -ci 'rejected the rule' /tmp/s67-adapter.log 2>/dev/null || true)
+    rebound_rows=$(grep -c '"rule_id"' /tmp/s67-blue-2.txt 2>/dev/null || true)
+    gone_dump=$(grep -o '"rule_id": [0-9]*\|"rds": \[[^]]*\]' /tmp/s67-blue-3.txt 2>/dev/null | tr '\n' ' ')
+    adapter_tail=$(tail -12 /tmp/s67-adapter.log 2>/dev/null | sed 's/[^[:print:]]\[[0-9;]*m//g' | tr '\n' '|')
+    agent_tail=$(tail -18 "$AGENT_LOG" 2>/dev/null | sed 's/[^[:print:]]\[[0-9;]*m//g' | tr '\n' '|')
+    hint "S67 re-bind: own=${rebound_own:-0} comparison=${comparison_only:-0} file-has-identity=$file_has_identity installed=$installed_lines rejected=$reject_lines rebound-rows=$rebound_rows gone-dump=[$gone_dump] tail=[$adapter_tail]"
     "$INJECT" --gobgp 127.0.0.1:50051 --family vpn-v4 del --nlri "$S39_VPN_NLRI" \
         --action '[{"kind":"discard"}]' >/tmp/s67-del.log 2>&1
     withdrawn=$?
     gone=no
     tries=0
     while [ "$tries" -lt 15 ]; do
-        ctl --vrf blue dump >/tmp/s67-blue-3.txt 2>/dev/null
-        if ! grep -q "$S39_VPN_NLRI" /tmp/s67-blue-3.txt; then
+        # A dump that READ successfully and no longer names the rule is the
+        # withdrawn state - including the empty dump a single-rule instance
+        # leaves once its only rule is gone. A dump that FAILED to read (the
+        # exit code says so) proves nothing and keeps the loop waiting: the
+        # file's emptiness alone cannot tell a withdrawal from a failed read.
+        if ctl --vrf blue dump >/tmp/s67-blue-3.txt 2>/dev/null &&
+            ! grep -q "$S39_VPN_NLRI" /tmp/s67-blue-3.txt; then
             gone=yes
             break
         fi
@@ -5335,6 +5393,8 @@ scenario_s67() {
         reason="$reason the-failed-removal-was-never-logged-as-a-failure"
     [ "${success_lines:-0}" = 1 ] 2>/dev/null ||
         reason="$reason a-success-line-appeared-for-a-removal-that-did-not-land:$success_lines"
+    [ "${rebound_own:-0}" -ge 1 ] 2>/dev/null ||
+        reason="$reason the-restart-never-re-bound-the-identity-as-own:$rebound_own (the adapter must bind it from the durable proof before the del means anything; comparison-only binds=$comparison_only, the ownership file held the identity: $file_has_identity)"
     if [ -z "$reason" ]; then
         pass "$name"
     else
@@ -7289,8 +7349,11 @@ scenario_s85() {
     gone=no
     tries=0
     while [ "$tries" -lt 15 ]; do
-        ctl --vrf blue dump >/tmp/s85-blue-after.txt 2>/dev/null
-        if ! grep -q '"fd00:100::2"' /tmp/s85-blue-after.txt; then
+        # The same read-success discipline S67 uses: an empty dump is the
+        # withdrawn state of a single-rule instance, while a failed read
+        # (the exit code) proves nothing and keeps the loop waiting.
+        if ctl --vrf blue dump >/tmp/s85-blue-after.txt 2>/dev/null &&
+            ! grep -q '"fd00:100::2"' /tmp/s85-blue-after.txt; then
             gone=yes
             break
         fi
