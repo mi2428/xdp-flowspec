@@ -1907,7 +1907,12 @@ impl Reconciler {
         // deling: the row that currently publishes this identity's NLRI names
         // the id to withdraw, a dump that publishes no row for it means the
         // rule is not in the data plane (the withdrawal is already true), and
-        // a dump that cannot be read falls back to the recorded id.
+        // a dump that cannot be read holds the withdrawal for the next poll -
+        // the same principle the per-path view follows (a read failure must
+        // not turn into a write): deling the recorded id here would delete
+        // whatever rule the renumbered id now names and strand this
+        // identity's own, so the identity stays recorded and the next poll
+        // retries.
         match agent.dump_vrf(&vrf).await {
             Ok(rows) => {
                 match rows.iter().find(|row| {
@@ -1969,8 +1974,9 @@ impl Reconciler {
                     nlri_hex,
                     vrf = %vrf,
                     %err,
-                    "reading the instance to corroborate the recorded rule id failed; withdrawing the recorded id"
+                    "reading the instance to corroborate the recorded rule id failed; holding the withdrawal for the next poll"
                 );
+                return Err(err.to_string());
             }
         }
         let mut outcome = agent

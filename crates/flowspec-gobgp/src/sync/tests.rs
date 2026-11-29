@@ -2434,6 +2434,58 @@ async fn a_restart_in_the_withdraw_window_keeps_the_withdrawal_durable() {
     assert!(agent.published().await.is_empty());
 }
 
+// given: an installed rule whose recorded id went stale through an agent
+//        restart, and a poll whose corroboration dump cannot be read
+// when: the snapshot withdraws the route
+// then: no del is sent and the identity stays recorded - a read failure must
+//       not turn into a write (the same principle the per-path view follows);
+//       a healed dump lets the next poll withdraw the id the dump publishes
+#[tokio::test]
+async fn a_failed_corroboration_dump_holds_the_withdrawal_until_the_dump_heals() {
+    let agent = FakeAgent::start(0);
+    let client = agent.client();
+    let mut reconciler = Reconciler::new(None);
+    let state = reconciler.state_dir().to_path_buf();
+    reconciler
+        .apply(&client, &[route(1_000.0)], Family::Ipv4)
+        .await;
+    assert_eq!(agent.published().await.len(), 1);
+    agent.requests().await;
+
+    // the agent restarts and renumbers the rule (1 -> 7): the recorded id no
+    // longer names the rule, which is the state the corroboration exists for
+    agent.rehydrate(DEFAULT_VRF, 7, true).await;
+    agent.break_dumps().await;
+
+    reconciler.apply(&client, &[], Family::Ipv4).await;
+    let poll = agent.requests().await;
+    assert!(
+        !poll
+            .iter()
+            .any(|request| matches!(request, Request::DelRule { .. })),
+        "a dump that cannot be read must not turn into a del: {poll:?}"
+    );
+    let hex = rule_of(&route(1_000.0))
+        .nlri_hex
+        .expect("the fixture frames its NLRI");
+    let file = std::fs::read_to_string(state.join("installed-ipv4.json"))
+        .expect("the ownership state file exists");
+    assert!(
+        file.contains(&hex),
+        "the identity stays recorded while the withdrawal holds: {file}"
+    );
+
+    // the healed dump lets the next poll withdraw the id the dump publishes
+    agent.heal_dumps().await;
+    reconciler.apply(&client, &[], Family::Ipv4).await;
+    assert_eq!(
+        agent.requests().await,
+        vec![del_rule(7), commit()],
+        "the healed dump re-points the withdrawal at the id the dump publishes"
+    );
+    assert!(agent.published().await.is_empty());
+}
+
 /// The recorded-id fallback of [`Reconciler::state_for`] is what lets one
 /// identity recognise the rule the dump frames with another RD. An agent
 /// restart renumbers rule ids, so the id a previous poll recorded can name some
