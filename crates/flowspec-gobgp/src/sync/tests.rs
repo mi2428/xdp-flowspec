@@ -2365,6 +2365,11 @@ async fn a_failed_publish_keeps_the_ownership_proof_of_a_staged_withdrawal() {
         1,
         "a failed publish publishes nothing: the rule still polices"
     );
+    assert_eq!(
+        agent.requests().await,
+        vec![del_rule(1), commit()],
+        "the failing poll staged the withdrawal and attempted its commit"
+    );
     let file = std::fs::read_to_string(state.join("installed-ipv4.json"))
         .expect("the ownership state file exists");
     assert!(
@@ -2403,8 +2408,8 @@ async fn a_landed_publish_drops_the_ownership_proof_of_a_staged_withdrawal() {
 }
 
 // given: the withdrawal staged, the publish failed, and the agent restarted
-//        before the retry landed - the exact stranding sequence the fresh
-//        day-2 audit traced
+//        in the window - adopt_pinned rehydrates staged from the ACTIVE pins,
+//        discarding the staged removal and restoring the rule
 // when: the restarted adapter polls against the empty snapshot
 // then: the ownership proof the failed publish preserved lets the sweep
 //       re-withdraw the rehydrated rule, so the withdrawal is durable across
@@ -2423,6 +2428,11 @@ async fn a_restart_in_the_withdraw_window_keeps_the_withdrawal_durable() {
     agent.requests().await;
     drop(first);
 
+    // the agent restart over its pins: the staged deletion is discarded and
+    // the rule comes back, so the restarted adapter's sweep withdraws a rule
+    // the dump really publishes
+    agent.rehydrate(DEFAULT_VRF, 1, true).await;
+
     let mut restarted = Reconciler::new(None);
     restarted.set_state_dir(&state);
     restarted.apply(&client, &[], Family::Ipv4).await;
@@ -2432,6 +2442,55 @@ async fn a_restart_in_the_withdraw_window_keeps_the_withdrawal_durable() {
         "the withdrawal re-completes across the restart: the proof survived the failed publish"
     );
     assert!(agent.published().await.is_empty());
+}
+
+// given: the sweep staged a withdrawal and its commit failed, and the agent
+//        restarted in the window while the adapter stayed alive - the staged
+//        removal is discarded and the rule comes back under its id
+// when: the same adapter polls again
+// then: the pending-commit retry publishes the restored rule, and the stale
+//       loop - which still holds the identity the sweep recorded - re-delivers
+//       the withdrawal through the corroboration; without the installed record
+//       no poll of this process would name the rule again
+#[tokio::test]
+async fn the_sweep_recovery_survives_an_agent_restart_under_a_live_adapter() {
+    let agent = FakeAgent::start(0);
+    let client = agent.client();
+    let mut first = Reconciler::new(None);
+    let state = first.state_dir().to_path_buf();
+    first.apply(&client, &[route(1_000.0)], Family::Ipv4).await;
+    agent.requests().await;
+    drop(first);
+
+    let mut restarted = Reconciler::new(None);
+    restarted.set_state_dir(&state);
+    agent.fail_next_commit();
+    restarted.apply(&client, &[], Family::Ipv4).await;
+    agent.requests().await;
+
+    // the agent restart over its pins: adopt_pinned discards the staged
+    // removal, so the retry commit restores the rule instead of landing it
+    agent.rehydrate(DEFAULT_VRF, 1, true).await;
+
+    restarted.apply(&client, &[], Family::Ipv4).await;
+    assert_eq!(
+        agent.requests().await,
+        vec![commit(), del_rule(1), commit()],
+        "the agent restart restores the rule and the stale loop re-delivers the withdrawal in the same poll"
+    );
+    assert!(
+        agent.published().await.is_empty(),
+        "the re-delivered withdrawal lands: the restored rule is gone"
+    );
+    let hex = rule_of(&route(1_000.0))
+        .nlri_hex
+        .expect("the fixture frames its NLRI");
+    let file = std::fs::read_to_string(state.join("installed-ipv4.json"))
+        .expect("the ownership state file exists");
+    assert!(
+        !file.contains(&hex),
+        "the proof went with the completed withdrawal: {file}"
+    );
 }
 
 // given: an installed rule whose recorded id went stale through an agent
