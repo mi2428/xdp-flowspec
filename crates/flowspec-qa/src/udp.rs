@@ -445,16 +445,40 @@ fn link_address(ifindex: libc::c_int, protocol: u16) -> libc::sockaddr_ll {
 }
 
 /// A raw ICMP socket (SOCK_RAW, IPPROTO_ICMP): the kernel delivers a copy of
-/// every ICMP datagram it passes up, IPv4 header included.
+/// every ICMP datagram it passes up, IPv4 header included. The IPv6 twin
+/// (IPPROTO_ICMPV6) delivers the ICMPv6 message without the IPv6 header.
 pub(crate) struct IcmpReceiver {
     fd: libc::c_int,
 }
 
 impl IcmpReceiver {
     pub(crate) fn bind(bind: Ipv4Addr, timeout: Duration) -> Result<Self> {
+        Self::bind_family(
+            libc::AF_INET,
+            libc::IPPROTO_ICMP,
+            IpAddr::from(bind),
+            timeout,
+        )
+    }
+
+    pub(crate) fn bind6(bind: Ipv6Addr, timeout: Duration) -> Result<Self> {
+        Self::bind_family(
+            libc::AF_INET6,
+            libc::IPPROTO_ICMPV6,
+            IpAddr::from(bind),
+            timeout,
+        )
+    }
+
+    fn bind_family(
+        domain: libc::c_int,
+        protocol: libc::c_int,
+        bind: IpAddr,
+        timeout: Duration,
+    ) -> Result<Self> {
         // SAFETY: socket(2) with valid constants; the returned fd is owned by
         // the IcmpReceiver and closed only by its Drop.
-        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_RAW, libc::IPPROTO_ICMP) };
+        let fd = unsafe { libc::socket(domain, libc::SOCK_RAW, protocol) };
         if fd < 0 {
             return Err(io::Error::last_os_error()).context("creating the raw ICMP socket");
         }
@@ -462,7 +486,7 @@ impl IcmpReceiver {
         receiver
             .set_read_timeout(timeout)
             .context("setting the receive timeout")?;
-        let address = SocketAddr::new(IpAddr::from(bind), 0);
+        let address = SocketAddr::new(bind, 0);
         receiver
             .bind_to(address)
             .with_context(|| format!("binding {address} on the raw ICMP socket"))?;

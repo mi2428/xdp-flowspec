@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Result};
 use flowspec_common::fib::{Bucket, ContainCfg, FsRuleEntry, StatsKind, CONTAIN_STATS_ROWS};
 use flowspec_common::proto::{ActionJson, ComponentJson, Op, PairJson, RuleJson};
-use flowspec_common::wire::Family;
+use flowspec_common::wire::{Family, Rd};
 
 use crate::backend::MapTokenBucket;
 use crate::contain::{ContainPlan, PrefixKey};
@@ -196,6 +196,9 @@ pub(crate) struct FakeFib {
     pub(crate) faults: std::sync::Arc<Faults>,
     pub(crate) active: u32,
     pub(crate) buffers: [Vec<FsRuleEntry>; 2],
+    /// The pinned RD table, one generation per buffer: the half a commit wrote
+    /// and the half a restart reads, exactly like the rule buffers.
+    pub(crate) rule_rds: [Vec<Vec<Rd>>; 2],
     pub(crate) flips: Vec<u32>,
     pub(crate) redirects: Vec<(u32, u32)>,
     pub(crate) removed_redirects: Vec<u32>,
@@ -278,6 +281,25 @@ impl FibBackend for FakeFib {
         self.active = buffer;
         self.flips.push(buffer);
         Ok(())
+    }
+
+    fn write_rule_rds(&mut self, buffer: u32, rds: &[Vec<Rd>]) -> Result<()> {
+        self.calls.push("write_rule_rds");
+        let target = match buffer {
+            0 => &mut self.rule_rds[0],
+            1 => &mut self.rule_rds[1],
+            other => return Err(anyhow!("no rule buffer {other}")),
+        };
+        *target = rds.to_vec();
+        Ok(())
+    }
+
+    fn read_rule_rds(&mut self, count: usize) -> Result<Vec<Vec<Rd>>> {
+        self.calls.push("read_rule_rds");
+        let pinned = &self.rule_rds[usize::try_from(self.active).expect("a buffer index")];
+        Ok((0..count)
+            .map(|slot| pinned.get(slot).cloned().unwrap_or_default())
+            .collect())
     }
 
     fn write_redirects(&mut self, entries: &[(u32, u32)]) -> Result<()> {

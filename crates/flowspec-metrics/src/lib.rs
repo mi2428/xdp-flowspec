@@ -233,6 +233,67 @@ pub fn parse_unsatisfied(bytes: &[u8]) -> Option<Vec<UnsatisfiedRule>> {
     )
 }
 
+/// One watched interface as the agent's hook watchdog last reported it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HookRow {
+    /// The VRF instance the interface polices.
+    pub vrf: String,
+    /// The interface name the hooks are attached to.
+    pub iface: String,
+    /// Whether the hooks are attached (the interface still answers at the
+    /// ifindex the startup attach bound).
+    pub attached: bool,
+}
+
+/// Parse the agent's hook-state file: a JSON array of
+/// `{vrf, iface, attached}` objects the watchdog rewrites atomically on
+/// every tick.
+///
+/// `None` when the bytes are not that shape, so a scrape during the file's
+/// first write (or from an agent with the watchdog disabled) serves no
+/// series instead of a false "everything is enforced".
+pub fn parse_hook_state(bytes: &[u8]) -> Option<Vec<HookRow>> {
+    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let rows = value.as_array()?;
+    Some(
+        rows.iter()
+            .filter_map(|row| {
+                Some(HookRow {
+                    vrf: row.get("vrf")?.as_str()?.to_owned(),
+                    iface: row.get("iface")?.as_str()?.to_owned(),
+                    attached: row.get("attached")?.as_bool()?,
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Render the agent's hook verdicts: one `flowspec_hooks_attached` series per
+/// watched interface, 1 while the hooks are attached and 0 once the watchdog
+/// proved the interface reindexed or gone (the kernel detached the hooks, so
+/// `flowspec_agent_up` alone no longer means enforced).
+pub fn render_hooks(rows: &[HookRow]) -> String {
+    if rows.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    push_family(
+        &mut out,
+        "flowspec_hooks_attached",
+        "Whether the agent's XDP and TC hooks on this interface are attached and policing; 0 once the hook watchdog proved the interface reindexed or gone.",
+        "gauge",
+    );
+    for row in rows {
+        out.push_str(&format!(
+            "flowspec_hooks_attached{{vrf=\"{}\",iface=\"{}\"}} {}\n",
+            escape_label(&row.vrf),
+            escape_label(&row.iface),
+            u64::from(row.attached),
+        ));
+    }
+    out
+}
+
 /// Render the adapter's unenforced set: how many advertised FlowSpecs are not
 /// enforced, and how many per reason.
 ///
@@ -661,5 +722,60 @@ mod tests {
             ("garbage".to_owned(), String::new())
         );
         assert_eq!(request_line(b""), (String::new(), String::new()));
+    }
+
+    #[test]
+    fn the_agent_hook_state_file_parses_into_rows() {
+        let rows = parse_hook_state(
+            br#"[{"vrf":"default","iface":"fs-a","attached":true},{"vrf":"blue","iface":"fs-e","attached":false}]"#,
+        )
+        .expect("the state file parses");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].vrf, "default");
+        assert_eq!(rows[0].iface, "fs-a");
+        assert!(rows[0].attached);
+        assert_eq!(rows[1].vrf, "blue");
+        assert!(!rows[1].attached);
+        assert_eq!(parse_hook_state(b""), None);
+        assert_eq!(
+            parse_hook_state(br#"{"vrf":"default"}"#),
+            None,
+            "the agent writes an array, not one object"
+        );
+    }
+
+    #[test]
+    fn hooks_attached_renders_one_gauge_series_per_interface() {
+        let rows = vec![
+            HookRow {
+                vrf: "default".to_owned(),
+                iface: "fs-a".to_owned(),
+                attached: true,
+            },
+            HookRow {
+                vrf: "blue".to_owned(),
+                iface: "fs-e".to_owned(),
+                attached: false,
+            },
+        ];
+        let text = render_hooks(&rows);
+        assert!(
+            text.contains("# TYPE flowspec_hooks_attached gauge\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("flowspec_hooks_attached{vrf=\"default\",iface=\"fs-a\"} 1\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("flowspec_hooks_attached{vrf=\"blue\",iface=\"fs-e\"} 0\n"),
+            "{text}"
+        );
+        assert_eq!(text.matches("# HELP flowspec_hooks_attached").count(), 1);
+    }
+
+    #[test]
+    fn no_hook_state_serves_no_hooks_family() {
+        assert_eq!(render_hooks(&[]), "");
     }
 }

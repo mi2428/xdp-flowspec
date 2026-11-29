@@ -80,12 +80,15 @@ pub enum Command {
     },
     /// Remove every rule from the data plane right away.
     Flush {
-        /// Stage the removal and leave publishing to a later commit; the
-        /// staged form discards only the rules this connection staged.
-        #[arg(long)]
+        /// Stage the removal and leave publishing to a later commit. Staging
+        /// belongs to the connection that made it, and flowspecctl opens a
+        /// fresh connection per request, so a staged flush has to span every
+        /// connection (`--all-staged`): anything narrower discards nothing
+        /// and still answers ok.
+        #[arg(long, requires = "all_staged")]
         stage: bool,
-        /// Discard every connection's staged rules instead of only this
-        /// connection's (the spanning form of a staged flush).
+        /// Discard every connection's staged rules; the only form a staged
+        /// flush can take.
         #[arg(long, requires = "stage")]
         all_staged: bool,
     },
@@ -367,7 +370,6 @@ mod tests {
                 r#"{"op":"del_rule","rule_id":5,"commit":false}"#,
             ),
             (vec!["flush"], r#"{"op":"flush","commit":true}"#),
-            (vec!["flush", "--stage"], r#"{"op":"flush","commit":false}"#),
             (
                 vec!["flush", "--stage", "--all-staged"],
                 r#"{"op":"flush","commit":false,"all_staged":true}"#,
@@ -378,6 +380,16 @@ mod tests {
         ] {
             assert_eq!(request_json(&argv), want, "{argv:?}");
         }
+    }
+
+    #[test]
+    fn a_staged_flush_has_to_span_every_connection() {
+        // A staged rule belongs to the connection that staged it, and every
+        // flowspecctl run opens its own connection, so a connection-scoped
+        // discard reaches nothing while still answering ok; clap refuses the
+        // bare form and names the span the operator has to choose.
+        let err = Args::try_parse_from(["flowspecctl", "flush", "--stage"]).unwrap_err();
+        assert!(err.to_string().contains("--all-staged"), "{err}");
     }
 
     #[test]

@@ -66,14 +66,15 @@ pub enum Command {
     /// receiving kernel drops the datagram if the data plane's rewrite of a
     /// marked packet leaves it wrong.
     RawSend(RawSendArgs),
-    /// Send hand-built IPv4+ICMP datagrams (echo-shaped by default) over a
-    /// raw socket, with the ICMP checksum computed over the segment.
+    /// Send hand-built IPv4+ICMP (or IPv6+ICMPv6) datagrams, echo-shaped by
+    /// default, over a raw socket: the ICMPv4 checksum covers the segment
+    /// (RFC 792) and the ICMPv6 one the IPv6 pseudo-header (RFC 4443 §2.3).
     IcmpSend(IcmpSendArgs),
-    /// Receive raw ICMP datagrams on an IPPROTO_ICMP socket and report the
-    /// count and first ICMP type.
+    /// Receive raw ICMP (or ICMPv6) datagrams on an IPPROTO_ICMP/IPPROTO_ICMPV6
+    /// socket and report the count and first ICMP type.
     IcmpRecv(IcmpRecvArgs),
-    /// Send hand-built IPv4+TCP datagrams carrying a flags mask over a raw
-    /// socket, with the pseudo-header checksum computed.
+    /// Send hand-built IPv4+TCP (or IPv6+TCP) datagrams carrying a flags mask
+    /// over a raw socket, with the pseudo-header checksum computed.
     TcpSend(TcpSendArgs),
     /// Send each datagram as TWO fragments the receiving kernel must
     /// reassemble into one UDP datagram per pair: IPv4 UDP pairs, or IPv6 UDP
@@ -145,13 +146,15 @@ pub struct RawSendArgs {
 
 #[derive(Debug, Args)]
 pub struct IcmpSendArgs {
-    /// Destination address (IPv4).
+    /// Destination address (IPv4 or IPv6).
     #[arg(long, value_name = "IP")]
     pub dst: IpAddr,
-    /// Source address (IPv4); the address on the hooked interface.
+    /// Source address of the destination's family; the address on the hooked
+    /// interface.
     #[arg(long, value_name = "IP")]
     pub bind: IpAddr,
-    /// ICMP type (8 = echo request, 0 = echo reply).
+    /// ICMP/ICMPv6 type (8 = IPv4 echo request, 128 = IPv6 one, 0/129 the
+    /// matching replies).
     #[arg(long, value_name = "TYPE")]
     pub r#type: u8,
     /// ICMP code.
@@ -167,23 +170,29 @@ pub struct IcmpSendArgs {
 
 #[derive(Debug, Args)]
 pub struct IcmpRecvArgs {
-    /// Address to bind the raw ICMP socket to.
+    /// Address to bind the raw socket to: an IPv4 address binds an
+    /// IPPROTO_ICMP socket, an IPv6 one an IPPROTO_ICMPV6 socket.
     #[arg(long, value_name = "IP")]
     pub bind: IpAddr,
     /// Seconds to keep receiving.
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECS, value_name = "SECS")]
     pub timeout: f64,
-    /// Exit successfully only when this many ICMP datagrams arrive.
+    /// Exit successfully only when this many ICMP/ICMPv6 datagrams arrive.
     #[arg(long, value_name = "N")]
     pub expect: u64,
+    /// Count only this ICMP/ICMPv6 type (129 = IPv6 echo reply, 0 = IPv4
+    /// one); every other arriving type is ignored.
+    #[arg(long, value_name = "TYPE")]
+    pub r#type: Option<u8>,
 }
 
 #[derive(Debug, Args)]
 pub struct TcpSendArgs {
-    /// Destination address (IPv4).
+    /// Destination address (IPv4 or IPv6).
     #[arg(long, value_name = "IP")]
     pub dst: IpAddr,
-    /// Source address (IPv4); the address on the hooked interface.
+    /// Source address of the destination's family; the address on the hooked
+    /// interface.
     #[arg(long, value_name = "IP")]
     pub bind: IpAddr,
     /// Destination TCP port.
@@ -412,6 +421,19 @@ fn ipv4_pseudo_header(src: Ipv4Addr, dst: Ipv4Addr, protocol: u8, len: usize) ->
     pseudo[4..8].copy_from_slice(&dst.octets());
     pseudo[9] = protocol;
     pseudo[10..12].copy_from_slice(&(len as u16).to_be_bytes());
+    pseudo
+}
+
+/// The IPv6 pseudo-header of RFC 8200 §8.1 transport checksums: the source
+/// and destination address, the 32-bit upper-layer length and the next-header
+/// value that identifies the upper layer (58 for ICMPv6, 6 for TCP, 17 for
+/// UDP — never the first extension header a chain starts with).
+pub fn ipv6_pseudo_header(src: Ipv6Addr, dst: Ipv6Addr, next_header: u8, len: usize) -> [u8; 40] {
+    let mut pseudo = [0u8; 40];
+    pseudo[..16].copy_from_slice(&src.octets());
+    pseudo[16..32].copy_from_slice(&dst.octets());
+    pseudo[32..36].copy_from_slice(&(len as u32).to_be_bytes());
+    pseudo[39] = next_header;
     pseudo
 }
 
@@ -857,12 +879,7 @@ fn ipv6_udp_datagram(
     segment[2..4].copy_from_slice(&dport.to_be_bytes());
     segment[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
     segment[8..].copy_from_slice(payload);
-    let mut pseudo = [0u8; 40];
-    pseudo[..16].copy_from_slice(&src.octets());
-    pseudo[16..32].copy_from_slice(&dst.octets());
-    pseudo[32..36].copy_from_slice(&(udp_len as u32).to_be_bytes());
-    pseudo[39] = 17;
-    let checksum = checksum_parts(&[&pseudo, &segment]);
+    let checksum = checksum_parts(&[&ipv6_pseudo_header(src, dst, 17, udp_len), &segment]);
     segment[6..8].copy_from_slice(&checksum.to_be_bytes());
     segment
 }
@@ -936,14 +953,84 @@ fn build_ipv6_udp_segment(
     packet[udp + 4..udp + 6].copy_from_slice(&(upper_len as u16).to_be_bytes());
     packet[udp + 6..udp + 8].copy_from_slice(&0u16.to_be_bytes());
     packet[udp + 8..].copy_from_slice(payload);
-    let pseudo_len = upper_len as u32;
-    let mut pseudo = [0u8; 40];
-    pseudo[..16].copy_from_slice(&src.octets());
-    pseudo[16..32].copy_from_slice(&dst.octets());
-    pseudo[32..36].copy_from_slice(&pseudo_len.to_be_bytes());
-    pseudo[39] = 17;
-    let checksum = checksum_parts(&[&pseudo, &packet[udp..]]);
+    let checksum = checksum_parts(&[&ipv6_pseudo_header(src, dst, 17, upper_len), &packet[udp..]]);
     packet[udp + 6..udp + 8].copy_from_slice(&checksum.to_be_bytes());
+    Ok(packet)
+}
+
+/// Build one raw IPv6+ICMPv6 datagram (sent with IPV6_HDRINCL): a 40-octet
+/// IPv6 header naming 58, then the ICMPv6 header (type, code, checksum,
+/// identifier, sequence) over `payload`. Unlike ICMPv4 (RFC 792), the ICMPv6
+/// checksum covers the IPv6 pseudo-header (RFC 4443 §2.3), so a checksum valid
+/// over the message alone is one the receiving kernel drops.
+pub fn build_ipv6_icmp_packet(
+    src: Ipv6Addr,
+    dst: Ipv6Addr,
+    icmp_type: u8,
+    icmp_code: u8,
+    payload: &[u8],
+) -> Result<Vec<u8>, String> {
+    let upper_len = 8 + payload.len();
+    if upper_len > usize::from(u16::MAX) {
+        return Err("the datagram exceeds the 65535-octet IPv6 payload limit".into());
+    }
+    let mut packet = vec![0u8; 40 + upper_len];
+    packet[0] = 0x60;
+    packet[4..6].copy_from_slice(&(upper_len as u16).to_be_bytes());
+    packet[6] = 58;
+    packet[7] = 64;
+    packet[8..24].copy_from_slice(&src.octets());
+    packet[24..40].copy_from_slice(&dst.octets());
+    let icmp = 40;
+    packet[icmp] = icmp_type;
+    packet[icmp + 1] = icmp_code;
+    packet[icmp + 4..icmp + 6].copy_from_slice(&ICMP_IDENTIFIER.to_be_bytes());
+    packet[icmp + 6..icmp + 8].copy_from_slice(&ICMP_SEQUENCE.to_be_bytes());
+    packet[icmp + 8..].copy_from_slice(payload);
+    // The checksum is written after the message is complete: the pseudo-header
+    // carries the message length, which the payload decides.
+    let checksum = checksum_parts(&[
+        &ipv6_pseudo_header(src, dst, 58, upper_len),
+        &packet[icmp..],
+    ]);
+    packet[icmp + 2..icmp + 4].copy_from_slice(&checksum.to_be_bytes());
+    Ok(packet)
+}
+
+/// Build one raw IPv6+TCP datagram (sent with IPV6_HDRINCL): a 20-octet TCP
+/// header carrying `flags` (the 8-bit mask, e.g. 0x02 SYN, 0x10 ACK) over
+/// `payload`, with the checksum computed over the IPv6 pseudo-header plus the
+/// segment (RFC 8200 §8.1, next header 6).
+pub fn build_ipv6_tcp_packet(
+    src: Ipv6Addr,
+    dst: Ipv6Addr,
+    sport: u16,
+    dport: u16,
+    flags: u8,
+    payload: &[u8],
+) -> Result<Vec<u8>, String> {
+    let upper_len = 20 + payload.len();
+    if upper_len > usize::from(u16::MAX) {
+        return Err("the datagram exceeds the 65535-octet IPv6 payload limit".into());
+    }
+    let mut packet = vec![0u8; 40 + upper_len];
+    packet[0] = 0x60;
+    packet[4..6].copy_from_slice(&(upper_len as u16).to_be_bytes());
+    packet[6] = 6;
+    packet[7] = 64;
+    packet[8..24].copy_from_slice(&src.octets());
+    packet[24..40].copy_from_slice(&dst.octets());
+    let tcp = 40;
+    packet[tcp..tcp + 2].copy_from_slice(&sport.to_be_bytes());
+    packet[tcp + 2..tcp + 4].copy_from_slice(&dport.to_be_bytes());
+    packet[tcp + 4..tcp + 8].copy_from_slice(&TCP_SEQUENCE.to_be_bytes());
+    packet[tcp + 8..tcp + 12].copy_from_slice(&TCP_ACKNOWLEDGE.to_be_bytes());
+    packet[tcp + 12] = 5 << 4;
+    packet[tcp + 13] = flags;
+    packet[tcp + 14..tcp + 16].copy_from_slice(&TCP_WINDOW.to_be_bytes());
+    packet[tcp + 20..].copy_from_slice(payload);
+    let checksum = checksum_parts(&[&ipv6_pseudo_header(src, dst, 6, upper_len), &packet[tcp..]]);
+    packet[tcp + 16..tcp + 18].copy_from_slice(&checksum.to_be_bytes());
     Ok(packet)
 }
 
@@ -958,6 +1045,22 @@ pub fn icmp_type_after_ipv4(packet: &[u8]) -> Option<u8> {
         return None;
     }
     Some(packet[ihl])
+}
+
+/// The ICMPv6 type carried by a datagram as the kernel delivers it to an
+/// IPPROTO_ICMPV6 raw socket. Linux hands the ICMPv6 message up without the
+/// IPv6 header (unlike the IPv4 socket, whose datagrams start with the IPv4
+/// header), so the type is the first octet; a datagram that does start with an
+/// IPv6 header naming ICMPv6 resolves the type behind that header instead, and
+/// an IPv6 datagram of any other next header yields nothing.
+pub fn icmp_type_after_ipv6(packet: &[u8]) -> Option<u8> {
+    if packet.first()? >> 4 == 6 {
+        if packet.len() < 41 || packet[6] != 58 {
+            return None;
+        }
+        return Some(packet[40]);
+    }
+    Some(packet[0])
 }
 
 /// The pacing interval for a datagrams-per-second rate.
@@ -983,12 +1086,13 @@ pub fn reached_expect(count: u64, expect: Option<u64>) -> bool {
 mod tests {
     use super::{
         ancillary_tos, build_encap_ipv4_udp_frame, build_ipv4_icmp_packet, build_ipv4_tcp_packet,
-        build_ipv4_udp_fragments, build_ipv4_udp_packet, build_ipv6_tail_fragment,
-        build_ipv6_udp_fragments, build_ipv6_udp_packet, build_ipv6_udp_packet_chain,
-        build_ipv6_udp_packet_ext, checksum_parts, icmp_type_after_ipv4, ipv4_checksum,
-        packet_interval, parse_tos, reached_expect, tos_text, verdict, Cli, Command, Encap,
-        DST_OPTS_PADN, ICMP_IDENTIFIER, ICMP_SEQUENCE, RAW_NOP_OPTIONS, RAW_SOURCE_PORT,
-        TAIL_FRAGMENT_OFFSET_UNITS, TCP_ACKNOWLEDGE, TCP_SEQUENCE,
+        build_ipv4_udp_fragments, build_ipv4_udp_packet, build_ipv6_icmp_packet,
+        build_ipv6_tail_fragment, build_ipv6_tcp_packet, build_ipv6_udp_fragments,
+        build_ipv6_udp_packet, build_ipv6_udp_packet_chain, build_ipv6_udp_packet_ext,
+        checksum_parts, icmp_type_after_ipv4, icmp_type_after_ipv6, ipv4_checksum,
+        ipv6_pseudo_header, packet_interval, parse_tos, reached_expect, tos_text, verdict, Cli,
+        Command, Encap, DST_OPTS_PADN, ICMP_IDENTIFIER, ICMP_SEQUENCE, RAW_NOP_OPTIONS,
+        RAW_SOURCE_PORT, TAIL_FRAGMENT_OFFSET_UNITS, TCP_ACKNOWLEDGE, TCP_SEQUENCE,
     };
     use clap::Parser;
     use std::net::{Ipv4Addr, Ipv6Addr};
@@ -1830,6 +1934,188 @@ mod tests {
                 assert_eq!(args.count, 50);
             }
             _ => panic!("expected the forge-send subcommand"),
+        }
+    }
+
+    // An independent IPv6 pseudo-header checksum recomputation (RFC 8200 §8.1),
+    // written out here so a bug in checksum_parts cannot verify itself.
+    fn reference_v6_transport_checksum(
+        src: Ipv6Addr,
+        dst: Ipv6Addr,
+        next_header: u8,
+        segment: &[u8],
+    ) -> u16 {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&src.octets());
+        bytes.extend_from_slice(&dst.octets());
+        bytes.extend_from_slice(&u32::try_from(segment.len()).unwrap().to_be_bytes());
+        bytes.extend_from_slice(&[0, 0, 0, next_header]);
+        bytes.extend_from_slice(segment);
+        let mut sum = 0u32;
+        let mut index = 0;
+        while index + 1 < bytes.len() {
+            sum += u32::from(u16::from_be_bytes([bytes[index], bytes[index + 1]]));
+            index += 2;
+        }
+        if bytes.len() % 2 == 1 {
+            sum += u32::from(bytes[bytes.len() - 1]) << 8;
+        }
+        while sum >> 16 != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+
+    // RFC 4443 §2.3: the ICMPv6 checksum covers the IPv6 pseudo-header, so the
+    // segment-only checksum the ICMPv4 path uses (RFC 792) is exactly the value
+    // the guest's kernel drops, and must not be what the builder ships.
+    #[test]
+    fn ipv6_icmp_packet_carries_type_code_and_a_pseudo_header_checksum() {
+        let src: Ipv6Addr = "fd00:100::1".parse().unwrap();
+        let dst: Ipv6Addr = "fd00:100::2".parse().unwrap();
+        let packet =
+            build_ipv6_icmp_packet(src, dst, 128, 0, &[0x5a; 16]).expect("the packet builds");
+        assert_eq!(
+            &packet[..4],
+            &[0x60, 0x00, 0x00, 0x00],
+            "version 6, class 0, label 0"
+        );
+        assert_eq!(u16::from_be_bytes([packet[4], packet[5]]), 8 + 16);
+        assert_eq!(packet[6], 58, "next header ICMPv6");
+        assert_eq!(packet[7], 64, "hop limit");
+        assert_eq!(&packet[8..24], &src.octets());
+        assert_eq!(&packet[24..40], &dst.octets());
+        assert_eq!(packet.len(), 40 + 8 + 16);
+        assert_eq!(packet[40], 128, "echo request");
+        assert_eq!(packet[41], 0, "code");
+        assert_eq!(
+            u16::from_be_bytes([packet[44], packet[45]]),
+            ICMP_IDENTIFIER
+        );
+        assert_eq!(u16::from_be_bytes([packet[46], packet[47]]), ICMP_SEQUENCE);
+        let stored = u16::from_be_bytes([packet[42], packet[43]]);
+        let mut message = packet[40..].to_vec();
+        message[2..4].copy_from_slice(&0u16.to_be_bytes());
+        assert_eq!(
+            reference_v6_transport_checksum(src, dst, 58, &message),
+            stored
+        );
+        assert_ne!(
+            checksum_parts(&[&message]),
+            stored,
+            "a message-only checksum is the ICMPv4 rule, not this one"
+        );
+        // A complete message plus its pseudo-header verifies to all ones.
+        let mut verify = ipv6_pseudo_header(src, dst, 58, message.len()).to_vec();
+        verify.extend_from_slice(&packet[40..]);
+        assert_eq!(checksum_parts(&[&verify]) as u32, 0);
+        // A changed type changes the checksum, and an oversized payload is
+        // refused rather than silently truncated.
+        let other = build_ipv6_icmp_packet(src, dst, 129, 0, &[0x5a; 16]).unwrap();
+        assert_ne!(packet[42..44], other[42..44]);
+        assert!(
+            build_ipv6_icmp_packet(src, dst, 128, 0, &vec![0x5a; usize::from(u16::MAX)]).is_err()
+        );
+    }
+
+    #[test]
+    fn ipv6_tcp_packet_carries_flags_and_a_pseudo_header_checksum() {
+        let src: Ipv6Addr = "fd00:100::1".parse().unwrap();
+        let dst: Ipv6Addr = "fd00:100::2".parse().unwrap();
+        let tcp = 40;
+        let packet = build_ipv6_tcp_packet(src, dst, RAW_SOURCE_PORT, 7580, 0x02, &[0x5a; 8])
+            .expect("the packet builds");
+        assert_eq!(
+            &packet[..4],
+            &[0x60, 0x00, 0x00, 0x00],
+            "version 6, class 0, label 0"
+        );
+        assert_eq!(u16::from_be_bytes([packet[4], packet[5]]), 20 + 8);
+        assert_eq!(packet[6], 6, "next header TCP");
+        assert_eq!(packet[7], 64, "hop limit");
+        assert_eq!(&packet[8..24], &src.octets());
+        assert_eq!(&packet[24..40], &dst.octets());
+        assert_eq!(packet.len(), 40 + 20 + 8);
+        assert_eq!(
+            u16::from_be_bytes([packet[tcp], packet[tcp + 1]]),
+            RAW_SOURCE_PORT
+        );
+        assert_eq!(u16::from_be_bytes([packet[tcp + 2], packet[tcp + 3]]), 7580);
+        assert_eq!(
+            u32::from_be_bytes([
+                packet[tcp + 4],
+                packet[tcp + 5],
+                packet[tcp + 6],
+                packet[tcp + 7]
+            ]),
+            TCP_SEQUENCE
+        );
+        assert_eq!(
+            u32::from_be_bytes([
+                packet[tcp + 8],
+                packet[tcp + 9],
+                packet[tcp + 10],
+                packet[tcp + 11]
+            ]),
+            TCP_ACKNOWLEDGE
+        );
+        assert_eq!(packet[tcp + 12] >> 4, 5, "TCP data offset 5 words");
+        assert_eq!(packet[tcp + 13], 0x02, "TCP flags mask");
+        // The checksum verifies with the independent pseudo-header
+        // recomputation, on an even and an odd payload (the zero-padding path).
+        for payload_len in [8usize, 5] {
+            let packet =
+                build_ipv6_tcp_packet(src, dst, 1, 2, 0x10, &vec![0x5a; payload_len]).unwrap();
+            let stored = u16::from_be_bytes([packet[tcp + 16], packet[tcp + 17]]);
+            let mut segment = packet[tcp..].to_vec();
+            segment[16..18].copy_from_slice(&0u16.to_be_bytes());
+            assert_eq!(
+                reference_v6_transport_checksum(src, dst, 6, &segment),
+                stored
+            );
+        }
+        assert!(
+            build_ipv6_tcp_packet(src, dst, 1, 2, 0x02, &vec![0x5a; usize::from(u16::MAX)])
+                .is_err()
+        );
+    }
+
+    // Linux hands an ICMPv6 message to an IPPROTO_ICMPV6 raw socket without the
+    // IPv6 header; the attribution accepts a header-included shape as well and
+    // refuses anything that is not ICMPv6.
+    #[test]
+    fn icmp_type_after_ipv6_accepts_both_delivered_shapes() {
+        let src: Ipv6Addr = "fd00:100::1".parse().unwrap();
+        let dst: Ipv6Addr = "fd00:100::2".parse().unwrap();
+        let request = build_ipv6_icmp_packet(src, dst, 128, 0, &[0x5a; 16]).unwrap();
+        assert_eq!(icmp_type_after_ipv6(&request), Some(128));
+        assert_eq!(icmp_type_after_ipv6(&request[40..]), Some(128));
+        assert_eq!(icmp_type_after_ipv6(&request[..40]), None);
+        assert_eq!(icmp_type_after_ipv6(&[]), None);
+        let udp = build_ipv6_udp_packet(src, dst, 1, 2, 0, &[0x5a; 8]).unwrap();
+        assert_eq!(icmp_type_after_ipv6(&udp), None);
+    }
+
+    #[test]
+    fn icmp_recv_accepts_an_ipv6_bind_and_a_type_filter() {
+        let cli = Cli::try_parse_from([
+            "flowspec-qa",
+            "icmp-recv",
+            "--bind",
+            "fd00:100::1",
+            "--type",
+            "129",
+            "--expect",
+            "20",
+        ])
+        .expect("the icmp-recv arguments parse");
+        match cli.command {
+            Command::IcmpRecv(args) => {
+                assert_eq!(args.r#type, Some(129));
+                assert!(args.bind.is_ipv6());
+                assert_eq!(args.expect, 20);
+            }
+            _ => panic!("expected the icmp-recv subcommand"),
         }
     }
 }

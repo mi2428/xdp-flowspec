@@ -37,6 +37,8 @@ mod nlri;
 #[cfg(test)]
 pub(crate) mod fixtures;
 #[cfg(test)]
+mod gobgpd_tests;
+#[cfg(test)]
 mod tests;
 
 use action::{action_json, actions_from_pattrs};

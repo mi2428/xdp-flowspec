@@ -299,4 +299,168 @@ mod tests {
         assert_eq!(refill_span_ns(1_000_000, 0), 0);
         assert_eq!(refill_tokens(NS_PER_SEC, 1000, 0), 0);
     }
+
+    // --- boundary audit (F080-07) -----------------------------------------
+    //
+    // The tests above prove the folding equals the widened product on ordinary
+    // intervals. These pin the edges the shipped `take_tokens` relies on but
+    // never exercises: the 31-year second cap, the whole-second shortcut that
+    // skips the remainder, the two ceiling clamps in the horizon step, and the
+    // f32 input boundary where the model's zero (discard-all) begins.
+
+    /// The second count is capped at `NS_PER_SEC - 1` (31 years), and the cap
+    /// is inclusive in the elapsed value: one nanosecond, one second and the
+    /// largest representable instant past it credit the same tokens.
+    ///
+    /// The shipped burst is one second of the rate (`per_sec.max(1500)`), so a
+    /// bucket in service is already full after one second and the cap is
+    /// unreachable there. That is exactly why the model's doc calls the cap a
+    /// bound on a burst that would take longer than 31 years to fill: it keeps
+    /// the multiply inside `u64` for a bucket written around the model.
+    #[test]
+    fn the_elapsed_second_cap_is_inclusive_and_saturates() {
+        let burst = u64::MAX;
+        let cap = NS_PER_SEC * (NS_PER_SEC - 1);
+        assert_eq!(refill_tokens(cap, 1, burst), NS_PER_SEC - 1);
+        assert_eq!(refill_tokens(cap + 1, 1, burst), NS_PER_SEC - 1);
+        assert_eq!(refill_tokens(cap + NS_PER_SEC, 1, burst), NS_PER_SEC - 1);
+        assert_eq!(refill_tokens(u64::MAX, 1, burst), NS_PER_SEC - 1);
+        // Below the cap the widened product still decides; the clamp is the
+        // only place the folding differs from it.
+        let below = cap - NS_PER_SEC;
+        let want = (u128::from(below) / u128::from(NS_PER_SEC)) as u64;
+        assert_eq!(refill_tokens(below, 1, burst), want);
+    }
+
+    /// The whole-second term saturating at the burst returns before the
+    /// sub-second remainder is folded in, and that shortcut still equals the
+    /// widened product: the fractional part of an interval the whole second
+    /// already filled must not add a token past the burst.
+    #[test]
+    fn a_whole_second_that_reaches_the_burst_short_circuits() {
+        // A 1 kB/s rule's burst is one second of it; 1.5 s idle from empty
+        // fills the bucket in the whole-second term alone.
+        let burst = 1_000u64;
+        assert_eq!(refill_tokens(1_500_000_000, 1_000, burst), burst);
+        let want =
+            (1_500_000_000u128 * 1_000 / u128::from(NS_PER_SEC)).min(u128::from(burst)) as u64;
+        assert_eq!(want, burst, "the fixture must reach the burst");
+        // Just above the burst the remainder is what completes it: 1 s + 0.5 s
+        // at 1000 B/s credits 1000, then 500, in a 1500-token bucket.
+        assert_eq!(refill_tokens(1_000_000_000, 1_000, 1_500), 1_000);
+        assert_eq!(refill_tokens(1_500_000_000, 1_000, 1_500), 1_500);
+        assert_eq!(refill_tokens(1_500_000_000, 1_000, u64::MAX), 1_500);
+    }
+
+    /// The horizon step clamps both operands to [`MAX_RATE`], so a token count
+    /// or a rate a bucket carries from outside the model cannot wrap the
+    /// multiply (a 128-bit product would need the `__multi3` helper the eBPF
+    /// runtime lacks).
+    #[test]
+    fn the_horizon_step_clamps_tokens_and_rate_at_the_ceiling() {
+        // A full burst at the ceiling is exactly one second of time.
+        assert_eq!(refill_span_ns(MAX_RATE, MAX_RATE), NS_PER_SEC);
+        // Above the ceiling in either operand the step stays that second.
+        assert_eq!(refill_span_ns(u64::MAX, MAX_RATE), NS_PER_SEC);
+        assert_eq!(refill_span_ns(MAX_RATE, MAX_RATE + 1), NS_PER_SEC);
+        assert_eq!(refill_span_ns(u64::MAX, MAX_RATE + 1), NS_PER_SEC);
+        // The smallest rate is the longest step: one token buys one second.
+        assert_eq!(refill_span_ns(1, 1), NS_PER_SEC);
+        // No tokens and no rate buy no time, and neither divides.
+        assert_eq!(refill_span_ns(0, 1), 0);
+        assert_eq!(refill_span_ns(MAX_RATE, 0), 0);
+        // The ceiling is the largest token count whose product is one u64.
+        assert!(u128::from(MAX_RATE) * u128::from(NS_PER_SEC) <= u128::from(u64::MAX));
+    }
+
+    /// The two invariants the shipped `take_tokens` relies on hold across a
+    /// matrix of elapse/rate/burst edges: a credit never exceeds its burst and
+    /// the horizon step never runs past the elapsed time it was computed from,
+    /// so `last_ns` can never pass `now` and stall the bucket.
+    #[test]
+    fn credit_is_bounded_by_the_burst_and_the_step_by_the_elapsed_time() {
+        let rates = [1u64, 7, 1_000, 65_536, MAX_RATE / 3, MAX_RATE];
+        let bursts = [1u64, 1_500, 65_536, MAX_RATE, u64::MAX];
+        let elapsed = [
+            1u64,
+            999_999_999,
+            NS_PER_SEC,
+            1_500_000_000,
+            NS_PER_SEC * 3_600,
+            NS_PER_SEC * (NS_PER_SEC - 1),
+            u64::MAX,
+        ];
+        for rate in rates {
+            for burst in bursts {
+                for elapsed in elapsed {
+                    let credit = refill_tokens(elapsed, rate, burst);
+                    assert!(
+                        credit <= burst,
+                        "rate={rate} burst={burst} elapsed={elapsed} credit={credit}"
+                    );
+                    let step = refill_span_ns(credit, rate);
+                    assert!(
+                        step <= elapsed,
+                        "rate={rate} burst={burst} elapsed={elapsed} credit={credit} step={step}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The model's input domain splits at exactly one unit per second: the wire
+    /// decode refuses every positive rate the integer decode would floor to
+    /// zero (the 0.7.0 sub-1 rejection — zero means discard-all, so accepting a
+    /// slow rate would turn the operator's limit into a blackhole) and accepts
+    /// 1.0 and its immediate successor in f32.
+    ///
+    /// The data plane's own decode (`engine::rate_to_u64`) is the twin of this
+    /// boundary: it floors 1.0 and the next f32 to one token and the immediate
+    /// predecessor to zero, which is why the rejection is exact at this bit.
+    #[test]
+    fn the_wire_decode_parts_company_at_exactly_one_unit_per_second() {
+        use crate::nlri::parse_action_ec;
+        use crate::wire::{FsAction, NlriError, ACT_TRAFFIC_RATE, ACT_TRAFFIC_RATE_PKTS};
+
+        fn ec(sub: u8, rate: f32) -> [u8; 8] {
+            let mut bytes = [0u8; 8];
+            bytes[0] = 0x80;
+            bytes[1] = sub;
+            bytes[4..8].copy_from_slice(&rate.to_bits().to_be_bytes());
+            bytes
+        }
+        let below = f32::from_bits(1.0f32.to_bits() - 1);
+        let above = f32::from_bits(1.0f32.to_bits() + 1);
+        assert!(below < 1.0 && above > 1.0);
+
+        assert_eq!(
+            parse_action_ec(&ec(ACT_TRAFFIC_RATE, 1.0)).unwrap(),
+            FsAction::TrafficRate { bytes_per_sec: 1.0 }
+        );
+        assert_eq!(
+            parse_action_ec(&ec(ACT_TRAFFIC_RATE, above)).unwrap(),
+            FsAction::TrafficRate {
+                bytes_per_sec: above,
+            }
+        );
+        assert_eq!(
+            parse_action_ec(&ec(ACT_TRAFFIC_RATE_PKTS, above)).unwrap(),
+            FsAction::TrafficRatePackets { pps: above }
+        );
+        // Both rate forms refuse at the same bit, with the sub-1 rejection
+        // rather than the non-finite one.
+        for sub in [ACT_TRAFFIC_RATE, ACT_TRAFFIC_RATE_PKTS] {
+            assert_eq!(
+                parse_action_ec(&ec(sub, below)).unwrap_err(),
+                NlriError::RateBelowOne,
+                "the largest f32 below 1.0 must be refused, not floored to a discard"
+            );
+        }
+        // Zero keeps its RFC 8955 §7.1 discard-all meaning: it is the only
+        // rate the integer model may floor to zero.
+        assert_eq!(
+            parse_action_ec(&ec(ACT_TRAFFIC_RATE, 0.0)).unwrap(),
+            FsAction::TrafficRate { bytes_per_sec: 0.0 }
+        );
+    }
 }

@@ -786,6 +786,81 @@ mod tests {
         assert!(!unmarked(&entry_of(&isf), &base_pkt()));
     }
 
+    // RFC 8955 §4.2.2.12 Figure 4 names four bits, and the parser derives FF
+    // and LF from the MF/offset pair the same way for both families (parse.rs:
+    // offset 0 with MF set is FF, a non-zero offset with MF clear is LF, and
+    // every non-first fragment also carries IsF). The mask-normalization tests
+    // above cover DF only and S19 drives IsF alone, so this pins the two bits a
+    // fragmenting sender actually produces: FF selects the first fragment and
+    // nothing else, LF selects the last fragment and nothing else, and a middle
+    // fragment (IsF without LF) is the shape that separates LF from IsF.
+    #[test]
+    fn fragment_first_and_last_bitmask_semantics() {
+        fn frag_rule(family: Family, bit: u8) -> FsRuleEntry {
+            entry_of(&fs_of_family(
+                family,
+                &[ComponentSpec::pairs(
+                    T_FRAGMENT,
+                    &[Pair {
+                        op: OP_MATCH | OP_END,
+                        value: u64::from(bit),
+                    }],
+                )
+                .unwrap()],
+            ))
+        }
+        fn shaped(family: Family, frag_bits: u8) -> PacketView {
+            let mut pkt = base_pkt();
+            pkt.family = family;
+            pkt.frag_bits = frag_bits;
+            pkt
+        }
+        for family in [Family::Ipv4, Family::Ipv6] {
+            // What each packet shape carries. An IPv4 datagram that is not a
+            // fragment is exactly DF and a fragment never is (RFC 791 makes DF
+            // and MF mutually exclusive); IPv6 has no DF bit at all (RFC 8956
+            // §3.6 ignores bit 0), so a whole IPv6 datagram carries none.
+            let whole = if family == Family::Ipv4 { FRAG_DF } else { 0 };
+            let shapes = [
+                ("first fragment", FRAG_FF),
+                ("middle fragment", FRAG_ISF),
+                ("last fragment", FRAG_ISF | FRAG_LF),
+                ("whole datagram", whole),
+            ];
+            let ff = frag_rule(family, FRAG_FF);
+            let lf = frag_rule(family, FRAG_LF);
+            let isf = frag_rule(family, FRAG_ISF);
+            // One row per mask, one column per shape.
+            let want_ff = [true, false, false, false];
+            let want_lf = [false, false, true, false];
+            let want_isf = [false, true, true, false];
+            for (column, (shape, bits)) in shapes.iter().enumerate() {
+                let pkt = shaped(family, *bits);
+                assert_eq!(
+                    unmarked(&ff, &pkt),
+                    want_ff[column],
+                    "{family:?} FF on {shape}"
+                );
+                assert_eq!(
+                    unmarked(&lf, &pkt),
+                    want_lf[column],
+                    "{family:?} LF on {shape}"
+                );
+                assert_eq!(
+                    unmarked(&isf, &pkt),
+                    want_isf[column],
+                    "{family:?} IsF on {shape}"
+                );
+            }
+            // The two fragment-selector bits are disjoint: a first fragment is
+            // never also "don't fragment".
+            assert!(
+                !unmarked(&frag_rule(family, FRAG_DF), &shaped(family, FRAG_FF)),
+                "{family:?} a DF rule must not select the first fragment"
+            );
+        }
+    }
+
     // The S14 VM scenario's wire bytes: a dst-port AND-bit range installed
     // from raw NLRI must match the middle of the range and nothing else.
     #[test]

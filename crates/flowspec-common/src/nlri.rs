@@ -60,10 +60,14 @@ fn parse_prefix(typ: u8, body: &[u8], family: Family) -> Result<(ComponentSpec, 
     }
     let mut pattern = [0u8; 16];
     pattern[..plen].copy_from_slice(&body[pos..pos + plen]);
-    if family == Family::Ipv6 && plen > 0 {
-        // RFC 8956 §3.1: padding bits MUST be 0 on encoding and MUST be
-        // ignored on decoding. Zero them here so a decoded prefix re-encodes
-        // to the canonical bytes whatever the peer sent.
+    if plen > 0 {
+        // The bits of the final partial octet above the prefix length MUST be
+        // zero on encoding (RFC 8955 §4.2.2.1 for IPv4, RFC 8956 §3.1 for the
+        // IPv6 offset form) and are ignored on decoding. Zero them here so a
+        // decoded prefix re-encodes to the canonical bytes whatever the peer
+        // sent: one policy then has one identity in the store's byte-equality
+        // duplicate check, matching the matcher, which never reads those
+        // bits (the trie key masks them the same way).
         let used = usize::from(len - offset);
         let rem = used % 8;
         if rem != 0 {
@@ -151,7 +155,8 @@ fn validate_pair_constraints(
 /// Apply the RFC decode rules that transform (not reject) an operand: DSCP
 /// values beyond the 6 code points are treated as 0 (§4.2.2.11), and the
 /// fragment bitmask's undefined bits are ignored (§4.2.2.12 Figure 4; the
-/// IPv6 operand has no DF bit, RFC 8956 §3.6 Figure 1).
+/// IPv6 operand has no DF bit, RFC 8956 §3.6 Figure 1) — except that a mask
+/// left empty is rejected as malformed for either family.
 fn normalize_pair_values(
     typ: u8,
     comp: &mut ComponentSpec,
@@ -165,16 +170,32 @@ fn normalize_pair_values(
                     Family::Ipv4 => u64::from(FRAG_DF | FRAG_ISF | FRAG_FF | FRAG_LF),
                     Family::Ipv6 => u64::from(FRAG_ISF | FRAG_FF | FRAG_LF),
                 };
-                // RFC 8956 §3.6 Figure 1 reserves bit 0. A fragment operand
-                // that normalizes to an empty mask would match every packet
-                // (m=1) or none (m=0) instead of the fragment class it meant,
-                // so it is malformed rather than an always-true component.
-                if family == Family::Ipv6 && pair.value == 0 {
+                // Reserved bits are ignored on decode — 4-7 for IPv4
+                // (§4.2.2.12 Figure 4) and bit 0 for IPv6 (§3.6 Figure 1) —
+                // but a mask left empty names no fragment class, so m=1
+                // would match every packet and m=0 none. That is malformed
+                // rather than an always-true component, and the JSON ingest
+                // path refuses the same operands.
+                if pair.value == 0 {
                     return Err(NlriError::BadValue);
                 }
             }
             _ => {}
         }
+        // Canonical operand width: one policy must have one identity, and a
+        // peer may encode a value in any width that holds it (gobgpd v4.11.0
+        // preserves the width it received, 0.8.0 T080-21). Shrink every pair
+        // to the shortest operand that carries its value; the value
+        // zero-extends, so the matcher's comparison is unchanged while the
+        // re-encode and the store's byte-equality duplicate check see one
+        // form. The flow label is the exception: its SHOULD encoding is 4
+        // octets (RFC 8956 §3.7), so the canonical width is 4 in both
+        // directions and a narrower operand widens to it.
+        let len_bits = match typ {
+            T_FLOW_LABEL => 2u8,
+            _ => Pair::minimal_len_bits(pair.value),
+        };
+        pair.op = (pair.op & !OP_LEN_MASK) | (len_bits << OP_LEN_SHIFT);
     }
     Ok(())
 }
@@ -1137,38 +1158,59 @@ mod tests {
     }
 
     // RFC 8955 §4.2.1.1: len=11 encodes an 8-octet operand, and re-encoding
-    // it must not shift a u64 by 64 (debug panic / release mis-check).
+    // it must not shift a u64 by 64 (debug panic / release mis-check). The
+    // width canonicalization keeps a genuinely 8-octet value 8 octets wide
+    // and shrinks a zero-padded narrow value to its minimal form.
     #[test]
     fn eight_octet_operand_roundtrip() {
-        for framed in [
-            [0x0a, 0x0a, 0xb1, 0, 0, 0, 0, 0, 0, 0, 0],
-            [0x0a, 0x0a, 0xb1, 0, 0, 0, 0, 0, 0, 0, 0x01],
-        ] {
-            let (fs, consumed) = parse_nlri_frame(&framed, Family::Ipv4).unwrap();
-            assert_eq!(consumed, framed.len());
-            let pair = fs.components[0].pairs[0];
-            assert_eq!(ComponentSpec::pair_value_len(pair.op), 8);
-            assert_eq!(pair.value, u64::from(framed[10]));
-            let mut out = [0u8; 32];
-            let n = write_nlri_frame(&fs, &mut out).unwrap();
-            assert_eq!(&out[..n], &framed[..]);
-        }
-    }
-
-    // RFC 8955 §4.2.1.2 Figure 3: the second reserved zero bit (0x04, the
-    // numeric lt position) is ignored on decoding and re-encoded as 0, so the
-    // canonical form wins the RFC 8955 §5.1 memcmp ordering.
-    #[test]
-    fn bitmask_reserved_bit_is_dropped() {
-        let framed = [0x03, 0x09, 0x84, 0x02];
+        let framed = [
+            0x0a, 0x0a, 0xb1, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+        ];
         let (fs, consumed) = parse_nlri_frame(&framed, Family::Ipv4).unwrap();
         assert_eq!(consumed, framed.len());
         let pair = fs.components[0].pairs[0];
-        assert_eq!(pair.op, OP_END);
-        assert_eq!(pair.value, 0x02);
-        let mut out = [0u8; 16];
+        assert_eq!(ComponentSpec::pair_value_len(pair.op), 8);
+        assert_eq!(pair.value, 0x0102_0304_0506_0708);
+        let mut out = [0u8; 32];
         let n = write_nlri_frame(&fs, &mut out).unwrap();
-        assert_eq!(&out[..n], &[0x03, 0x09, 0x80, 0x02]);
+        assert_eq!(&out[..n], &framed[..]);
+
+        // a value the 8-octet operand zero-pads collapses to the minimal
+        // width, so the padded and the narrow advertisement are one identity
+        let padded = [0x0a, 0x0a, 0xb1, 0, 0, 0, 0, 0, 0, 0, 0x01];
+        let (fs, _) = parse_nlri_frame(&padded, Family::Ipv4).unwrap();
+        let pair = fs.components[0].pairs[0];
+        assert_eq!(ComponentSpec::pair_value_len(pair.op), 1);
+        assert_eq!(pair.value, 1);
+        let mut out = [0u8; 32];
+        let n = write_nlri_frame(&fs, &mut out).unwrap();
+        assert_eq!(&out[..n], &[0x03, 0x0a, 0x81, 0x01]);
+    }
+
+    // RFC 8955 §4.2.2.9/§4.2.2.12: types 9 and 12 take bitmask_op only, so the
+    // second reserved-zero bit (0x04, numeric_op's lt) marks a numeric
+    // comparison this component cannot carry. Reinterpreting it as a mask test
+    // would change the meaning the peer encoded, so decode refuses it.
+    #[test]
+    fn bitmask_lt_position_is_rejected() {
+        let framed = [0x03, 0x09, 0x84, 0x02];
+        assert_eq!(
+            parse_nlri_frame(&framed, Family::Ipv4).unwrap_err(),
+            NlriError::BadValue
+        );
+        // the same bit on the fragment component, and combined with the NOT
+        // bit so only 0x04 separates it from a legal bitmask op
+        for framed in [[0x03, 0x0c, 0x84, 0x02], [0x03, 0x0c, 0x86, 0x02]] {
+            assert_eq!(
+                parse_nlri_frame(&framed, Family::Ipv4).unwrap_err(),
+                NlriError::BadValue,
+                "framed={framed:02x?}"
+            );
+        }
+        // the bitmask NOT+M shape with the same operand still decodes
+        let (fs, _) = parse_nlri_frame(&[0x03, 0x0c, 0x83, 0x02], Family::Ipv4).unwrap();
+        assert_eq!(fs.components[0].pairs[0].op, OP_END | OP_NOT | OP_MATCH);
+        assert_eq!(fs.components[0].pairs[0].value, 0x02);
     }
 
     // RFC 8956 §3.1: padding bits MUST be 0 on encoding and are ignored on
@@ -1201,10 +1243,61 @@ mod tests {
             &out[..n],
             &[0x08, 0x02, 0x68, 0x41, 0x24, 0x68, 0xac, 0xf1, 0x34]
         );
-        // IPv4 prefixes keep their operand bytes as received.
+        // IPv4 prefixes take the same cleanup: the /20's junk low nibble is
+        // masked off, so the dirty form decodes to the clean one.
         let v4 = [0x05, 0x01, 0x14, 0xc0, 0x00, 0x0f];
         let (fs, _) = parse_nlri_frame(&v4, Family::Ipv4).unwrap();
-        assert_eq!(fs.components[0].prefix.pattern[2], 0x0f);
+        assert_eq!(fs.components[0].prefix.pattern[2], 0x00);
+        let mut out = [0u8; 16];
+        let n = write_nlri_frame(&fs, &mut out).unwrap();
+        assert_eq!(&out[..n], &[0x05, 0x01, 0x14, 0xc0, 0x00, 0x00]);
+    }
+
+    // Finding F080-10: one policy must have one identity. A prefix advertised
+    // with junk in the bits above its length and an operand wider than its
+    // value needs must decode to the same Flowspec as the clean form, so the
+    // store's byte-equality duplicate check sees one policy where the peer
+    // (and gobgpd, which preserves operand widths — 0.8.0 T080-21) may have
+    // sent two.
+    #[test]
+    fn non_canonical_wire_forms_decode_to_the_canonical_entry() {
+        // the audit's example: dst 192.0.2.15 with the /20's low nibble set
+        // (0x2f) next to the clean encoding of the same /20 (0x20), tcp,
+        // port 25
+        let junk = [
+            0x0b, 0x01, 0x14, 0xc0, 0x00, 0x2f, 0x03, 0x81, 0x06, 0x04, 0x81, 0x19,
+        ];
+        let clean = [
+            0x0b, 0x01, 0x14, 0xc0, 0x00, 0x20, 0x03, 0x81, 0x06, 0x04, 0x81, 0x19,
+        ];
+        let (fs_junk, _) = parse_nlri_frame(&junk, Family::Ipv4).unwrap();
+        let (fs_clean, _) = parse_nlri_frame(&clean, Family::Ipv4).unwrap();
+        assert_eq!(fs_junk, fs_clean);
+        let mut out = [0u8; 32];
+        let n = write_nlri_frame(&fs_junk, &mut out).unwrap();
+        assert_eq!(&out[..n], &clean[..]);
+
+        // dst port 80 in the 2-octet operand form equals the 1-octet form
+        let wide = [0x04, 0x05, 0x91, 0x00, 0x50];
+        let narrow = [0x03, 0x05, 0x81, 0x50];
+        let (fs_wide, _) = parse_nlri_frame(&wide, Family::Ipv4).unwrap();
+        let (fs_narrow, _) = parse_nlri_frame(&narrow, Family::Ipv4).unwrap();
+        assert_eq!(fs_wide, fs_narrow);
+
+        // the 4-octet encoding of port 80 equals the 1-octet form
+        let four_octet = [0x06, 0x04, 0xa1, 0x00, 0x00, 0x00, 0x50];
+        let (fs_four, _) = parse_nlri_frame(&four_octet, Family::Ipv4).unwrap();
+        let narrow_port = [0x03, 0x04, 0x81, 0x50];
+        let (fs_narrow_port, _) = parse_nlri_frame(&narrow_port, Family::Ipv4).unwrap();
+        assert_eq!(fs_four, fs_narrow_port);
+
+        // the flow label keeps the SHOULD 4-octet width (RFC 8956 §3.7), so
+        // a narrow operand widens to the same identity
+        let narrow_fl = [0x03, 0x0d, 0x81, 0x2a];
+        let (fs_fl, _) = parse_nlri_frame(&narrow_fl, Family::Ipv6).unwrap();
+        let mut out = [0u8; 16];
+        let n = write_nlri_frame(&fs_fl, &mut out).unwrap();
+        assert_eq!(&out[..n], &[0x06, 0x0d, 0xa1, 0x00, 0x00, 0x00, 0x2a]);
     }
 
     // RFC 8956 §3.6 Figure 1: bit 0 is reserved. A mask that normalizes to 0
@@ -1223,6 +1316,47 @@ mod tests {
         let composite = [0x03, 0x0c, 0x81, 0x05];
         let (fs, _) = parse_nlri_frame(&composite, Family::Ipv6).unwrap();
         assert_eq!(fs.components[0].pairs[0].value, u64::from(FRAG_FF));
+    }
+
+    // RFC 8955 §4.2.2.12 Figure 4 reserves bits 4-7 of the IPv4 fragment
+    // mask, so an operand built only from them normalizes to an empty mask:
+    // m=1 then matches every packet and m=0 matches none. Both are refused
+    // for IPv4 exactly as for IPv6, matching the JSON ingest rules.
+    #[test]
+    fn v4_fragment_mask_normalization() {
+        // m=1 over an empty mask matches every packet of the family
+        let only_reserved = [0x03, 0x0c, 0x81, 0x10];
+        assert_eq!(
+            parse_nlri_frame(&only_reserved, Family::Ipv4).unwrap_err(),
+            NlriError::BadValue
+        );
+        // m=0 over an empty mask matches no packet
+        let empty_not_match = [0x03, 0x0c, 0x80, 0x00];
+        assert_eq!(
+            parse_nlri_frame(&empty_not_match, Family::Ipv4).unwrap_err(),
+            NlriError::BadValue
+        );
+        // the same operands stay refused under IPv6
+        assert_eq!(
+            parse_nlri_frame(&only_reserved, Family::Ipv6).unwrap_err(),
+            NlriError::BadValue
+        );
+        assert_eq!(
+            parse_nlri_frame(&empty_not_match, Family::Ipv6).unwrap_err(),
+            NlriError::BadValue
+        );
+        // every bit the IPv4 operand can express still decodes
+        for (operand, want) in [
+            (0x01u8, FRAG_DF),
+            (0x02, FRAG_ISF),
+            (0x04, FRAG_FF),
+            (0x08, FRAG_LF),
+            (0x0f, FRAG_DF | FRAG_ISF | FRAG_FF | FRAG_LF),
+        ] {
+            let framed = [0x03, 0x0c, 0x81, operand];
+            let (fs, _) = parse_nlri_frame(&framed, Family::Ipv4).unwrap();
+            assert_eq!(fs.components[0].pairs[0].value, u64::from(want));
+        }
     }
 
     // RFC 8956 §3.7: the flow label is a 20-bit field; decode keeps accepting

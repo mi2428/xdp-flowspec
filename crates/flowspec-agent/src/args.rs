@@ -5,13 +5,25 @@ use anyhow::{anyhow, bail, Context, Result};
 
 pub(crate) const DEFAULT_SOCKET: &str = "/run/flowspec/agent.sock";
 
+/// Seconds between the hook watchdog's liveness checks; the default catches a
+/// detached interface within one scrape interval of the exporter (10s) while
+/// staying far below the operator's page threshold.
+pub(crate) const DEFAULT_HOOK_WATCH_SECS: u64 = 5;
+
+/// Where the watchdog publishes its per-interface verdicts; the exporter
+/// reads the same path by default.
+pub(crate) const DEFAULT_HOOK_STATE: &str = "/run/flowspec/hooks.json";
+
 pub(crate) const USAGE: &str = "\
-usage: flowspec-agent --iface <IF> [--iface <IF> ...] [--vrf-table PATH] [--xdp-mode native|generic] [--socket PATH] [--redirect-table PATH] [--log-level LEVEL]
+usage: flowspec-agent --iface <IF> [--iface <IF> ...] [--vrf-table PATH] [--xdp-mode native|generic] [--socket PATH] [--pin-dir PATH] [--hook-watch-secs SECS] [--hook-state PATH] [--redirect-table PATH] [--log-level LEVEL]
 
   --iface <IF>           interface carrying the XDP and TC programs (required, repeatable)
   --vrf-table <PATH>     JSON VRF inventory: iface-to-VRF and RD-to-VRF; see README
   --xdp-mode <MODE>      native (driver XDP) or generic (SKB XDP); default generic
   --socket <PATH>        control socket; default /run/flowspec/agent.sock
+  --pin-dir <PATH>       bpffs directory the FS-FIB maps are pinned under; default /sys/fs/bpf/flowspec
+  --hook-watch-secs <SECS>  seconds between hook liveness checks; 0 disables the watchdog; default 5
+  --hook-state <PATH>    JSON file the watchdog publishes its per-interface verdicts to; default /run/flowspec/hooks.json
   --redirect-table <PATH> JSON route-target table for redirect actions; see README
   --log-level <LEVEL>    tracing filter or level; default info (RUST_LOG wins)
 ";
@@ -28,6 +40,12 @@ pub(crate) struct Args {
     pub(crate) ifaces: Vec<String>,
     pub(crate) xdp_mode: XdpModeChoice,
     pub(crate) socket: PathBuf,
+    /// The pin root this agent owns; None keeps the packaged default.
+    pub(crate) pin_dir: Option<PathBuf>,
+    /// Seconds between the hook watchdog's liveness checks; 0 disables it.
+    pub(crate) hook_watch_secs: u64,
+    /// Where the watchdog publishes its per-interface verdicts.
+    pub(crate) hook_state: PathBuf,
     pub(crate) vrf_table: Option<PathBuf>,
     pub(crate) redirect_table: Option<PathBuf>,
     pub(crate) log_level: String,
@@ -40,6 +58,9 @@ impl Args {
             ifaces: Vec::new(),
             xdp_mode: XdpModeChoice::Generic,
             socket: PathBuf::from(DEFAULT_SOCKET),
+            pin_dir: None,
+            hook_watch_secs: DEFAULT_HOOK_WATCH_SECS,
+            hook_state: PathBuf::from(DEFAULT_HOOK_STATE),
             vrf_table: None,
             redirect_table: None,
             log_level: "info".to_owned(),
@@ -50,6 +71,15 @@ impl Args {
                 Some("--iface") => ifaces.push(value(&mut raw, "--iface")?),
                 Some("--xdp-mode") => args.xdp_mode = parse_mode(&value(&mut raw, "--xdp-mode")?)?,
                 Some("--socket") => args.socket = PathBuf::from(value(&mut raw, "--socket")?),
+                Some("--pin-dir") => {
+                    args.pin_dir = Some(PathBuf::from(value(&mut raw, "--pin-dir")?))
+                }
+                Some("--hook-watch-secs") => {
+                    args.hook_watch_secs = parse_secs(&value(&mut raw, "--hook-watch-secs")?)?
+                }
+                Some("--hook-state") => {
+                    args.hook_state = PathBuf::from(value(&mut raw, "--hook-state")?)
+                }
                 Some("--vrf-table") => {
                     args.vrf_table = Some(PathBuf::from(value(&mut raw, "--vrf-table")?))
                 }
@@ -86,6 +116,11 @@ fn parse_mode(text: &str) -> Result<XdpModeChoice> {
     }
 }
 
+fn parse_secs(text: &str) -> Result<u64> {
+    text.parse::<u64>()
+        .map_err(|_| anyhow!("--hook-watch-secs {text:?} is not a whole number of seconds"))
+}
+
 /// A path an operator configures through the environment, as the packaged
 /// units do (an empty value, which `Environment=NAME=` sets, is unset).
 pub(crate) fn env_path(name: &str) -> Option<PathBuf> {
@@ -101,14 +136,24 @@ fn path_from_env(value: Option<OsString>) -> Option<PathBuf> {
 /// `attach` reports the missing interface.
 pub(crate) fn check_interface(iface: &str) -> Result<()> {
     let name = CString::new(iface).context("--iface contains a NUL byte")?;
-    // SAFETY: `name` is a valid NUL-terminated string for the duration of the
-    // call, which is the only requirement of if_nametoindex.
-    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
-    if index == 0 {
+    if ifindex_of_c(&name).is_none() {
         return Err(std::io::Error::last_os_error())
             .with_context(|| format!("--iface {iface:?} is not a local interface"));
     }
     Ok(())
+}
+
+/// The interface's current ifindex (None: the name is not local). The hook
+/// watchdog compares this against the index the startup attach bound.
+pub(crate) fn ifindex_of(iface: &str) -> Option<u32> {
+    ifindex_of_c(&CString::new(iface).ok()?)
+}
+
+fn ifindex_of_c(name: &CString) -> Option<u32> {
+    // SAFETY: `name` is a valid NUL-terminated string for the duration of
+    // the call, which is the only requirement of if_nametoindex.
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    (index != 0).then_some(index)
 }
 
 #[cfg(test)]
@@ -127,7 +172,10 @@ mod tests {
         assert_eq!(args.socket, PathBuf::from(DEFAULT_SOCKET));
         assert_eq!(args.vrf_table, None);
         assert_eq!(args.redirect_table, None);
+        assert_eq!(args.pin_dir, None);
         assert_eq!(args.log_level, "info");
+        assert_eq!(args.hook_watch_secs, DEFAULT_HOOK_WATCH_SECS);
+        assert_eq!(args.hook_state, PathBuf::from(DEFAULT_HOOK_STATE));
     }
 
     #[test]
@@ -184,6 +232,15 @@ mod tests {
     }
 
     #[test]
+    fn pin_dir_overrides_the_pin_root() {
+        let args = parse(&["--iface", "eth0", "--pin-dir", "/sys/fs/bpf/flowspec-blue"]).unwrap();
+        assert_eq!(
+            args.pin_dir,
+            Some(PathBuf::from("/sys/fs/bpf/flowspec-blue"))
+        );
+    }
+
+    #[test]
     fn missing_iface_is_rejected() {
         let err = parse(&["--xdp-mode", "native"]).unwrap_err();
         assert!(err.to_string().contains("--iface is required"), "{err}");
@@ -232,5 +289,42 @@ mod tests {
     fn check_interface_rejects_an_embedded_nul() {
         let err = check_interface("eth\0").unwrap_err();
         assert!(err.to_string().contains("NUL byte"), "{err}");
+    }
+
+    #[test]
+    fn the_hook_watchdog_defaults_to_five_seconds_and_the_run_state_file() {
+        let args = parse(&["--iface", "eth0"]).unwrap();
+        assert_eq!(args.hook_watch_secs, 5);
+        assert_eq!(args.hook_state, PathBuf::from(DEFAULT_HOOK_STATE));
+    }
+
+    #[test]
+    fn the_hook_watchdog_flags_take_values() {
+        let args = parse(&[
+            "--iface",
+            "eth0",
+            "--hook-watch-secs",
+            "1",
+            "--hook-state",
+            "/tmp/hooks.json",
+        ])
+        .unwrap();
+        assert_eq!(args.hook_watch_secs, 1);
+        assert_eq!(args.hook_state, PathBuf::from("/tmp/hooks.json"));
+    }
+
+    #[test]
+    fn a_non_numeric_hook_watch_secs_is_rejected() {
+        let err = parse(&["--iface", "eth0", "--hook-watch-secs", "soon"]).unwrap_err();
+        assert!(
+            err.to_string().contains("not a whole number of seconds"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn zero_disables_the_hook_watchdog() {
+        let args = parse(&["--iface", "eth0", "--hook-watch-secs", "0"]).unwrap();
+        assert_eq!(args.hook_watch_secs, 0);
     }
 }

@@ -118,6 +118,10 @@ struct FakeAgent {
     rds: Arc<Mutex<HashMap<String, String>>>,
     /// Commits to refuse before accepting one (an unwritable data plane).
     fail_commits: Arc<AtomicUsize>,
+    /// Dels to refuse before accepting one (an agent that will not take the
+    /// removal); the refusal carries `rd_not_bound`, the wire code a rule that
+    /// exists without the named RD coverage gets.
+    fail_dels: Arc<AtomicUsize>,
     /// While set, every dump is refused (an agent that cannot answer a read).
     fail_dumps: Arc<AtomicBool>,
     /// The `default` instance's staged set after every non-dump request: a
@@ -159,12 +163,14 @@ impl FakeAgent {
         let instances: Instances = Arc::new(Mutex::new(instances));
         let rds: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(rds));
         let fail_commits = Arc::new(AtomicUsize::new(0));
+        let fail_dels = Arc::new(AtomicUsize::new(0));
         let fail_dumps = Arc::new(AtomicBool::new(false));
         let staged_log: Arc<Mutex<Vec<Vec<RuleJson>>>> = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&requests);
         let shared_instances = Arc::clone(&instances);
         let shared_rds = Arc::clone(&rds);
         let shared_fail_commits = Arc::clone(&fail_commits);
+        let shared_fail_dels = Arc::clone(&fail_dels);
         let shared_fail_dumps = Arc::clone(&fail_dumps);
         let shared_staged_log = Arc::clone(&staged_log);
         let server = tokio::spawn(async move {
@@ -202,6 +208,7 @@ impl FakeAgent {
                         answer_del(
                             &shared_instances,
                             &shared_rds,
+                            &shared_fail_dels,
                             *rule_id,
                             vrf.as_deref(),
                             rd.as_deref(),
@@ -261,6 +268,7 @@ impl FakeAgent {
             instances,
             rds,
             fail_commits,
+            fail_dels,
             fail_dumps,
             staged_log,
             server,
@@ -336,8 +344,46 @@ impl FakeAgent {
         }
     }
 
+    /// The agent restarting over its pins, as the store's adoption sees it: the
+    /// rule ids a previous process knew are gone and the published rules come
+    /// back in slot order from `first`. With `keep_rds` false the pin set
+    /// predates the RD table, so every rule comes back without its coverage and
+    /// the dump re-emits each NLRI flat and without its safi marker — the shape
+    /// the rehydration had before the RD table existed.
+    async fn rehydrate(&self, vrf: &str, first: u32, keep_rds: bool) {
+        let mut instances = self.instances.lock().await;
+        let instance = instances
+            .get_mut(vrf)
+            .expect("the fake agent serves that instance");
+        let mut next = first;
+        let mut active = BTreeMap::new();
+        let mut rds = BTreeMap::new();
+        for (old_id, mut rule) in std::mem::take(&mut instance.active) {
+            if !keep_rds {
+                rule.nlri_hex = policy(&rule);
+                rule.safi = None;
+            }
+            active.insert(next, rule);
+            if keep_rds {
+                if let Some(coverage) = instance.active_rds.remove(&old_id) {
+                    rds.insert(next, coverage);
+                }
+            }
+            next += 1;
+        }
+        instance.active = active;
+        instance.active_rds = rds;
+        instance.staged = instance.active.clone();
+        instance.staged_rds = instance.active_rds.clone();
+        instance.next_id = next;
+    }
+
     fn fail_next_commit(&self) {
         self.fail_commits.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn fail_next_del(&self) {
+        self.fail_dels.fetch_add(1, Ordering::SeqCst);
     }
 
     async fn break_dumps(&self) {
@@ -399,6 +445,19 @@ async fn answer_add(
     if adds <= reject_adds {
         return Response::err("invalid_rule", "injected failure");
     }
+    // The real store refuses a rate the data plane would run as discard-all
+    // (crates/flowspec-agent/src/action.rs): the rule is invalid, which is
+    // neither a full table nor a duplicate, so the adapter's retry paths do
+    // not cover it.
+    if rule.actions.iter().any(|action| {
+        action.kind == "rate-limit" && action.bytes_per_sec.is_some_and(|rate| rate < 1.0)
+    }) {
+        return Response::err(
+            "invalid_rule",
+            "rate-limit bytes_per_sec must be a finite rate of at least 1.0 B/s; use {\"kind\":\"discard\"} to drop all matching traffic",
+        )
+        .with_vrf(&target);
+    }
     let rd = rule_rd(rule);
     if let Some((held, covered)) = instance
         .staged
@@ -450,9 +509,11 @@ async fn answer_add(
     Response::ok_with_rule_id(rule_id).with_vrf(&target)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn answer_del(
     instances: &Instances,
     rds: &Arc<Mutex<HashMap<String, String>>>,
+    fail_dels: &AtomicUsize,
     rule_id: u32,
     vrf: Option<&str>,
     rd: Option<&str>,
@@ -468,6 +529,10 @@ async fn answer_del(
     let Some(instance) = instances.get_mut(&target) else {
         return Response::err("unknown_vrf", format!("no VRF instance named {target:?}"));
     };
+    if fail_dels.load(Ordering::SeqCst) > 0 {
+        fail_dels.fetch_sub(1, Ordering::SeqCst);
+        return Response::err("rd_not_bound", "injected removal failure").with_vrf(&target);
+    }
     let Some(staged) = instance.staged.get(&rule_id) else {
         return Response::err(
             "unknown_rule",
@@ -479,11 +544,14 @@ async fn answer_del(
         Some(rd) => {
             let covered = instance.staged_rds.get_mut(&rule_id);
             let Some(covered) = covered else {
-                return Response::err("unknown_rule", format!("rule {rule_id} covers no RD"));
+                return Response::err(
+                    "rd_not_bound",
+                    format!("rule {rule_id} covers no route distinguisher"),
+                );
             };
             let Some(position) = covered.iter().position(|bound| bound == rd) else {
                 return Response::err(
-                    "unknown_rule",
+                    "rd_not_bound",
                     format!("rule {rule_id} does not cover route distinguisher {rd}"),
                 );
             };
@@ -720,6 +788,19 @@ fn del_vpn_rule(rule_id: u32, vrf: &str, rd: &str) -> Request {
     }
 }
 
+/// The staged removal a VPN replacement sends: it shares the replacement's
+/// commit, so the store's same-match refusal (F080-02) never sees the old rule
+/// published next to the new policy it is being replaced by (F080-30).
+fn staged_del_vpn_rule(rule_id: u32, vrf: &str, rd: &str) -> Request {
+    Request::DelRule {
+        rule_id,
+        vrf: Some(vrf.to_owned()),
+        rd: Some(rd.to_owned()),
+        force: false,
+        commit: false,
+    }
+}
+
 fn commit() -> Request {
     Request::Commit {
         vrf: Some(DEFAULT_VRF.to_owned()),
@@ -777,12 +858,127 @@ async fn changed_actions_replace_the_rule() {
         .await;
     assert_eq!(
         agent.requests().await,
-        vec![add_rule(rule_of(&route(2_000.0))), del_rule(1), commit(),],
-        "the new rule is staged before the old rule's removal, and one commit publishes both"
+        vec![
+            // The withdrawal is staged first: the store's add-time refusal
+            // reads the staged set, and a same-match rule with a different
+            // action list is refused while it is still staged (F080-02).
+            // Staging the removal first frees the match, and the cycle's one
+            // commit lands the withdrawal and the new policy together.
+            del_rule(1),
+            add_rule(rule_of(&route(2_000.0))),
+            commit(),
+        ],
+        "the withdrawal is staged before the new rule, and one commit publishes both"
     );
     let published = agent.published().await;
     assert_eq!(published.len(), 1);
     assert_eq!(published[0].actions, rule_of(&route(2_000.0)).actions);
+}
+
+// given: a rate-limited rule the adapter installed, and a replacement whose
+//        rate the agent refuses (below 1 B/s, which the data plane would run
+//        as discard-all)
+// when: the poll cycle reconciles the replacement
+// then: the withdrawal the cycle had already staged is undone, so the one
+//       commit publishes the working rule instead of removing it
+#[tokio::test]
+async fn a_refused_replacement_restores_the_rule_it_had_staged_for_removal() {
+    let agent = FakeAgent::start(0);
+    let client = agent.client();
+    let mut reconciler = Reconciler::new(None);
+
+    reconciler
+        .apply(&client, &[route(1_000.0)], Family::Ipv4)
+        .await;
+    assert_eq!(agent.published().await.len(), 1);
+    agent.requests().await;
+
+    reconciler.apply(&client, &[route(0.5)], Family::Ipv4).await;
+    assert_eq!(
+        agent.requests().await,
+        vec![
+            // the withdrawal is staged first, because the store refuses the
+            // new policy while the old rule still holds the match; the refused
+            // add then stages the old rule's policy back, so the commit lands
+            // the removal and the restore together
+            del_rule(1),
+            add_rule(rule_of(&route(0.5))),
+            add_rule(rule_of(&route(1_000.0))),
+            commit(),
+        ],
+        "a refused replacement commits the working rule back, never its removal"
+    );
+    let published = agent.published().await;
+    assert_eq!(
+        published.len(),
+        1,
+        "the working rule still polices: {published:?}"
+    );
+    assert_eq!(published[0].actions, rule_of(&route(1_000.0)).actions);
+    let unsatisfied = reconciler.unsatisfied_summary();
+    assert_eq!(
+        unsatisfied.len(),
+        1,
+        "the identity is reported: {unsatisfied:?}"
+    );
+    assert!(
+        unsatisfied[0].1.contains("rate-limit"),
+        "the refusal is named, not swallowed: {unsatisfied:?}"
+    );
+
+    // the next poll retries the same refused replacement and keeps the policy
+    // again, so the restore is a steady state rather than a one-poll repair
+    agent.requests().await;
+    reconciler.apply(&client, &[route(0.5)], Family::Ipv4).await;
+    let published = agent.published().await;
+    assert_eq!(published.len(), 1, "{published:?}");
+    assert_eq!(published[0].actions, rule_of(&route(1_000.0)).actions);
+}
+
+// given: a VPN discard rule installed in blue, and the snapshot replacing it
+//        with a sub-1 rate the agent refuses
+// when: the adapter replaces the rule (the withdrawal staged first, the add
+//       refused)
+// then: the refused add stages the old rule's policy back, so the desired
+//       table keeps the discard and no later commit of this instance drops a
+//       rule the snapshot still advertises; the refusal is named
+#[tokio::test]
+async fn a_refused_vpn_replacement_restores_the_rule_it_had_staged_for_removal() {
+    let agent = vpn_agent(0);
+    let route = vpn_route(1, "192.168.100.0");
+    let mut reconciler = Reconciler::new(None);
+    poll_vpn(&mut reconciler, &agent, std::slice::from_ref(&route)).await;
+    assert_eq!(agent.published_in("blue").await.len(), 1);
+    agent.requests().await;
+
+    let replacement = vpn_route_with_rate(1, "192.168.100.0", 0.5);
+    poll_vpn(&mut reconciler, &agent, std::slice::from_ref(&replacement)).await;
+    assert_eq!(
+        agent.requests().await,
+        vec![
+            staged_del_vpn_rule(1, "blue", "as2:65000:1"),
+            committed_add_rule(vpn_rule_of(&replacement)),
+            add_rule(vpn_rule_of(&route)),
+        ],
+        "a refused replacement stages the working rule back, never its removal alone"
+    );
+    let published = agent.published_in("blue").await;
+    assert_eq!(published.len(), 1, "{published:?}");
+    assert_eq!(published[0], vpn_rule_of(&route));
+    let unsatisfied = reconciler.unsatisfied_summary();
+    assert_eq!(unsatisfied.len(), 1, "{unsatisfied:?}");
+    assert!(
+        unsatisfied[0].1.contains("rate-limit"),
+        "the refusal is named, not swallowed: {unsatisfied:?}"
+    );
+
+    // the next poll retries the same refused replacement and keeps the policy
+    // again, so the restore is a steady state rather than a one-poll repair
+    agent.requests().await;
+    poll_vpn(&mut reconciler, &agent, std::slice::from_ref(&replacement)).await;
+    let published = agent.published_in("blue").await;
+    assert_eq!(published.len(), 1, "{published:?}");
+    assert_eq!(published[0], vpn_rule_of(&route));
 }
 
 // given: a rule advertised with one action set and installed by the adapter
@@ -795,7 +991,6 @@ async fn a_replacement_never_stages_a_deletion_of_the_advertised_rule() {
     let agent = FakeAgent::start(0);
     let client = agent.client();
     let mut reconciler = Reconciler::new(None);
-    let hex = nlri_of(&route(1_000.0));
 
     reconciler
         .apply(&client, &[route(1_000.0)], Family::Ipv4)
@@ -808,12 +1003,22 @@ async fn a_replacement_never_stages_a_deletion_of_the_advertised_rule() {
             .apply(&client, &[route(rate)], Family::Ipv4)
             .await;
         agent.requests().await;
+        // The replacement stages the old rule's withdrawal BEFORE the new
+        // policy, so the staged working area holds the pair transiently and
+        // the cycle's one commit lands both in a single flip. The commit
+        // refuses a desired table that would publish the RFC 8955 §5.1
+        // ambiguity (two same-match rules with different action lists), so
+        // no snapshot ever holds the pair and the published set always
+        // enforces exactly the advertised rule.
         for snapshot in agent.staged_snapshots().await {
-            assert!(
+            let conflicting = snapshot.iter().any(|one| {
                 snapshot
                     .iter()
-                    .any(|rule| rule.nlri_hex.as_deref() == Some(hex.as_str())),
-                "a commit landing now would publish a deletion of an advertised rule (rate {rate}): {snapshot:?}"
+                    .any(|other| one.nlri_hex == other.nlri_hex && one.actions != other.actions)
+            });
+            assert!(
+                !conflicting,
+                "a commit landing now would publish the RFC 8955 §5.1 ambiguity (rate {rate}): {snapshot:?}"
             );
         }
         let published = agent.published().await;
@@ -909,12 +1114,11 @@ async fn a_full_table_withdraws_the_old_rule_then_commits_the_replacement() {
     assert_eq!(
         agent.requests().await,
         vec![
-            add_rule(rule_of(&route(2_000.0))),
             del_rule(1),
             add_rule(rule_of(&route(2_000.0))),
             commit(),
         ],
-        "the full table rejects the replacement, the withdrawal frees its slot, and the one commit publishes both"
+        "the withdrawal is staged first, and the one commit publishes the replacement over the freed slot"
     );
     let published = agent.published().await;
     assert_eq!(published.len(), 2, "the table stays full: {published:?}");
@@ -1229,8 +1433,8 @@ async fn a_cycle_publishes_every_staged_change_with_one_commit() {
     assert_eq!(
         requests,
         vec![
-            add_rule(rule_of(&route(2_000.0))),
             del_rule(1),
+            add_rule(rule_of(&route(2_000.0))),
             add_rule(rule_of(&third_route())),
             del_rule(2),
             commit(),
@@ -1569,10 +1773,10 @@ async fn a_changed_vpn_action_set_replaces_the_rule_in_its_instance() {
     assert_eq!(
         agent.requests().await,
         vec![
+            staged_del_vpn_rule(1, "blue", "as2:65000:1"),
             committed_add_rule(vpn_rule_of(&replacement)),
-            del_vpn_rule(1, "blue", "as2:65000:1"),
         ],
-        "the new rule commits before the old one is withdrawn, and both are scoped to blue"
+        "the withdrawal is staged before the new policy so the store's same-match refusal never fires, and the add's one commit publishes both together"
     );
     let published = agent.published_in("blue").await;
     assert_eq!(
@@ -1819,4 +2023,568 @@ async fn a_failed_dump_withdraws_nothing() {
         "the healed poll finds the rule unchanged"
     );
     assert!(reconciler.unsatisfied.is_empty());
+}
+
+// F080-30: a replacement has only landed when the old id is really gone. The
+// withdrawal is staged with the replacement's commit, so a refusal of the
+// staged withdrawal (or a dump that still lists the old id) means both
+// policies enforce - the replacement must report that unenforced state and
+// retry on later polls instead of logging the replacement as landed.
+#[tokio::test]
+async fn a_vpn_replacement_is_landed_only_when_the_old_id_is_verified_gone() {
+    let agent = vpn_agent(0);
+    let mut reconciler = Reconciler::new(None);
+    let prefix = "192.168.100.0";
+
+    poll_vpn(
+        &mut reconciler,
+        &agent,
+        std::slice::from_ref(&vpn_route(1, prefix)),
+    )
+    .await;
+    assert_eq!(agent.published_in("blue").await.len(), 1);
+    agent.requests().await;
+
+    let replacement = vpn_route_with_rate(1, prefix, 1_000.0);
+    let replacement_rule = vpn_rule_of(&replacement);
+    let hex = replacement_rule.nlri_hex.clone().expect("a hex");
+    agent.fail_next_del();
+    poll_vpn(&mut reconciler, &agent, std::slice::from_ref(&replacement)).await;
+
+    assert_eq!(
+        agent.requests().await,
+        vec![
+            staged_del_vpn_rule(1, "blue", "as2:65000:1"),
+            committed_add_rule(replacement_rule.clone()),
+        ],
+        "the withdrawal is staged before the new policy and the refused staging leaves the old rule policing"
+    );
+    assert_eq!(
+        agent.published_in("blue").await.len(),
+        2,
+        "the refused withdrawal leaves the old rule policing alongside the replacement"
+    );
+    let reason = reconciler
+        .unsatisfied
+        .get(&hex)
+        .expect("the unlanded replacement is reported");
+    assert!(
+        reason.contains("still enforce"),
+        "the reason names the old rule still enforcing: {reason}"
+    );
+
+    // the next poll retries the withdrawal and only then reports the
+    // replacement as landed
+    poll_vpn(&mut reconciler, &agent, std::slice::from_ref(&replacement)).await;
+    assert_eq!(
+        agent.requests().await,
+        vec![del_vpn_rule(1, "blue", "as2:65000:1")],
+        "the retried withdrawal names the same instance and RD"
+    );
+    let published = agent.published_in("blue").await;
+    assert_eq!(
+        published,
+        vec![replacement_rule],
+        "the old id is gone and only the replacement enforces"
+    );
+    assert!(
+        reconciler.unsatisfied.is_empty(),
+        "the replacement is landed after the retry: {:?}",
+        reconciler.unsatisfied
+    );
+}
+
+/// A SAFI-134 path whose route distinguisher cannot be read: the NLRI is a
+/// VpnFlowSpec carrying no RD, so `rd_from_api` refuses it.
+fn vpn_route_without_rd(prefix: &str) -> api::Path {
+    api::Path {
+        nlri: Some(api::Nlri {
+            nlri: Some(api::nlri::Nlri::VpnFlowSpec(api::VpnFlowSpecNlri {
+                rd: None,
+                rules: vec![prefix_rule(1, prefix, 24, 0)],
+            })),
+        }),
+        ..api::Path::default()
+    }
+}
+
+// given: an unadvertised VPN rule, next to a readable path and one path whose
+//        route distinguisher cannot be read
+// when: the first poll runs
+// then: the sweep stays off for the whole poll: the unadvertised rule keeps
+//       enforcing and the readable path installs
+#[tokio::test]
+async fn an_unreadable_rd_keeps_the_startup_sweep_off() {
+    let agent = vpn_agent(0);
+    let stale = vpn_rule_of(&vpn_route(9, "198.51.100.0"));
+    agent.install_as_other_client("blue", &stale).await;
+    let mut reconciler = Reconciler::new(None);
+
+    let advertised = vpn_route(1, "192.168.100.0");
+    let unreadable = vpn_route_without_rd("203.0.113.0");
+    poll_vpn(&mut reconciler, &agent, &[advertised, unreadable]).await;
+
+    let requests = agent.requests().await;
+    assert!(
+        !requests.iter().any(|request| matches!(
+            request,
+            Request::DelRule { vrf, .. } if vrf.as_deref() == Some("blue")
+        )),
+        "one unreadable RD must keep the sweep off the whole poll: {requests:?}"
+    );
+    let published = agent.published_in("blue").await;
+    assert_eq!(
+        published.len(),
+        2,
+        "the unadvertised rule keeps enforcing and the readable path installs: {published:?}"
+    );
+}
+
+// given: the startup sweep cannot withdraw an unadvertised VPN rule because
+//        the store refuses the del
+// when: later polls run
+// then: the withdrawal is retried at the top of each poll until it lands, and
+//       only a round without failures clears the sweep
+#[tokio::test]
+async fn a_failed_sweep_withdrawal_is_retried_until_it_lands() {
+    let agent = vpn_agent(0);
+    let stale = vpn_rule_of(&vpn_route(9, "198.51.100.0"));
+    agent.install_as_other_client("blue", &stale).await;
+    let mut reconciler = Reconciler::new(None);
+    let advertised = vpn_route(1, "192.168.100.0");
+    let del = del_vpn_rule(1, "blue", "as2:65000:9");
+
+    agent.fail_next_del();
+    poll_vpn(&mut reconciler, &agent, std::slice::from_ref(&advertised)).await;
+    assert_eq!(
+        agent.requests().await,
+        vec![del.clone(), committed_add_rule(vpn_rule_of(&advertised)),],
+        "the sweep attempts the withdrawal and the poll installs the advertised rule"
+    );
+    assert_eq!(
+        agent.published_in("blue").await.len(),
+        2,
+        "the refused del leaves the stale rule enforcing"
+    );
+
+    agent.fail_next_del();
+    poll_vpn(&mut reconciler, &agent, std::slice::from_ref(&advertised)).await;
+    assert_eq!(
+        agent.requests().await,
+        vec![del.clone()],
+        "the failed withdrawal is retried at the top of the next poll"
+    );
+
+    poll_vpn(&mut reconciler, &agent, std::slice::from_ref(&advertised)).await;
+    assert_eq!(agent.requests().await, vec![del], "the retry lands");
+    assert_eq!(agent.published_in("blue").await.len(), 1);
+
+    poll_vpn(&mut reconciler, &agent, std::slice::from_ref(&advertised)).await;
+    assert!(
+        agent.requests().await.is_empty(),
+        "a sweep that finished clean leaves later polls alone"
+    );
+}
+
+// given: an adapter installed a SAFI-133 rule and then restarted, and the
+//        route was withdrawn from BGP while it was down
+// when: the restarted adapter's first poll runs
+// then: the ownership state the previous process persisted proves the rule,
+//       and the first poll sweeps it
+#[tokio::test]
+async fn a_restarted_adapter_sweeps_a_safi_133_rule_withdrawn_while_it_was_down() {
+    let agent = FakeAgent::start(0);
+    let client = agent.client();
+
+    let mut first = Reconciler::new(None);
+    let state = first.state_dir().to_path_buf();
+    first.apply(&client, &[route(1_000.0)], Family::Ipv4).await;
+    assert_eq!(agent.published().await.len(), 1);
+    agent.requests().await;
+    drop(first);
+
+    let mut restarted = Reconciler::new(None);
+    restarted.set_state_dir(&state);
+    restarted.apply(&client, &[], Family::Ipv4).await;
+
+    assert_eq!(
+        agent.requests().await,
+        vec![del_rule(1), commit()],
+        "the restarted adapter's first poll sweeps the rule the snapshot no longer advertises"
+    );
+    assert!(agent.published().await.is_empty());
+}
+
+// given: a rule an operator installed while no adapter ran, with no ownership
+//        proof anywhere
+// when: a fresh adapter's first poll runs against an empty snapshot
+// then: the sweep leaves the rule published: the adapter cannot prove it
+//       installed it, so it never withdraws it
+#[tokio::test]
+async fn the_safi_133_sweep_spares_a_rule_it_cannot_prove_it_installed() {
+    let agent = FakeAgent::start(0);
+    let client = agent.client();
+    let operator = rule_of(&other_route());
+    agent.install_as_other_client(DEFAULT_VRF, &operator).await;
+
+    let mut reconciler = Reconciler::new(None);
+    reconciler.apply(&client, &[], Family::Ipv4).await;
+
+    assert!(
+        agent.requests().await.is_empty(),
+        "a SAFI-133 rule without ownership proof is never swept"
+    );
+    assert_eq!(agent.published().await, vec![operator]);
+}
+
+// given: the adapter restarted while its rule was still advertised
+// when: the restarted adapter reconciles and BGP later withdraws the route
+// then: the persisted ownership proof still names the rule, and the restarted
+//       adapter withdraws it
+#[tokio::test]
+async fn a_restarted_adapter_still_withdraws_its_own_rule_when_bgp_withdraws_it() {
+    let agent = FakeAgent::start(0);
+    let client = agent.client();
+
+    let mut first = Reconciler::new(None);
+    let state = first.state_dir().to_path_buf();
+    first.apply(&client, &[route(1_000.0)], Family::Ipv4).await;
+    agent.requests().await;
+    drop(first);
+
+    let mut restarted = Reconciler::new(None);
+    restarted.set_state_dir(&state);
+    restarted
+        .apply(&client, &[route(1_000.0)], Family::Ipv4)
+        .await;
+    let poll = agent.requests().await;
+    assert!(
+        poll.is_empty(),
+        "the restarted adapter adopts the still-advertised rule from the dump: {poll:?}"
+    );
+
+    restarted.apply(&client, &[], Family::Ipv4).await;
+    assert_eq!(
+        agent.requests().await,
+        vec![del_rule(1), commit()],
+        "the persisted ownership proof lets the restarted adapter withdraw the rule"
+    );
+    assert!(agent.published().await.is_empty());
+}
+
+/// The recorded-id fallback of [`Reconciler::state_for`] is what lets one
+/// identity recognise the rule the dump frames with another RD. An agent
+/// restart renumbers rule ids, so the id a previous poll recorded can name some
+/// other rule now: reading it back would bind the identity to a policy it does
+/// not enforce and leave the real rule unswept.
+#[test]
+fn a_stale_recorded_id_does_not_name_the_identitys_rule() {
+    let identity = vpn_rule_of(&vpn_route(1, "192.168.100.0"));
+    let hex = identity
+        .nlri_hex
+        .clone()
+        .expect("a VPN rule frames its NLRI");
+    let mut reconciler = Reconciler::new(None);
+    reconciler.installed.insert(
+        hex.clone(),
+        Installed {
+            vrf: "blue".to_owned(),
+            rule_id: 1,
+            rd: Some("as2:65000:1".to_owned()),
+            own: true,
+            unowned_ids: Vec::new(),
+        },
+    );
+    let rows = |rule: RuleJson, rds: Vec<String>| {
+        View::new(
+            "blue".to_owned(),
+            vec![DumpedRule {
+                rule_id: 1,
+                rule,
+                vrf: "blue".to_owned(),
+                rds,
+                staged_by: None,
+            }],
+        )
+    };
+
+    // id 1 names another policy: the fallback must not claim it is this
+    // identity's rule
+    let other = rows(
+        vpn_rule_of(&vpn_route(1, "198.51.100.0")),
+        vec!["as2:65000:1".to_owned()],
+    );
+    assert!(
+        reconciler.state_for(&hex, &other).is_none(),
+        "a recorded id whose row publishes another policy is not this identity's rule"
+    );
+
+    // id 1 names the same policy body under another RD: that is this
+    // identity's rule, framed with the first RD it shares
+    let shared = rows(
+        vpn_rule_of(&vpn_route(2, "192.168.100.0")),
+        vec!["as2:65000:2".to_owned()],
+    );
+    let state = reconciler
+        .state_for(&hex, &shared)
+        .expect("the same policy body under another RD is this identity's rule");
+    assert_eq!(state.rule_id, 1);
+}
+
+// given: an adapter installed a SAFI-134 rule and the agent restarted over its
+//        pins, so the rule came back under another id
+// when: the adapter reconciles the still-advertised route and BGP later
+//       withdraws it
+// then: the binding names the id the restarted agent hands out and the
+//       withdrawal removes that rule
+#[tokio::test]
+async fn a_restarted_adapter_withdraws_the_renumbered_vpn_rule() {
+    let agent = vpn_agent(0);
+    let route = vpn_route(1, "192.168.100.0");
+    let mut first = Reconciler::new(None);
+    let state = first.state_dir().to_path_buf();
+    poll_vpn(&mut first, &agent, std::slice::from_ref(&route)).await;
+    assert_eq!(agent.published_in("blue").await.len(), 1);
+    drop(first);
+    agent.requests().await;
+
+    // the pinned agent restarting: the rule is the same, its id is not
+    agent.rehydrate("blue", 7, true).await;
+
+    let mut restarted = Reconciler::new(None);
+    restarted.set_state_dir(&state);
+    poll_vpn(&mut restarted, &agent, std::slice::from_ref(&route)).await;
+    assert!(
+        agent.requests().await.is_empty(),
+        "the rehydrated rule is adopted from the dump, not re-installed"
+    );
+    let hex = vpn_rule_of(&route)
+        .nlri_hex
+        .expect("a VPN rule frames its NLRI");
+    assert_eq!(
+        restarted.installed[&hex].rule_id, 7,
+        "the binding names the id the restarted agent hands out"
+    );
+
+    poll_vpn(&mut restarted, &agent, &[]).await;
+    assert_eq!(
+        agent.requests().await,
+        vec![del_vpn_rule(7, "blue", "as2:65000:1")],
+        "the withdrawal names the renumbered id, not the pre-restart one"
+    );
+    assert!(agent.published_in("blue").await.is_empty());
+}
+
+// given: two RDs over one instance state one policy, the adapter installed it,
+//        and the agent restarted so the rule is published under a new id with
+//        the dump framing it with the first RD only
+// when: a restarted adapter reconciles the second RO's route
+// then: the duplicate the agent answers is still this adapter's own, through
+//       the durable proof, so the later withdrawal deletes it
+#[tokio::test]
+async fn a_restarted_adapter_keeps_a_duplicate_identity_owned_through_the_proof() {
+    let agent = FakeAgent::start_vrf(0, MAX_RULES, &[("blue", &["as2:65000:1", "as2:65000:2"])]);
+    let first_rd = vpn_route(1, "192.168.100.0");
+    let second_rd = vpn_route(2, "192.168.100.0");
+    let mut first = Reconciler::new(None);
+    let state = first.state_dir().to_path_buf();
+    poll_vpn(&mut first, &agent, &[first_rd.clone(), second_rd.clone()]).await;
+    assert_eq!(
+        agent.published_in("blue").await.len(),
+        1,
+        "both RDs are one rule"
+    );
+    drop(first);
+    agent.requests().await;
+
+    agent.rehydrate("blue", 5, true).await;
+
+    let mut restarted = Reconciler::new(None);
+    restarted.set_state_dir(&state);
+    poll_vpn(
+        &mut restarted,
+        &agent,
+        &[first_rd.clone(), second_rd.clone()],
+    )
+    .await;
+    let hex = vpn_rule_of(&second_rd)
+        .nlri_hex
+        .expect("a VPN rule frames its NLRI");
+    assert!(
+        restarted.installed[&hex].own,
+        "the identity the agent answered as a duplicate is still the adapter's own"
+    );
+
+    poll_vpn(&mut restarted, &agent, &[]).await;
+    // the stale set is a map iteration, so the two identities are withdrawn in
+    // no set order: compare what each del named, sorted
+    let mut withdrawn: Vec<(u32, Option<String>)> = agent
+        .requests()
+        .await
+        .into_iter()
+        .filter_map(|request| match request {
+            Request::DelRule { rule_id, rd, .. } => Some((rule_id, rd)),
+            _ => None,
+        })
+        .collect();
+    withdrawn.sort();
+    assert_eq!(
+        withdrawn,
+        vec![
+            (5, Some("as2:65000:1".to_owned())),
+            (5, Some("as2:65000:2".to_owned())),
+        ],
+        "both identities are withdrawn, one RD at a time"
+    );
+    assert!(agent.published_in("blue").await.is_empty());
+}
+
+// given: the agent restarted over a pin set that predates the RD table, so the
+//        rule came back without the coverage its identity names
+// when: BGP withdraws the route before the adapter's next poll re-states it
+// then: the withdrawal falls back to the id-scoped del instead of failing on
+//       the missing RD forever, and the rule leaves the dump
+#[tokio::test]
+async fn a_withdrawal_after_an_agent_restart_does_not_stop_at_a_missing_rd() {
+    let agent = vpn_agent(0);
+    let route = vpn_route(1, "192.168.100.0");
+    let mut reconciler = Reconciler::new(None);
+    poll_vpn(&mut reconciler, &agent, std::slice::from_ref(&route)).await;
+    agent.requests().await;
+
+    agent.rehydrate("blue", 1, false).await;
+
+    poll_vpn(&mut reconciler, &agent, &[]).await;
+    assert_eq!(
+        agent.requests().await,
+        vec![
+            del_vpn_rule(1, "blue", "as2:65000:1"),
+            Request::DelRule {
+                rule_id: 1,
+                vrf: Some("blue".to_owned()),
+                rd: None,
+                force: false,
+                commit: true,
+            },
+        ],
+        "the RD-scoped del is refused and the withdrawal falls back to the id"
+    );
+    assert!(
+        agent.published_in("blue").await.is_empty(),
+        "the rule must not keep policing under a coverage the agent does not hold"
+    );
+}
+
+/// An operator's published SAFI-134 rule the adapter holds no ownership proof
+/// for, plus the identical BGP route the peer advertises: the first poll
+/// adopts the operator's rule as the identity's binding from the dump.
+async fn adopt_the_operators_rule(agent: &FakeAgent, reconciler: &mut Reconciler) -> api::Path {
+    let operators = vpn_rule_of(&vpn_route(1, "192.0.2.0"));
+    agent.install_as_other_client("blue", &operators).await;
+    let peer = vpn_route(1, "192.0.2.0");
+    poll_vpn(reconciler, agent, std::slice::from_ref(&peer)).await;
+    assert!(
+        agent.requests().await.is_empty(),
+        "the adopt poll finds the rule unchanged"
+    );
+    peer
+}
+
+// given: the agent publishes a rule an operator installed, and the peer
+//        advertises the identical route
+// when: the poll binds the identity to the operator's rule from the dump, and
+//       BGP later withdraws the route
+// then: the adopted binding is never withdrawn: the operator's rule is not
+//       this adapter's to delete
+#[tokio::test]
+async fn an_adopted_identity_is_never_withdrawn_when_bgp_withdraws_the_duplicate() {
+    let agent = vpn_agent(0);
+    let mut reconciler = Reconciler::new(None);
+    let peer = adopt_the_operators_rule(&agent, &mut reconciler).await;
+    agent.requests().await;
+
+    let mut withdrawn = peer;
+    withdrawn.is_withdraw = true;
+    poll_vpn(&mut reconciler, &agent, &[withdrawn]).await;
+
+    assert!(
+        agent.requests().await.is_empty(),
+        "a BGP withdrawal must not delete the rule this adapter only adopted: {:?}",
+        agent.requests().await
+    );
+}
+
+// given: the agent publishes a rule an operator installed, and the peer
+//        advertises the identical route, which it later withdraws (F080-09)
+// when: the polls run
+// then: the operator's rule survives the withdrawal of its duplicate and no
+//       later poll touches it
+#[tokio::test]
+async fn the_operators_rule_survives_a_bgp_withdrawal_of_the_peers_duplicate() {
+    let agent = vpn_agent(0);
+    let mut reconciler = Reconciler::new(None);
+    let peer = adopt_the_operators_rule(&agent, &mut reconciler).await;
+
+    let mut withdrawn = peer.clone();
+    withdrawn.is_withdraw = true;
+    poll_vpn(&mut reconciler, &agent, &[withdrawn]).await;
+    agent.requests().await;
+
+    poll_vpn(&mut reconciler, &agent, &[]).await;
+    assert!(
+        agent.requests().await.is_empty(),
+        "later polls leave the surviving rule alone: {:?}",
+        agent.requests().await
+    );
+    assert_eq!(
+        agent.published_in("blue").await,
+        vec![vpn_rule_of(&peer)],
+        "the operator's rule outlives the BGP withdrawal of its duplicate"
+    );
+}
+
+// given: the agent publishes a rule an operator installed, and the snapshot
+//        states the same NLRI with different actions
+// when: the adapter replaces its own rule next to it, and later polls clean
+//       up interrupted replacements
+// then: the unproven rule is never deleted, neither by the replacement nor by
+//       the duplicate cleanup
+#[tokio::test]
+async fn a_replacement_leaves_a_rule_it_cannot_prove_it_installed() {
+    let agent = FakeAgent::start(0);
+    let client = agent.client();
+    let mut reconciler = Reconciler::new(None);
+    let operators = rule_of(&route(1_000.0));
+    agent.install_as_other_client(DEFAULT_VRF, &operators).await;
+
+    reconciler
+        .apply(&client, &[route(2_000.0)], Family::Ipv4)
+        .await;
+    let requests = agent.requests().await;
+    assert!(
+        !requests.iter().any(|request| matches!(
+            request,
+            Request::DelRule { rule_id, .. } if *rule_id == 1
+        )),
+        "the replacement must not delete the rule this adapter did not install: {requests:?}"
+    );
+    assert_eq!(
+        agent.published().await.len(),
+        2,
+        "the replacement is installed next to the operator's rule"
+    );
+
+    agent.requests().await;
+    reconciler
+        .apply(&client, &[route(2_000.0)], Family::Ipv4)
+        .await;
+    let requests = agent.requests().await;
+    assert!(
+        !requests.iter().any(|request| matches!(
+            request,
+            Request::DelRule { rule_id, .. } if *rule_id == 1
+        )),
+        "the interrupted-replacement cleanup must leave the unproven rule published: {requests:?}"
+    );
+    assert_eq!(agent.published().await.len(), 2);
 }

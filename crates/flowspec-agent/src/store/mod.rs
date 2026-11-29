@@ -33,8 +33,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use flowspec_common::fib::{
-    FsRuleEntry, StatsKind, ACTION_REDIRECT, CONTAIN_ROW_CANDIDATES, CONTAIN_ROW_CAPPED,
-    CONTAIN_ROW_FALLBACKS, CONTAIN_STATS_ROWS, MAP_REDIR, MAX_ACTIONS, MAX_RULES,
+    rule_precedence, FsRuleEntry, StatsKind, ACTION_REDIRECT, CONTAIN_ROW_CANDIDATES,
+    CONTAIN_ROW_CAPPED, CONTAIN_ROW_FALLBACKS, CONTAIN_STATS_ROWS, MAP_REDIR, MAX_ACTIONS,
+    MAX_RULES,
 };
 use flowspec_common::proto::{rd_text, ContainStatsJson, DumpedRule, RuleStatsJson};
 use flowspec_common::wire::{Rd, MAX_COMPONENTS};
@@ -76,6 +77,21 @@ pub(crate) trait FibBackend: Send {
     /// Program the REDIR entries the published rule set resolves to
     /// (REDIR map key = redirect id, value = egress ifindex).
     fn write_redirects(&mut self, entries: &[(u32, u32)]) -> Result<()>;
+    /// Write the route distinguisher coverage of the rules `write_rules` just
+    /// put into `buffer` into that generation's half of the pinned slot table.
+    ///
+    /// The coverage is userspace-only state (the RD decides nothing on the data
+    /// plane, and an [`FsRuleEntry`] has no room for it), so the pin is the one
+    /// place a restarted process can find out which VPNs a rule it adopts
+    /// polices. It travels with the generation, like the rules: the store calls
+    /// this while `buffer` is still retired, so an interrupted commit leaves the
+    /// ACTIVE half's coverage next to the ACTIVE half's rules.
+    fn write_rule_rds(&mut self, buffer: u32, rds: &[Vec<Rd>]) -> Result<()>;
+    /// The RD coverage of the ACTIVE generation's first `count` slots, in slot
+    /// order: what the last commit wrote, read back before the store adopts the
+    /// pinned image. A slot the pins carry no coverage for reads as empty, which
+    /// is also the shape of a pin set written before the table existed.
+    fn read_rule_rds(&mut self, count: usize) -> Result<Vec<Vec<Rd>>>;
     /// Write the containment tables of `buffer`'s generation: each family's
     /// prefix trie (the keys the trie holds and this plan lacks are removed
     /// first), the bucket rows, and the boundaries row. The store calls this
@@ -172,9 +188,28 @@ pub(crate) enum StoreError {
     /// The policy the rule states is already held by this instance, under the
     /// carried rule id (a second RD mapped to the same VRF states it again).
     Duplicate(u32),
+    /// The instance already holds a rule matching byte-identical traffic with
+    /// a different action list, under the carried rule id.
+    ///
+    /// RFC 8955 §5.1 orders a packet's matching rules independently of the
+    /// order they were installed, and two rules with the same components have
+    /// no precedence between them: the published order falls back to the slot
+    /// id, so the action a packet gets would depend on which add arrived
+    /// first. The store refuses the second rule instead of publishing that.
+    ConflictingAction(u32),
     TableFull,
     IdExhausted,
     UnknownRule(u32),
+    /// The rule exists but does not enforce this route distinguisher, so an
+    /// RD-scoped withdrawal names no coverage it removes. Distinct from
+    /// [`StoreError::UnknownRule`] on purpose: a del that answers this must
+    /// stay a retryable failure, because calling it a withdrawal (the way an
+    /// unknown rule is) would log a VPN rule as withdrawn while it keeps
+    /// policing (F080-29).
+    RdNotBound {
+        rule_id: u32,
+        rd: Rd,
+    },
     /// The rule still enforces these route distinguishers, which the VRF table
     /// maps to this instance: deleting it would take down a policy the
     /// operator's table still imports, so the caller has to say which RD it
@@ -187,9 +222,11 @@ impl StoreError {
     pub(crate) const fn code(&self) -> &'static str {
         match self {
             Self::InvalidRule(_) | Self::Duplicate(_) => "invalid_rule",
+            Self::ConflictingAction(_) => "conflicting_action",
             Self::TableFull => "rule_table_full",
             Self::IdExhausted => "rule_id_exhausted",
             Self::UnknownRule(_) => "unknown_rule",
+            Self::RdNotBound { .. } => "rd_not_bound",
             Self::RdInUse(_) => "rd_in_use",
             Self::Backend(_) => "commit_failed",
         }
@@ -204,9 +241,17 @@ impl fmt::Display for StoreError {
                 formatter,
                 "the rule duplicates rule {rule_id} (same family, components and actions)"
             ),
+            Self::ConflictingAction(rule_id) => write!(
+                formatter,
+                "the rule matches the same traffic as rule {rule_id} (same family and components) with a different action list, so which action wins would depend on arrival order"
+            ),
             Self::TableFull => write!(formatter, "the rule table already holds {MAX_RULES} rules"),
             Self::IdExhausted => formatter.write_str("the rule id space is exhausted"),
             Self::UnknownRule(rule_id) => write!(formatter, "no staged rule with id {rule_id}"),
+            Self::RdNotBound { rule_id, rd } => write!(
+                formatter,
+                "rule {rule_id} does not enforce route distinguisher {rd}"
+            ),
             Self::RdInUse(rds) => write!(
                 formatter,
                 "the rule still enforces route distinguisher(s) {}, which the VRF table still maps: delete one RD at a time, or pass force to drop them all",
@@ -242,6 +287,11 @@ pub(crate) enum ReconcileError {
     /// A redirect action whose id the REDIR map does not hold: the data plane
     /// would redirect that traffic nowhere.
     UnresolvedRedirect { slot: usize, redirect_id: u32 },
+    /// The pinned RD table could not be read. Adopting the rules without their
+    /// coverage would hand the store a VPN rule whose dump does not frame it and
+    /// whose RD a `del` cannot name, so the startup refuses instead of serving a
+    /// half-known image.
+    Pin(anyhow::Error),
 }
 
 impl fmt::Display for ReconcileError {
@@ -255,6 +305,7 @@ impl fmt::Display for ReconcileError {
                 formatter,
                 "the published rule in slot {slot} redirects to id {redirect_id}, which the {MAP_REDIR} map does not hold"
             ),
+            Self::Pin(err) => write!(formatter, "the pinned RD coverage cannot be read: {err}"),
         }
     }
 }
@@ -400,13 +451,19 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
     /// with whatever the operator staged, instead of replacing it with a
     /// one-rule set.
     ///
-    /// The maps carry no rule id and no route distinguisher (an
-    /// [`FsRuleEntry`] has neither, and the RD is userspace-only state), so a
-    /// rehydrated rule cannot get its original id back: ids are handed out in
-    /// published slot order — which is also the slot its counters live in —
-    /// and `next_id` continues after them. A SAFI-134 rule is kept, because it
-    /// is enforcing, but its RD is gone, so `dump` shows it unframed and a
-    /// withdraw cannot name it by RD.
+    /// The maps carry no rule id (an [`FsRuleEntry`] has none), so a rehydrated
+    /// rule cannot get its original id back: ids are handed out in published
+    /// slot order — which is also the slot its counters live in — and `next_id`
+    /// continues after them.
+    ///
+    /// A SAFI-134 rule's route distinguisher coverage travels beside the rule.
+    /// It is userspace-only state the entry cannot carry, so the commit writes
+    /// it into the pinned RD table ([`FibBackend::write_rule_rds`]) and the
+    /// adoption reads the ACTIVE generation's half back: a rehydrated VPN rule
+    /// keeps framing its NLRI, keeps its `safi` marker, and a `del --rd` names
+    /// the coverage it has. A pin set written before that table existed reads
+    /// back empty, which leaves the rule enforcing without its RD — the state
+    /// the adapter repairs by re-stating the policy at its next poll.
     ///
     /// A redirect action keeps the ifindex the `REDIR` map holds, which is the
     /// pair the data plane was already redirecting to, rather than re-resolving
@@ -430,10 +487,15 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
         if entries.is_empty() {
             return Ok(0);
         }
+        let pinned_rds = self
+            .backend
+            .read_rule_rds(entries.len())
+            .map_err(ReconcileError::Pin)?;
         let mut adopted: Vec<StagedRule> = Vec::with_capacity(entries.len());
         let mut union: Vec<(u32, u32)> = Vec::new();
         let mut next_id = 1u32;
-        for entry in entries {
+        let mut with_rds = 0usize;
+        for (slot, entry) in entries.iter().enumerate() {
             let mut resolved: Vec<(u32, u32)> = Vec::new();
             for action in &entry.actions[..usize::from(entry.action_count)] {
                 if action.kind != ACTION_REDIRECT
@@ -452,10 +514,14 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
                 resolved.push((action.redirect_id, ifindex));
             }
             union.extend(resolved.iter().copied());
+            let rds = pinned_rds.get(slot).cloned().unwrap_or_default();
+            if !rds.is_empty() {
+                with_rds += 1;
+            }
             adopted.push(StagedRule {
                 id: next_id,
                 entry: *entry,
-                rds: Vec::new(),
+                rds,
                 redirects: resolved,
                 pending_redirects: Vec::new(),
                 staged_by: None,
@@ -477,8 +543,9 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
         self.undo_generation += 1;
         tracing::warn!(
             rules,
+            with_rds,
             redirects = self.active_redirects.len(),
-            "reconciled the pinned rule set: the maps carry no rule ids or route distinguishers, so ids follow the published slot order and a rehydrated SAFI-134 rule keeps enforcing without its RD"
+            "reconciled the pinned rule set: the maps carry no rule ids, so ids follow the published slot order, and the pinned RD table carried the route distinguisher coverage of {with_rds} of the {rules} rule(s)"
         );
         Ok(rules)
     }
@@ -520,26 +587,41 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
         // An exact duplicate of a rule that is staged, or still published and
         // not staged for removal, can never match traffic the original does
         // not match: it would only burn one of the MAX_RULES slots. The one
-        // exception is a second route distinguisher: the policy is already
+        // exception is a route distinguisher: the policy is already
         // enforced in this instance, and binding the RD records that the same
-        // rule polices both VPNs (so a dump shows both and a del can name
-        // one).
-        if let Some(duplicate) = self.duplicate_of(
+        // rule polices those VPNs (so a dump shows the coverage and a del can
+        // name one). That also covers the restart era (F080-29): a rehydrated
+        // rule carries no RD at all, and the snapshot's re-add binds the RD
+        // into the held rule, so a later del --rd finds it instead of
+        // refusing a coverage the rule never carried.
+        //
+        // The same match with a DIFFERENT action list is refused rather than
+        // staged: see [`HeldMatch::ConflictingAction`].
+        if let Some(held) = self.held_match(
             &prepared.entry,
             &prepared.redirects,
             &prepared.pending_redirects,
         ) {
+            let duplicate = match held {
+                HeldMatch::Duplicate(duplicate) => duplicate,
+                // Two rules that match the same traffic with different actions
+                // have no precedence between them, so the published order
+                // would decide the action by arrival. The refusal is the
+                // boundary: an operator who means to change the policy
+                // deletes the held rule first.
+                HeldMatch::ConflictingAction(held) => {
+                    return Err(StoreError::ConflictingAction(held));
+                }
+            };
             if let Some(rd) = prepared.rd {
                 if let Some(position) = self
                     .staged
                     .iter()
                     .position(|rule| rule.id == duplicate && !rule.rds.contains(&rd))
                 {
-                    if !self.staged[position].rds.is_empty() {
-                        self.staged[position].rds.push(rd);
-                        self.undo.push(StagedUndo::RdBound { id: duplicate, rd });
-                        return Ok(duplicate);
-                    }
+                    self.staged[position].rds.push(rd);
+                    self.undo.push(StagedUndo::RdBound { id: duplicate, rd });
+                    return Ok(duplicate);
                 }
             }
             return Err(StoreError::Duplicate(duplicate));
@@ -601,7 +683,7 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
             .rds
             .iter()
             .position(|bound| *bound == rd)
-            .ok_or(StoreError::UnknownRule(rule_id))?;
+            .ok_or(StoreError::RdNotBound { rule_id, rd })?;
         if self.staged[position].rds.len() == 1 {
             return self.del_rule(rule_id);
         }
@@ -836,6 +918,12 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
             "commit: writing the retired rule buffer"
         );
         self.backend.write_rules(buffer, &entries)?;
+        // The RD coverage belongs to the same generation as the rules just
+        // written: a restart reads the ACTIVE half of both tables, so an
+        // interrupted commit can never pair one set's rules with another's
+        // coverage.
+        let coverage: Vec<Vec<Rd>> = published.iter().map(|rule| rule.rds.clone()).collect();
+        self.backend.write_rule_rds(buffer, &coverage)?;
         // The containment tables belong to the same retired generation, so the
         // first packet that pins `buffer` finds the tries, the bucket rows and
         // the family boundaries that match the slots it walks. The backend
@@ -1007,34 +1095,79 @@ impl<B: FibBackend, C: Clock> RuleStore<B, C> {
         })
     }
 
-    /// The id of a staged rule with this exact entry and redirect resolution,
-    /// or of a published rule that is not staged for removal.
-    fn duplicate_of(
+    /// The staged or published rule that already holds the candidate's match,
+    /// if any, classified by whether it states the same policy.
+    ///
+    /// The staged set is consulted first, because it is the desired table: a
+    /// staged add or replacement speaks for the published rule it shadows, and
+    /// a rule staged for removal hides its published self.
+    fn held_match(
         &self,
         entry: &FsRuleEntry,
         redirects: &[(u32, u32)],
         pending_redirects: &[u32],
-    ) -> Option<u32> {
-        let same = |rule: &StagedRule| {
-            rule.entry == *entry
+    ) -> Option<HeldMatch> {
+        let classify = |rule: &StagedRule| {
+            if !same_match(&rule.entry, entry) {
+                return None;
+            }
+            if rule.entry == *entry
                 && same_redirects(
                     &rule.redirects,
                     redirects,
                     &rule.pending_redirects,
                     pending_redirects,
                 )
+            {
+                Some(HeldMatch::Duplicate(rule.id))
+            } else if !same_actions(&rule.entry, entry) {
+                Some(HeldMatch::ConflictingAction(rule.id))
+            } else {
+                // the stored and the candidate entry are identical, and they
+                // differ only in how their redirect ids resolve: the REDIR map
+                // takes one resolution per id, so `published_redirects`
+                // refuses the pair at commit if the two disagree
+                None
+            }
         };
-        self.staged
-            .iter()
-            .find(|rule| same(rule))
-            .or_else(|| {
-                self.active
-                    .iter()
-                    .filter(|active| !self.staged.iter().any(|staged| staged.id == active.id))
-                    .find(|active| same(active))
-            })
-            .map(|rule| rule.id)
+        // The staged set is the desired table, and the add-time refusal reads
+        // it alone: a rule that is in the active mirror but no longer staged
+        // is staged for removal - its pending deletion frees the match, which
+        // is what lets a replacement stage the withdrawal first, add a
+        // different action list over it, and land both in one atomic commit
+        // (the replacement flows' withdraw-first order).
+        self.staged.iter().find_map(classify)
     }
+}
+
+/// What the stored set holds for a candidate rule's match.
+enum HeldMatch {
+    /// The same rule word for word: same family, components, actions and
+    /// redirect resolutions.
+    Duplicate(u32),
+    /// The same match with a different action list, which RFC 8955 §5.1 has no
+    /// way to order.
+    ConflictingAction(u32),
+}
+
+/// Whether two entries match the same traffic, i.e. whether RFC 8955 §5.1 has
+/// any precedence to decide between them: the same family, and components that
+/// compare equal.
+///
+/// The comparison is the publication order's own: `rule_precedence` reads the
+/// fields the data plane matches on (a prefix by its offset, length and bits,
+/// a pair group by its operator and value octets), so two entries it calls
+/// equal are the ones `publish_order` can only separate by slot id.
+fn same_match(left: &FsRuleEntry, right: &FsRuleEntry) -> bool {
+    left.family == right.family && rule_precedence(left, right) == std::cmp::Ordering::Equal
+}
+
+/// Byte equality of the action half of two entries whose match is known to be
+/// equal. Actions are stored in the order the rule stated them and their order
+/// decides how they apply, so a different order is a different action list.
+fn same_actions(left: &FsRuleEntry, right: &FsRuleEntry) -> bool {
+    let count = usize::from(left.action_count);
+    left.action_count == right.action_count && left.actions[..count] == right.actions[..count]
 }
 
 /// Order-insensitive equality: two rules that resolve the same ids the same

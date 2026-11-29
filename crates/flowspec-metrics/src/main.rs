@@ -27,7 +27,7 @@ use flowspec_common::proto::{Request, Response};
 use flowspec_common::vrf::{VrfTable, DEFAULT_VRF};
 use flowspec_ctl::client;
 use flowspec_metrics::{
-    http_response, render, render_unsatisfied, request_line, VrfState, VrfStats,
+    http_response, render, render_hooks, render_unsatisfied, request_line, VrfState, VrfStats,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -48,6 +48,9 @@ struct AgentView {
     /// The gobgpd adapter's unenforced set as of the last read of its state
     /// file: one entry per advertised rule the adapter could not install.
     unsatisfied: Vec<flowspec_metrics::UnsatisfiedRule>,
+    /// The agent's hook verdicts as of the last read of its state file: one
+    /// row per watched interface.
+    hooks: Vec<flowspec_metrics::HookRow>,
 }
 
 #[derive(Debug, Parser)]
@@ -75,6 +78,10 @@ struct Args {
         default_value = "/run/flowspec/unsatisfied.json"
     )]
     unsatisfied_state: PathBuf,
+    /// The agent's hook-liveness state file, served as
+    /// `flowspec_hooks_attached{vrf,iface}`.
+    #[arg(long, value_name = "PATH", default_value = "/run/flowspec/hooks.json")]
+    hook_state: PathBuf,
     /// Seconds between polls of the agent's stats.
     #[arg(long, default_value_t = 10)]
     poll_secs: u64,
@@ -118,12 +125,14 @@ async fn main() -> Result<()> {
             .collect(),
         up_since: None,
         unsatisfied: Vec::new(),
+        hooks: Vec::new(),
     }));
     let poll = poll_loop(
         Arc::clone(&state),
         args.socket,
         args.vrf_table,
         args.unsatisfied_state,
+        args.hook_state,
         vrfs,
         Duration::from_secs(args.poll_secs),
     );
@@ -184,6 +193,7 @@ async fn poll_loop(
     socket: PathBuf,
     table: Option<PathBuf>,
     unsatisfied_state: PathBuf,
+    hook_state: PathBuf,
     mut inventory: Vec<String>,
     interval: Duration,
 ) -> Result<()> {
@@ -208,8 +218,13 @@ async fn poll_loop(
             .ok()
             .and_then(|bytes| flowspec_metrics::parse_unsatisfied(&bytes))
             .unwrap_or_default();
+        let hooks = std::fs::read(&hook_state)
+            .ok()
+            .and_then(|bytes| flowspec_metrics::parse_hook_state(&bytes))
+            .unwrap_or_default();
         let mut view = state.write().expect("the agent view lock");
         view.unsatisfied = unsatisfied;
+        view.hooks = hooks;
         let all_up = !view.vrfs.is_empty()
             && view
                 .vrfs
@@ -350,6 +365,7 @@ fn view_body(view: &AgentView) -> String {
         .collect();
     let mut body = render(&vrfs, uptime);
     body.push_str(&render_unsatisfied(&view.unsatisfied));
+    body.push_str(&render_hooks(&view.hooks));
     body
 }
 

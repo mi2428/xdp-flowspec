@@ -24,7 +24,6 @@ done
 install -m 0755 "$(command -v ip)" "$stage/sbin/ip"
 if command -v bpftool >/dev/null 2>&1; then
     install -m 0755 "$(command -v bpftool)" "$stage/sbin/bpftool"
-    collect_libs "$(command -v bpftool)" 2>/dev/null || true
 fi
 
 for binary in $binaries; do
@@ -77,6 +76,11 @@ for binary in $binaries; do
 done
 collect_libs "$stage/app/gobgpd"
 collect_libs "$stage/sbin/ip"
+# The bpftool block above runs before these function definitions, so its
+# library closure is collected here, against the staged binary.
+if [ -e "$stage/sbin/bpftool" ]; then
+    collect_libs "$stage/sbin/bpftool"
+fi
 
 for module in veth cls_bpf sch_ingress; do
     path=$(modinfo -n "$module")

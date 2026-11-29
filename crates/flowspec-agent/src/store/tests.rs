@@ -400,13 +400,14 @@ async fn a_queued_redirect_removal_runs_before_the_new_entries_are_written() {
     store.commit().await.unwrap();
 
     let calls = &store.backend.calls;
-    let tail = &calls[calls.len() - 7..];
+    let tail = &calls[calls.len() - 8..];
     assert_eq!(
         tail,
         [
             "remove_redirects",
             "write_redirects",
             "write_rules",
+            "write_rule_rds",
             "write_containment",
             "migrate_rule_state",
             "flip_active",
@@ -660,6 +661,43 @@ async fn add_rule_rejects_a_duplicate_of_a_published_rule() {
         .unwrap_err();
     assert_eq!(err.code(), "invalid_rule");
     assert!(err.to_string().contains("duplicates rule 1"), "{err}");
+}
+
+/// Two rules with byte-identical components and different actions tie in the
+/// RFC 8955 §5.1 precedence, so the published order has nothing left to
+/// compare but the slot id: which action a packet gets would depend on which
+/// add arrived first. The store refuses the second rule instead.
+#[tokio::test]
+async fn add_rule_rejects_the_same_components_with_a_different_action() {
+    let mut store = store();
+    store.add_rule(&prefix_rule("192.0.2.0", 24, 25)).unwrap();
+
+    let err = store
+        .add_rule(&redirect_rule("192.0.2.0", 24, 25, 5, 2))
+        .unwrap_err();
+    assert_eq!(err.code(), "conflicting_action");
+    assert!(err.to_string().contains("rule 1"), "{err}");
+    assert_eq!(store.staged.len(), 1, "the refused rule is not staged");
+
+    // the refusal consumed no rule id and left the match open to a rule that
+    // differs in a component
+    let other = store.add_rule(&prefix_rule("192.0.2.0", 24, 26)).unwrap();
+    assert_eq!(other, 2);
+    assert_eq!(store.staged.len(), 2);
+}
+
+#[tokio::test]
+async fn add_rule_rejects_a_conflicting_action_against_a_published_rule() {
+    let mut store = store();
+    store.add_rule(&prefix_rule("192.0.2.0", 24, 25)).unwrap();
+    store.commit().await.unwrap();
+
+    let err = store
+        .add_rule(&redirect_rule("192.0.2.0", 24, 25, 5, 2))
+        .unwrap_err();
+    assert_eq!(err.code(), "conflicting_action");
+    assert!(err.to_string().contains("rule 1"), "{err}");
+    assert_eq!(store.staged.len(), 1, "the published rule stays staged");
 }
 
 #[tokio::test]
@@ -1292,14 +1330,111 @@ async fn a_rollback_puts_a_dropped_rd_back() {
 }
 
 #[tokio::test]
-async fn dropping_an_rd_the_rule_does_not_cover_is_unknown() {
+async fn dropping_an_rd_the_rule_does_not_cover_is_rd_not_bound() {
     let mut store = store();
     store
         .stage(prepare_rule(&vpn_rule(1)).unwrap(), None)
         .unwrap();
     let err = store.drop_rd(1, rd(9)).unwrap_err();
-    assert_eq!(err.code(), "unknown_rule", "{err}");
+    assert_eq!(err.code(), "rd_not_bound", "{err}");
     assert_eq!(store.drop_rd(99, rd(1)).unwrap_err().code(), "unknown_rule");
+
+    // a rehydrated rule whose pin carried no RD table covers no RD at all, and
+    // the answer names the missing coverage instead of claiming the whole rule
+    // is unknown (a fresh store: adopt_pinned insists on an empty staging set)
+    let mut rehydrated = RuleStore::new(FakeFib::default(), ManualClock::new());
+    let entries = published_entries(&[vpn_rule(1)]);
+    rehydrated.adopt_pinned(&entries, &[]).unwrap();
+    let err = rehydrated.drop_rd(1, rd(1)).unwrap_err();
+    assert_eq!(err.code(), "rd_not_bound", "{err}");
+}
+
+// The RD coverage is userspace-only state the rule entry cannot carry, so a
+// commit writes it into the pinned slot table and the adoption reads that half
+// back. This is what keeps a rehydrated SAFI-134 rule framed, marked SAFI 134,
+// and deletable by RD after an agent-only restart: without it the rule keeps
+// policing under a coverage no dump row and no del can name.
+#[tokio::test]
+async fn a_committed_rd_coverage_survives_the_pinned_restart() {
+    let mut first = store();
+    first
+        .stage(prepare_rule(&vpn_rule(1)).unwrap(), None)
+        .unwrap();
+    first
+        .stage(prepare_rule(&vpn_rule(2)).unwrap(), None)
+        .unwrap();
+    assert_eq!(first.commit().await.unwrap().published, 1);
+    let buffer = usize::try_from(first.backend.active).expect("a buffer index");
+    assert_eq!(
+        first.backend.rule_rds[buffer],
+        vec![vec![rd(1), rd(2)]],
+        "the commit pinned the published rule's coverage beside its slot"
+    );
+
+    // the restart: the same maps, a store that has adopted nothing
+    let pinned_entries = first.backend.buffers[buffer].clone();
+    let mut restarted = RuleStore::new(first.backend, ManualClock::new());
+    assert_eq!(restarted.adopt_pinned(&pinned_entries, &[]).unwrap(), 1);
+
+    assert_eq!(
+        restarted.rule_rds(1),
+        Some(vec![rd(1), rd(2)]),
+        "the rehydrated rule keeps the coverage the commit pinned"
+    );
+    let (rules, _) = restarted.dump();
+    assert_eq!(rules[0].rds, vec!["as2:65000:1", "as2:65000:2"]);
+    assert_eq!(
+        rules[0].rule.safi,
+        Some(flowspec_common::proto::SAFI_FLOW_SPEC_VPN),
+        "the row still names SAFI 134, so the startup sweep can attribute it"
+    );
+    assert_eq!(
+        rules[0].rule.nlri_hex.as_deref(),
+        Some("100000fde8000000010118c00002038106"),
+        "the row is framed with the first RD again, the identity the adapter matches"
+    );
+
+    // a del --rd names the coverage the rule actually carries, so the
+    // withdrawal takes one VPN down without touching the other
+    restarted.drop_rd(1, rd(2)).unwrap();
+    assert_eq!(restarted.commit().await.unwrap().published, 1);
+    restarted.drop_rd(1, rd(1)).unwrap();
+    assert_eq!(restarted.commit().await.unwrap().published, 0);
+    assert!(restarted.dump().0.is_empty());
+}
+
+// The restart era of a VPN rule (F080-29): the pinned maps carry no RD, so
+// the rehydrated rule enforces without its route distinguisher and the
+// adapter re-states the policy at its next poll. That re-add arrives as a
+// duplicate of the held rule, and it has to bind the RD into it — otherwise
+// every later del --rd names a coverage the rule does not carry.
+#[tokio::test]
+async fn a_rehydrated_rule_binds_its_rd_when_the_snapshot_re_adds_it() {
+    let mut store = store();
+    let entries = published_entries(&[vpn_rule(1)]);
+    store.adopt_pinned(&entries, &[]).unwrap();
+    assert_eq!(
+        store.rule_rds(1),
+        Some(vec![]),
+        "the restart gives the rule no RD"
+    );
+
+    let held = store
+        .stage(prepare_rule(&vpn_rule(1)).unwrap(), None)
+        .unwrap();
+    assert_eq!(held, 1, "the re-add is a duplicate of the rehydrated rule");
+    assert_eq!(
+        store.rule_rds(1),
+        Some(vec![rd(1)]),
+        "the re-add binds the RD so a del --rd can name it"
+    );
+
+    store.drop_rd(1, rd(1)).unwrap();
+    assert_eq!(store.commit().await.unwrap().published, 0);
+    assert!(
+        store.dump().0.is_empty(),
+        "the withdrawal takes the rule away"
+    );
 }
 
 // A rule that is staged but not published is visible as staged, which is the

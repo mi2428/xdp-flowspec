@@ -5,22 +5,24 @@ name: CI
 # at publish time), not sandboxing here.
 'on':
   push:
-    branches: [main]
+    branches: [main, develop]
     paths: &paths
       - 'crates/**'
-      - '.cargo/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
-      - 'rustfmt.toml'
-      - '.rustfmt.toml'
-      - 'clippy.toml'
-      - '.clippy.toml'
       - 'scripts/gate.sh'
+      - 'qa/**'
       - '.github/workflows/ci.yml'
       - '.github/workflows/actions.lock'
   pull_request:
     paths: *paths
+  schedule:
+    # The weekly battery is what the qa job below exists for: the VM scenarios
+    # only otherwise run on pull requests, so a shape they stop exercising (a
+    # kernel bump on the runner, a scenario that starts passing vacuously)
+    # would go unnoticed until the next pull request touches the tree.
+    - cron: '0 3 * * 1'
 
 permissions:
   contents: read
@@ -93,3 +95,32 @@ jobs:
       - name: Measure flowspec_tc under the 800,000-instruction guard
         if: steps.changed.outputs.run == 'yes'
         run: PROBE=flowspec_tc bash qa/probe.sh
+
+  qa:
+    name: QA VM battery
+    # A pull request runs the battery on the change itself, and the schedule
+    # re-runs it against main weekly; a push does not, because a merged pull
+    # request already ran the same tree.
+    if: github.event_name == 'pull_request' || github.event_name == 'schedule'
+    runs-on: ubuntu-latest-self-hosted
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@v2.0.1
+        with:
+          cache: false
+          components: rust-src
+      - name: Check QA VM prerequisites (the self-hosted runner is pre-provisioned)
+        run: |
+          command -v bpf-linker >/dev/null || { echo "::error::bpf-linker is missing (cargo install bpf-linker)"; exit 1; }
+          command -v qemu-system-aarch64 >/dev/null || { echo "::error::qemu-system-aarch64 is missing"; exit 1; }
+          command -v modinfo >/dev/null || { echo "::error::modinfo is missing (the initramfs packs kernel modules)"; exit 1; }
+          test -x "${BUSYBOX:-/usr/bin/busybox}" || { echo "::error::busybox is missing (set BUSYBOX)"; exit 1; }
+          test -x "${GOBGPD_BIN:-/home/teo/io/gocode/bin/gobgpd}" || { echo "::error::gobgpd is missing (set GOBGPD_BIN)"; exit 1; }
+          test -r "${KERNEL:-/boot/vmlinuz-linux-aurora}" || { echo "::error::the QA kernel is missing (set KERNEL)"; exit 1; }
+      - name: QA battery (topology, agent, adapter and the scenario suite)
+        run: |
+          bash qa/vm.sh | tee "$RUNNER_TEMP/qa.log"
+          grep -q '^QA_RESULT ' "$RUNNER_TEMP/qa.log"

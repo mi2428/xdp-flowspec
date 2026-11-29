@@ -1,0 +1,14 @@
+[Unit]
+Description=xdp-flowspec agent: surface a failed start to the operator
+Documentation=https://github.com/mi2428/xdp-flowspec
+
+[Service]
+Type=oneshot
+# The agent's Restart=always exhausts its five start attempts (StartLimitBurst,
+# systemd.service(5)) within seconds and the unit ends failed with no eBPF
+# program attached: no FlowSpec rule is enforced until an operator
+# intervenes. This unit is the operator hook flowspec-agent.service names in
+# its OnFailure=: it re-emits the agent's last journal lines at daemon.alert
+# under a dedicated syslog tag, so a log alert on that tag reaches the
+# operator instead of the failure sitting in the journal alone.
+ExecStart=/bin/sh -c 'journalctl -b -u flowspec-agent.service --no-pager | tail -n 50 | logger -t flowspec-agent-failure -p daemon.alert'

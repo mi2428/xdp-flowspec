@@ -7,13 +7,16 @@ arch=('x86_64' 'aarch64')
 url='https://github.com/mi2428/xdp-flowspec'
 license=('MIT' 'GPL2')
 depends=('glibc' 'gcc-libs')
-makedepends=('rust' 'clang' 'bpf-linker' 'rust-src')
+makedepends=('git' 'rustup' 'clang' 'bpf-linker')
 # The agent's build script (aya-build) compiles crates/flowspec-ebpf for
 # bpfel-unknown-none with -Z build-std=core, which needs the pinned nightly
 # toolchain from rust-toolchain.toml, its rust-src component and bpf-linker.
-# bpf-linker comes from makedepends; prepare() adds the component to the
-# rustup-managed toolchain, because the distro rust-src package installs the
-# sources for the distro rustc, not for the nightly the manifest pins.
+# git fetches the VCS source. rustup is the toolchain provider: it ships the
+# cargo/rustc shims and provides `rust`, `cargo` and `rust-src`, so the distro
+# rust, rust-src packages must not be named (they conflict with the shims and
+# their sources belong to the distro rustc, not to the nightly the manifest
+# pins). prepare() adds the component to the pinned toolchain; the first
+# cargo/rustup call downloads that toolchain, so the build needs network.
 # flowspec-gobgp-inject is built but intentionally not packaged: it is a lab
 # tool for pushing test routes into gobgpd, not part of the running system.
 source=("git+$url.git#tag=v$pkgver")
@@ -36,7 +39,7 @@ package() {
   for binary in flowspec-agent flowspecctl flowspec-gobgpd flowspec-metrics; do
     install -Dm755 "$srcdir/target/release/$binary" "$pkgdir/usr/bin/$binary"
   done
-  for unit in systemd/flowspec-agent.service systemd/flowspec-gobgpd-adapter.service systemd/flowspec-metrics.service; do
+  for unit in systemd/flowspec-agent.service systemd/flowspec-agent-failure.service systemd/flowspec-gobgpd-adapter.service systemd/flowspec-metrics.service; do
     install -Dm644 "$unit" "$pkgdir/usr/lib/systemd/system/$(basename "$unit")"
   done
   install -Dm644 systemd/flowspec-agent.conf "$pkgdir/etc/conf.d/flowspec-agent"

@@ -54,6 +54,12 @@ send_flow() { "$QA" send --dst "$B_IP" --bind "$A_IP" "$@"; }
 # The receive direction: the packet enters fs-a on the XDP hook, so a rule that
 # matches its source decides whether the local stack ever sees it.
 send_flow_inbound() { "$IP" netns exec "$NETNS" "$QA" send --dst "$A_IP" --bind "$B_IP" "$@"; }
+# The checksumless variant of the same flow: raw-send leaves the UDP checksum
+# field zero (RFC 9293 4.1.1), which udp_rcv accepts unconditionally. The S79
+# native redirect proof rides it because this kernel's ring-frame rebuild
+# drops checksummed UDP frames at udp_rcv (the tracepoint names UDP_CSUM)
+# while the same bytes deliver over the generic path.
+send_flow_inbound_raw() { "$IP" netns exec "$NETNS" "$QA" raw-send --dst "$A_IP" --bind "$B_IP" "$@"; }
 # The two blue paths of the Phase C topology (design 7.3): the same inner
 # destination ($B_IP) reached through fs-e, and $B3_IP reached through fs-g,
 # each from its own source address so the source-based rule picks the pair.
@@ -206,6 +212,26 @@ here=${0%/*}
 # shellcheck source=qa-scenarios.sh
 . "$here/qa-scenarios.sh"
 
+# The accelerator is part of the rate receipt: S34's pps is only comparable
+# within one (every release receipt is a KVM run), and this arm64 QEMU guest
+# carries the same linux,dummy-virt device tree under KVM and TCG. Host CPU
+# passthrough tells them apart: TCG refuses -cpu host ("Invalid CPU model:
+# host"), so the harness's -cpu host boot shows an arm,armv8 CPU node only
+# under KVM, and a dummy-virt guest whose CPU is a named model is logged as
+# qemu rather than guessed. /sys/hypervisor/type and the kvm module cover the
+# other shapes this driver may boot on.
+accel=unknown
+if [ -r /sys/hypervisor/type ]; then
+    accel=$(cat /sys/hypervisor/type)
+elif grep -q '^kvm ' /proc/modules 2>/dev/null; then
+    accel=kvm
+elif grep -q 'arm,armv8' /proc/device-tree/cpus/cpu@0/compatible 2>/dev/null; then
+    accel="kvm (arm64 -cpu host passthrough)"
+elif grep -q 'dummy-virt' /proc/device-tree/compatible 2>/dev/null; then
+    accel="qemu (non-passthrough CPU: TCG, or KVM with an explicit model)"
+fi
+hint "accelerator: $accel"
+
 if ! setup_topology; then
     fail "setup" "the veth pairs and the $NETNS/$NETNS2 namespaces did not come up"
     finish
@@ -273,7 +299,27 @@ stop_tracked_children() {
     gobgpd_pid=""
 }
 
+# A debug round can run a subset: SCENARIOS="S79 S81" (labels, case-blind, or
+# "all") runs only those; unset or "all" runs every scenario, so the battery
+# is unchanged. The direct s5c call below guards itself with the same check
+# because it must run inside S5's published state.
+SCENARIOS=${SCENARIOS:-all}
+# The kernel cmdline is the only host-to-guest carrier that survives the VM
+# boundary: vm.sh appends flowspec_scenarios=... for a single-scenario round.
+for _arg in $(cat /proc/cmdline); do
+    case "$_arg" in
+        flowspec_scenarios=*) _v=${_arg#flowspec_scenarios=} && [ -n "$_v" ] && SCENARIOS=$_v ;;
+    esac
+done
+want_scenario() {
+    case ",$(printf '%s' "$SCENARIOS" | tr 'A-Z' 'a-z')," in
+        *,all,*|*,"${1#scenario_}",*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 run_scenario() {
+    want_scenario "$1" || return 0
     reset_instances
     "$1"
     stop_tracked_children
@@ -286,7 +332,7 @@ run_scenario scenario_s4
 # S5c reads the sample counter of the rule S4 published, so it runs in the same
 # published state: the isolation reset at its entry would unpublish that rule
 # before it is read.
-scenario_s5c
+want_scenario scenario_s5c && scenario_s5c
 cleanup_s4_rules
 run_scenario scenario_s5
 run_scenario scenario_s5b
@@ -357,5 +403,29 @@ run_scenario scenario_s62
 run_scenario scenario_s63
 run_scenario scenario_s64
 run_scenario scenario_s65
+run_scenario scenario_s66
+run_scenario scenario_s67
+run_scenario scenario_s68
+run_scenario scenario_s69
+run_scenario scenario_s70
+run_scenario scenario_s71
+run_scenario scenario_s72
+run_scenario scenario_s73
+run_scenario scenario_s74
+run_scenario scenario_s75
+run_scenario scenario_s76
+run_scenario scenario_s77
+run_scenario scenario_s78
+run_scenario scenario_s79
+# S80 restarts the agent into generic mode and restores native at its end, so it
+# runs last: every scenario after it would otherwise depend on that restore.
+run_scenario scenario_s80
+run_scenario scenario_s81
+run_scenario scenario_s82
+run_scenario scenario_s83
+run_scenario scenario_s84
+run_scenario scenario_s85
+run_scenario scenario_s86
+run_scenario scenario_s87
 
 finish
