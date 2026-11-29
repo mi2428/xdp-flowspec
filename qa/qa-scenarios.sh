@@ -7216,3 +7216,270 @@ scenario_s84() {
         fail "$name" "$reason"
     fi
 }
+
+# --- S85: the agent-restart rehydration of a SAFI-134 rule. An agent-only
+# restart reuses the pinned maps, and the rule the new process adopts has to
+# come back with the coverage its dump row, its safi marker and its withdrawal
+# all depend on. The adapter keeps running, so nothing republishes it: the
+# pinned image alone carries the identity. A rule that loses that coverage is
+# framed flat, loses its safi marker (the startup sweep then cannot attribute
+# it), and every `del --rd` answers `rd_not_bound` forever, which leaves the
+# real rule policing after the route is gone. ---
+
+# The framed VPN IPv6 FlowSpec NLRI S85 installs: S82's frame, [len=0x1e = 30]
+# [RD as2:65000:1, the blue mapping][type 01][plen 0x80][offset 00]
+# [fd00:100::2][type 03][op 0x81][17 = UDP].
+S85_VPN6_NLRI=1e0000fde800000001018000fd000100000000000000000000000002038111
+
+scenario_s85() {
+    name="S85 vpn-v6-agent-restart"
+    if ! start_gobgpd_vpn6; then
+        kill "$gobgpd_pid" 2>/dev/null
+        wait "$gobgpd_pid" 2>/dev/null
+        fail "$name" "the gobgpd l3vpn-ipv6-flowspec table never answered: $(tail -1 /tmp/s82-gobgpd.log 2>/dev/null)"
+        return
+    fi
+    ctl --vrf blue flush >/dev/null 2>&1
+    ctl --vrf blue commit >/dev/null 2>&1
+    injected=0
+    "$INJECT" --gobgp 127.0.0.1:50051 --family vpn-v6 add --nlri "$S85_VPN6_NLRI" \
+        --action '[{"kind":"discard"}]' >/tmp/s85-inject.log 2>&1 || injected=1
+    "$ADAPTER" --gobgp 127.0.0.1:50051 --agent "$SOCK" --family vpn-v6 --poll-secs 1 \
+        >/tmp/s85-adapter.log 2>&1 &
+    adapter_pid=$!
+    installed=no
+    tries=0
+    while [ "$tries" -lt 15 ]; do
+        ctl --vrf blue dump >/tmp/s85-blue-before.txt 2>/dev/null
+        if grep -q '"fd00:100::2"' /tmp/s85-blue-before.txt && grep -q '"as2:65000:1"' /tmp/s85-blue-before.txt; then
+            installed=yes
+            break
+        fi
+        kill -0 "$adapter_pid" 2>/dev/null || break
+        tries=$((tries + 1))
+        sleep 1
+    done
+
+    # The restart under test: the adapter stays up, so its poll has to adopt the
+    # rule the agent rehydrated instead of re-installing it. The agent's own
+    # adoption line says how much coverage the pin carried, which no republish
+    # can fake.
+    if ! restart_agent; then
+        kill "$adapter_pid" "$gobgpd_pid" 2>/dev/null
+        wait "$adapter_pid" 2>/dev/null
+        wait "$gobgpd_pid" 2>/dev/null
+        fail "$name" "the agent did not come back after the restart: $(tail -2 "$AGENT_LOG")"
+        return
+    fi
+    pins=$(log_count 'restart: reusing the pinned FS-FIB maps' "$AGENT_LOG")
+    coverage=$(log_count 'carried the route distinguisher coverage of 1 of the 1 rule' "$AGENT_LOG")
+    # Read the dump before the adapter can repair anything: the rehydrated row
+    # must already be the identity the adapter installed.
+    ctl --vrf blue dump >/tmp/s85-blue-restart.txt 2>/dev/null
+    framed=$(grep -c '"as2:65000:1"' /tmp/s85-blue-restart.txt || true)
+    marked=$(grep -c '"safi": 134' /tmp/s85-blue-restart.txt || true)
+    framed_nlri=$(grep -c "\"$S85_VPN6_NLRI\"" /tmp/s85-blue-restart.txt || true)
+    rows=$(grep -c '"rule_id"' /tmp/s85-blue-restart.txt || true)
+
+    # The withdrawal: BGP drops the route, the adapter withdraws the identity it
+    # recorded, and the rule has to leave the instance that enforced it.
+    "$INJECT" --gobgp 127.0.0.1:50051 --family vpn-v6 del --nlri "$S85_VPN6_NLRI" \
+        --action '[{"kind":"discard"}]' >/tmp/s85-del.log 2>&1
+    withdrawn=$?
+    gone=no
+    tries=0
+    while [ "$tries" -lt 15 ]; do
+        ctl --vrf blue dump >/tmp/s85-blue-after.txt 2>/dev/null
+        if ! grep -q '"fd00:100::2"' /tmp/s85-blue-after.txt; then
+            gone=yes
+            break
+        fi
+        kill -0 "$adapter_pid" 2>/dev/null || break
+        tries=$((tries + 1))
+        sleep 1
+    done
+    landed=$(log_count 'vpn flowspec rule withdrawn from the instance that enforced it' /tmp/s85-adapter.log)
+    failed_withdrawal=$(log_count 'withdrawing a flowspec rule failed' /tmp/s85-adapter.log)
+    kill "$adapter_pid" 2>/dev/null
+    wait "$adapter_pid" 2>/dev/null
+    kill "$gobgpd_pid" 2>/dev/null
+    wait "$gobgpd_pid" 2>/dev/null
+    ctl --vrf blue flush >/dev/null 2>&1
+    ctl --vrf blue commit >/dev/null 2>&1
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    reason=""
+    [ "$injected" -eq 0 ] || reason="$reason inject-failed:$(tail -1 /tmp/s85-inject.log)"
+    [ "$installed" = yes ] ||
+        reason="$reason the-vpn-v6-route-never-installed:[$(tail -1 /tmp/s85-adapter.log 2>/dev/null)]"
+    [ "${pins:-0}" -ge 1 ] 2>/dev/null || reason="$reason the-restart-did-not-reuse-the-pins:$(tail -1 "$AGENT_LOG")"
+    [ "${coverage:-0}" -ge 1 ] 2>/dev/null ||
+        reason="$reason the-rehydrated-rule-lost-its-rd-coverage:$(grep 'reconciled the pinned rule set' "$AGENT_LOG" 2>/dev/null | tail -1)"
+    [ "$rows" = 1 ] || reason="$reason dump-after-restart=$rows (want the one rehydrated rule)"
+    [ "$framed_nlri" = 1 ] ||
+        reason="$reason the-rehydrated-row-is-not-framed-with-its-rd:[$(grep -m1 nlri_hex /tmp/s85-blue-restart.txt 2>/dev/null)]"
+    [ "$framed" = 1 ] || reason="$reason the-rehydrated-row-lost-its-rds-attribution"
+    [ "$marked" = 1 ] || reason="$reason the-rehydrated-row-lost-its-safi-marker (the startup sweep cannot attribute it)"
+    [ "$withdrawn" -eq 0 ] || reason="$reason inject-del-failed:$(tail -1 /tmp/s85-del.log)"
+    [ "$gone" = yes ] ||
+        reason="$reason the-withdrawn-rule-still-shows-in-the-dump:$(grep -c '"rule_id"' /tmp/s85-blue-after.txt 2>/dev/null || echo unreadable)"
+    [ "${landed:-0}" -ge 1 ] 2>/dev/null ||
+        reason="$reason the-withdrawal-never-landed:[$(grep -E 'withdrawing a flowspec rule failed|does not enforce' /tmp/s85-adapter.log 2>/dev/null | tail -1)]"
+    [ "${failed_withdrawal:-0}" -eq 0 ] 2>/dev/null ||
+        reason="$reason the-withdrawal-was-retried-forever:$failed_withdrawal attempt(s)"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
+
+# --- S86: a replacement the agent refuses must not take the working rule with
+# it. The adapter stages the old rule's withdrawal before it stages the new
+# policy (the store refuses a new add while the old rule still holds the same
+# match with another action list), so a refused add used to leave that removal
+# as the cycle's only change: the one commit published the removal, and the
+# traffic the rule policed went through unthrottled while the adapter reported
+# the identity as merely unsatisfied. The working policy is a real rate-limit
+# advertisement; the replacement states a rate below 1 B/s, which the agent
+# refuses outright (crates/flowspec-agent/src/action.rs). The proof is the
+# data plane plus the dump: after the poll cycle the receiver still sees drops
+# at the original rate and the dump still holds the rule, and the replacement
+# is never logged as landed. ---
+
+# The IPv4 FlowSpec NLRI every leg of S86 rides: [type 06 dst-prefix]
+# [plen 0x20][192.168.100.2], the address send_flow targets.
+S86_NLRI=060120c0a86402
+# The working rate (S5's policing rate at this packet size) and the rate the
+# agent refuses: below the 1 B/s floor the data plane would run as discard-all.
+S86_RATE=2000.0
+S86_REFUSED_RATE=0.5
+
+scenario_s86() {
+    name="S86 refused-replacement-restore"
+    write_gobgpd_conf
+    "$GOBGPD" -f /tmp/gobgpd.conf --api-hosts 127.0.0.1:50051 --pprof-disable \
+        --metrics-path= >/tmp/s86-gobgpd.log 2>&1 &
+    gobgpd_pid=$!
+    ready=no
+    tries=0
+    while [ "$tries" -lt 15 ]; do
+        if "$INJECT" --gobgp 127.0.0.1:50051 --family v4 list >/tmp/s86-list.log 2>&1; then
+            ready=yes
+            break
+        fi
+        kill -0 "$gobgpd_pid" 2>/dev/null || break
+        tries=$((tries + 1))
+        sleep 1
+    done
+    if [ "$ready" != yes ]; then
+        fail "$name" "the gobgpd API never answered: $(tail -1 /tmp/s86-gobgpd.log)"
+        return
+    fi
+
+    "$ADAPTER" --gobgp 127.0.0.1:50051 --agent "$SOCK" --family v4 --poll-secs 1 \
+        >/tmp/s86-adapter.log 2>&1 &
+    adapter_pid=$!
+
+    # The working policy comes from gobgpd, so the adapter installs it: nothing
+    # here touches the agent directly.
+    "$INJECT" --gobgp 127.0.0.1:50051 --family v4 add --nlri "$S86_NLRI" \
+        --action '[{"kind":"rate-limit","bytes_per_sec":'"$S86_RATE"'}]' \
+        >/tmp/s86-inject.log 2>&1
+    injected=$?
+    installed=no
+    tries=0
+    while [ "$tries" -lt 15 ]; do
+        ctl dump 2>/dev/null | sed -n '1,/^staged:$/p' >/tmp/s86-active-1.txt
+        if grep -q '"bytes_per_sec": '"$S86_RATE" /tmp/s86-active-1.txt; then
+            installed=yes
+            break
+        fi
+        kill -0 "$adapter_pid" 2>/dev/null || break
+        tries=$((tries + 1))
+        sleep 1
+    done
+
+    # Positive control: the installed rate really polices this flow, so a
+    # leaked flow afterwards is a change and not a rule that never worked.
+    recv_in_netns --port 9986 --timeout 4 >/tmp/s86-before-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 9986 --count 200 --size 1000 --pps 100 >/tmp/s86-before-send.log 2>&1
+    wait "$recv_pid"
+    received_before=$(sed -n 's/^RECV count=\([0-9][0-9]*\) .*/\1/p' /tmp/s86-before-recv.log)
+
+    # The replacement the agent refuses. gobgpd replaces the path in place
+    # (one path for the NLRI, new action communities), so the adapter sees a
+    # changed action set for the identity it already installed.
+    "$INJECT" --gobgp 127.0.0.1:50051 --family v4 add --nlri "$S86_NLRI" \
+        --action '[{"kind":"rate-limit","bytes_per_sec":'"$S86_REFUSED_RATE"'}]' \
+        >/tmp/s86-replace.log 2>&1
+    replaced_inject=$?
+    refused=0
+    restored=0
+    tries=0
+    while [ "$tries" -lt 20 ]; do
+        refused=$(log_count 'replacing a flowspec rule failed' /tmp/s86-adapter.log)
+        restored=$(log_count 'restored the working flowspec rule a refused replacement had staged for removal' /tmp/s86-adapter.log)
+        [ "${refused:-0}" -ge 1 ] && [ "${restored:-0}" -ge 1 ] && break
+        kill -0 "$adapter_pid" 2>/dev/null || break
+        tries=$((tries + 1))
+        sleep 1
+    done
+    # The commit that lands the (undone) withdrawal runs at the end of the
+    # poll cycle; one more poll interval makes it visible in the data plane.
+    sleep 2
+
+    ctl dump 2>/dev/null | sed -n '1,/^staged:$/p' >/tmp/s86-active-2.txt
+    rows=$(grep -c '"rule_id"' /tmp/s86-active-2.txt || true)
+    kept=$(grep -c '"bytes_per_sec": '"$S86_RATE" /tmp/s86-active-2.txt || true)
+    refused_rate=$(grep -c '"bytes_per_sec": '"$S86_REFUSED_RATE" /tmp/s86-active-2.txt || true)
+    landed=$(log_count 'flowspec rule replaced' /tmp/s86-adapter.log)
+    unsatisfied=$(log_count 'a FlowSpec rule is NOT enforced' /tmp/s86-adapter.log)
+
+    # The assertion the fail-open breaks: the same flow is still policed at the
+    # original rate after the refused replacement.
+    recv_in_netns --port 9987 --timeout 4 >/tmp/s86-after-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 9987 --count 200 --size 1000 --pps 100 >/tmp/s86-after-send.log 2>&1
+    wait "$recv_pid"
+    received_after=$(sed -n 's/^RECV count=\([0-9][0-9]*\) .*/\1/p' /tmp/s86-after-recv.log)
+
+    kill "$adapter_pid" "$gobgpd_pid" 2>/dev/null
+    wait "$adapter_pid" 2>/dev/null
+    wait "$gobgpd_pid" 2>/dev/null
+    adapter_pid=""
+    gobgpd_pid=""
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    reason=""
+    [ "$injected" -eq 0 ] || reason="$reason inject-failed:$(tail -1 /tmp/s86-inject.log)"
+    [ "$installed" = yes ] ||
+        reason="$reason the-rate-rule-never-installed:[$(tail -1 /tmp/s86-adapter.log 2>/dev/null)]"
+    [ -n "$received_before" ] && [ "$received_before" -gt 0 ] && [ "$received_before" -lt 120 ] ||
+        reason="$reason the-working-rate-never-policed:received=$received_before $(last_recv /tmp/s86-before-recv.log)"
+    [ "$replaced_inject" -eq 0 ] ||
+        reason="$reason the-replacement-advertisement-was-rejected:$(tail -1 /tmp/s86-replace.log)"
+    [ "${refused:-0}" -ge 1 ] 2>/dev/null ||
+        reason="$reason the-adapter-never-attempted-the-replacement:$(tail -1 /tmp/s86-adapter.log 2>/dev/null)"
+    [ "${restored:-0}" -ge 1 ] 2>/dev/null ||
+        reason="$reason the-refused-replacement-never-restored-the-working-rule"
+    [ "${landed:-0}" -eq 0 ] 2>/dev/null ||
+        reason="$reason the-refused-replacement-was-logged-as-landed:$landed"
+    [ "${unsatisfied:-0}" -ge 1 ] 2>/dev/null ||
+        reason="$reason the-refusal-was-not-reported-as-unenforced"
+    [ "$rows" = 1 ] || reason="$reason dump-rows-after-refusal=$rows (want the one restored rule)"
+    [ "$kept" = 1 ] || reason="$reason the-working-rate-left-the-dump:$kept row(s)"
+    [ "$refused_rate" = 0 ] || reason="$reason the-refused-rate-was-published:$refused_rate row(s)"
+    [ -n "$received_after" ] && [ "$received_after" -gt 0 ] && [ "$received_after" -lt 120 ] ||
+        reason="$reason the-refused-replacement-failed-open:received=$received_after $(last_recv /tmp/s86-after-recv.log)"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
