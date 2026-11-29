@@ -515,17 +515,29 @@ impl Reconciler {
                 // adapter's own (a previous process's proof), or the recorded
                 // binding still names the dump's rule as this adapter's own,
                 // or the rule is only adopted
+                let previous = self.installed.get(&hex);
                 let own = self.proves(&view.vrf, &hex)
-                    || self
-                        .installed
-                        .get(&hex)
-                        .is_some_and(|entry| entry.own && entry.rule_id == state.rule_id);
-                let unowned = self
-                    .installed
-                    .get(&hex)
+                    || previous.is_some_and(|entry| entry.own && entry.rule_id == state.rule_id);
+                let unowned = previous
                     .map(|entry| entry.unowned_ids.clone())
                     .unwrap_or_default();
+                let first_own_bind = own && previous.is_none_or(|entry| !entry.own);
                 self.record(&hex, &view.vrf, state.rule_id, rd.as_deref(), own, unowned);
+                // A restart renumbers ids and clears the process-local records,
+                // so the first satisfied poll after one re-binds the identity
+                // from the durable proof without any wire exchange. The
+                // transition is what a withdrawal that follows a restart
+                // depends on, and it is otherwise invisible: say it once, so
+                // an operator (and the QA harness) can tell a re-bound identity
+                // from a silently adopted one.
+                if first_own_bind {
+                    tracing::info!(
+                        nlri_hex = %hex,
+                        vrf = %view.vrf,
+                        rule_id = state.rule_id,
+                        "the dump already publishes the snapshot's policy; the identity is bound as this adapter's own from the ownership state"
+                    );
+                }
                 // an old id whose withdrawal is still pending means the
                 // replacement has not landed, whatever the newest rule's
                 // policy says
