@@ -1106,7 +1106,14 @@ impl Reconciler {
                 Ok(()) => {
                     swept += 1;
                     *staged = true;
-                    self.disprove(&row.vrf, hex);
+                    // The removal is staged, not published: the ownership
+                    // proof stays until the cycle's commit lands (the same
+                    // lifetime the staged-withdrawal fix gave the everyday
+                    // path). Revoking it here would strand the rule if the
+                    // commit failed or the agent restarted before the
+                    // publish.
+                    self.pending_withdraw
+                        .push((row.vrf.clone(), hex.to_owned()));
                     tracing::info!(
                         vrf = %row.vrf,
                         rule_id = row.rule_id,
@@ -1878,9 +1885,82 @@ impl Reconciler {
             return Ok(false);
         }
         let vrf = recorded.vrf.clone();
-        let rule_id = recorded.rule_id;
+        let mut rule_id = recorded.rule_id;
         let rd = recorded.rd.clone();
         let commit = rd.is_some();
+        // The recorded id is process-local: an agent restart renumbers every
+        // published rule from 1 in buffer-slot order, and the store's del
+        // resolves by id alone - a stale id can name another identity's rule
+        // and strand this identity's own. Corroborate against the dump before
+        // deling: the row that currently publishes this identity's NLRI names
+        // the id to withdraw, a dump that publishes no row for it means the
+        // rule is not in the data plane (the withdrawal is already true), and
+        // a dump that cannot be read falls back to the recorded id.
+        match agent.dump_vrf(&vrf).await {
+            Ok(rows) => {
+                match rows.iter().find(|row| {
+                    match row.rule.nlri_hex.as_deref() {
+                        Some(row_hex) => {
+                            row_hex == nlri_hex
+                                // two RDs over one instance state one policy,
+                                // and the dump frames it with the first RD
+                                // only: the second RD's identity recognises
+                                // its row by the body after the frame (the
+                                // same comparison state_for uses)
+                                || (recorded.rd.is_some()
+                                    && (same_policy_body(nlri_hex, row_hex)
+                                        // a coverage-less rehydration re-encodes
+                                        // the rule SAFI-133-shaped: the row is
+                                        // [len][body] and its body is the
+                                        // recorded framed identity's body
+                                        || (nlri_hex.len()
+                                            > VPN_FRAME_PREFIX_HEX
+                                            && row_hex.len() >= 2
+                                            && row_hex[2..]
+                                                == nlri_hex[VPN_FRAME_PREFIX_HEX..])))
+                        }
+                        None => false,
+                    }
+                }) {
+                    Some(row) => {
+                        if row.rule_id != rule_id {
+                            tracing::info!(
+                                nlri_hex,
+                                vrf = %vrf,
+                                recorded_rule_id = rule_id,
+                                current_rule_id = row.rule_id,
+                                "the recorded rule id no longer names this identity's policy; the withdrawal targets the id the dump publishes"
+                            );
+                            rule_id = row.rule_id;
+                            if let Some(entry) = self.installed.get_mut(nlri_hex) {
+                                entry.rule_id = row.rule_id;
+                            }
+                        }
+                    }
+                    None => {
+                        // the data plane holds no rule for this identity: the
+                        // withdrawal is already true wherever it matters, so the
+                        // record and the proof can go without a del
+                        tracing::info!(
+                            nlri_hex,
+                            vrf = %vrf,
+                            "the dump publishes no rule for this identity; the withdrawal is already true"
+                        );
+                        self.installed.remove(nlri_hex);
+                        self.disprove(&vrf, nlri_hex);
+                        return Ok(false);
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    nlri_hex,
+                    vrf = %vrf,
+                    %err,
+                    "reading the instance to corroborate the recorded rule id failed; withdrawing the recorded id"
+                );
+            }
+        }
         let mut outcome = agent
             .del_rule_in(&vrf, rule_id, rd.as_deref(), commit)
             .await;
