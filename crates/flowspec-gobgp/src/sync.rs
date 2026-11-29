@@ -24,20 +24,23 @@
 //! makes is staged (`commit: false`) and lands with a single commit scoped to
 //! the instance at the end, instead of the per-rule commit that made
 //! reconciling a full table pay one flip per rule. Staging keeps the order a
-//! concurrent commit stays safe under: a replacement stages the new rule
-//! BEFORE it stages the old rule's removal, so a commit landing in between
-//! still publishes a set that enforces an advertised rule.
+//! concurrent commit stays safe under: a replacement stages the old rule's
+//! removal BEFORE it stages the new rule, because the store refuses an add
+//! whose match a still-staged rule holds with a different action list - the
+//! removal frees the match, so the refusal never fires and the single commit
+//! lands the withdrawal and the new policy together.
 //!
 //! A full table is the one case that needs the opposite order: the staging set
-//! cannot hold both rules, so the old rule's removal is staged first, which
-//! frees the slot its replacement needs. Both land in the same commit, so that
-//! gap stays inside one cycle instead of outliving the adapter.
+//! cannot hold both rules, so there the removal is what stages first for the
+//! slot's sake too - but both orders stage the removal before the add, and
+//! both land in the same commit, so the gap stays inside one cycle instead of
+//! outliving the adapter.
 //!
 //! A SAFI-134 install carries its own commit on the add, because a rule that
 //! lands in a mapped instance cannot be published by a commit scoped to
-//! `default`. The replacement order is the same: the new rule goes in first,
-//! then the old id is withdrawn from the same instance, so the advertised
-//! policy is never absent from the data plane.
+//! `default`. The replacement order is the same as SAFI-133's: the old id is
+//! withdrawn from the instance first, then the new rule is added in its own
+//! commit, so the advertised policy is never absent from the data plane.
 //!
 //! A cycle that never committed (a failed commit, or an adapter crash between
 //! staging and committing) leaves its rules staged in the agent, where a dump
