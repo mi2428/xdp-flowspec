@@ -268,6 +268,12 @@ pub struct Reconciler {
     /// committed: the dump cannot show it, so publishing is the only way to
     /// adopt it.
     orphaned_stages: BTreeSet<String>,
+    /// Withdrawals staged but not yet published, as (vrf, nlri hex) pairs. The
+    /// ownership proof for each stays alive until the cycle's commit lands: a
+    /// failed publish or an agent death in the staging window must leave the
+    /// rehydrated rule provable, or a withdrawn route keeps policing with no
+    /// way to name it (the fresh day-2 audit's P1).
+    pending_withdraw: Vec<(String, String)>,
     /// Whether the one-shot startup sweep has run.
     swept: bool,
 }
@@ -286,6 +292,7 @@ impl Reconciler {
             redirect_ifindex,
             pending_commits: BTreeSet::new(),
             orphaned_stages: BTreeSet::new(),
+            pending_withdraw: Vec::new(),
             swept: false,
         }
     }
@@ -567,7 +574,17 @@ impl Reconciler {
         let stale: Vec<String> = self
             .installed
             .keys()
-            .filter(|key| !seen.contains(*key))
+            .filter(|key| {
+                !seen.contains(*key)
+                    // a withdrawal this poll already staged (an is_withdraw
+                    // path or an earlier stale hit) must not re-del: the
+                    // cycle's commit lands it and the discharge below cleans
+                    // the identity up
+                    && !self
+                        .pending_withdraw
+                        .iter()
+                        .any(|(_, hex)| hex == *key)
+            })
             .cloned()
             .collect();
         for key in stale {
@@ -582,6 +599,18 @@ impl Reconciler {
         if staged {
             self.publish(agent, &mut staged).await;
         }
+        // The cycle's commit landed: the rules it withdrew left the desired
+        // table and the data plane together, so now - and only now - their
+        // ownership proofs may go. A failed publish keeps both the proofs and
+        // the installed entries, so the next poll's stale loop re-delivers
+        // instead of forgetting the withdrawal.
+        if !staged {
+            for (vrf, hex) in std::mem::take(&mut self.pending_withdraw) {
+                self.installed.remove(&hex);
+                self.disprove(&vrf, &hex);
+            }
+        }
+        self.pending_withdraw.clear();
         if self.ownership_dirty {
             self.ownership_dirty = false;
             let path = ownership_path(&self.state_dir, family_name);
@@ -1872,9 +1901,11 @@ impl Reconciler {
         }
         match outcome {
             Ok(()) => {
-                self.installed.remove(nlri_hex);
-                self.disprove(&vrf, nlri_hex);
                 if commit {
+                    // the del was committed: the rule left the data plane and
+                    // the desired table in one step, so the proof goes with it
+                    self.installed.remove(nlri_hex);
+                    self.disprove(&vrf, nlri_hex);
                     tracing::info!(
                         nlri_hex,
                         vrf = %vrf,
@@ -1883,8 +1914,18 @@ impl Reconciler {
                         "vpn flowspec rule withdrawn from the instance that enforced it"
                     );
                 } else {
+                    // the removal is staged, not published: the rule still
+                    // enforces from the ACTIVE generation and stays installed
+                    // and provable until the cycle's commit lands. Revoking the
+                    // proof here would strand it if the commit failed or the
+                    // agent restarted before the publish - a withdrawn route
+                    // would keep policing with no way to name it (the fresh
+                    // day-2 audit's P1). The proof is dropped when the publish
+                    // lands (the pending_withdraw discharge at the poll end).
+                    self.pending_withdraw
+                        .push((vrf.to_owned(), nlri_hex.to_owned()));
                     *staged = true;
-                    tracing::info!(nlri_hex, vrf = %vrf, rule_id, "flowspec rule withdrawn");
+                    tracing::info!(nlri_hex, vrf = %vrf, rule_id, "flowspec rule withdrawal staged; the ownership proof stays until the commit lands");
                 }
                 Ok(true)
             }
