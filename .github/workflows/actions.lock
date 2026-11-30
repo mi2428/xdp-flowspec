@@ -6,6 +6,8 @@ workflows:
     '.github/workflows/ci.yml':
         - 'actions-rust-lang/setup-rust-toolchain@v2.0.1'
         - 'actions/checkout@v6.1.0'
+    '.github/workflows/release.yml':
+        - 'actions/checkout@v6.1.0'
 dependencies:
     'actions-rust-lang/setup-rust-toolchain@v2.0.1':
         ref: 'v2.0.1'
