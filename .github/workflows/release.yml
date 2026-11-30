@@ -1,14 +1,11 @@
 name: Release
 
-# A v* tag builds both architectures in Debian 12 containers, packages a
-# tarball and a .deb for each, publishes both AUR packages, and only then makes
-# the GitHub Release public. The draft release is the staging area: a failed
-# build or AUR push leaves it unpublished and the tag can be re-run.
+# A v* tag stages a draft: build both architectures in native Debian 12
+# containers, publish both AUR packages, then publish the release. A failed
+# run leaves the draft in place for a rerun.
 #
-# AUR publication needs a public repository (its sources and release assets
-# are fetched anonymously), and a public repository gets GitHub-hosted arm64
-# runners. The prepare job refuses a private repository, so both builds run on
-# hosted runners with Docker and a native debian:12 container.
+# AUR sources and release assets are fetched anonymously, so the repository
+# must be public; the job refuses a private repository or a missing AUR key.
 'on':
   push:
     tags:
@@ -35,8 +32,6 @@ jobs:
     name: Prepare the draft release
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    env:
-      AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
     outputs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
@@ -47,10 +42,13 @@ jobs:
           ref: ${{ inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || github.ref }}
           persist-credentials: false
       - name: Require the AUR deploy key
-        if: env.AUR_SSH_PRIVATE_KEY == ''
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
         run: |
-          echo "::error::AUR_SSH_PRIVATE_KEY is not set; add the AUR deploy key before tagging."
-          exit 1
+          if [ -z "$AUR_SSH_PRIVATE_KEY" ]; then
+            echo "::error::AUR_SSH_PRIVATE_KEY is not set; add the AUR deploy key before tagging."
+            exit 1
+          fi
       - name: Resolve and check the tag
         id: meta
         env:
@@ -142,16 +140,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare.outputs.tag }}
-          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
-          (
-            cd dist
-            sha256sum xdp-flowspec-*.tar.gz xdp-flowspec_*.deb \
-              > "xdp-flowspec-${VERSION}-${{ matrix.arch }}.sha256"
-          )
           gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
-            dist/xdp-flowspec-*.tar.gz dist/xdp-flowspec_*.deb dist/xdp-flowspec-*.sha256
+            dist/xdp-flowspec-*.tar.gz dist/xdp-flowspec_*.deb
 
   aur:
     name: Publish the AUR packages
@@ -159,7 +151,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ needs.prepare.outputs.tag }}
       VERSION: ${{ needs.prepare.outputs.version }}
@@ -168,11 +159,18 @@ jobs:
         with:
           ref: ${{ needs.prepare.outputs.ref }}
           persist-credentials: false
-      - name: Require the AUR deploy key
-        if: env.AUR_SSH_PRIVATE_KEY == ''
+      - name: Write the deploy key
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
         run: |
-          echo "::error::AUR_SSH_PRIVATE_KEY is not set; add the AUR deploy key before tagging."
-          exit 1
+          set -euo pipefail
+          if [ -z "$AUR_SSH_PRIVATE_KEY" ]; then
+            echo "::error::AUR_SSH_PRIVATE_KEY is not set; add the AUR deploy key before tagging."
+            exit 1
+          fi
+          install -d -m 700 "$HOME/.ssh"
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > "$HOME/.ssh/aur"
+          chmod 600 "$HOME/.ssh/aur"
       - name: Fetch the release tarballs
         run: |
           set -euo pipefail
@@ -184,12 +182,6 @@ jobs:
             sha256sum xdp-flowspec-*.tar.gz > SHA256SUMS
             cat SHA256SUMS
           )
-      - name: Write the deploy key
-        run: |
-          set -euo pipefail
-          install -d -m 700 "$HOME/.ssh"
-          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > "$HOME/.ssh/aur"
-          chmod 600 "$HOME/.ssh/aur"
       - name: Push both AUR repositories
         run: |
           set -euo pipefail
