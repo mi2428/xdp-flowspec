@@ -10,6 +10,14 @@ FlowSpec routes learned from GoBGP are enforced by XDP and TC eBPF programs, at 
 - **Counters and rate limiting:** per-rule counters and a per-CPU token bucket (discard, rate-limit, DSCP mark, sample, redirect), exported as Prometheus metrics.
 - **VM QA battery:** drives the real data plane with 95 forged-traffic scenarios, plus a load-only verifier probe measuring every shipped program against an 800,000-instruction guard.
 
+## Install
+
+Arch Linux: `yay -S xdp-flowspec-bin` for the prebuilt package, or `yay -S xdp-flowspec` to build from source.
+Debian and Ubuntu: download `xdp-flowspec_<version>-1_amd64.deb` (or `arm64`) from the [latest release](https://github.com/mi2428/xdp-flowspec/releases/latest) and run `sudo dpkg -i <file>`.
+The `.deb` needs glibc 2.34 or newer, so Debian 12 or Ubuntu 22.04 and newer.
+Any other distribution: extract `xdp-flowspec-<version>-x86_64.tar.gz` (or `aarch64`) with `sudo tar -C / -xzf <file>`.
+The packages install the four binaries, the systemd units and `/etc/conf.d` examples; they do not enable or start the units.
+
 ## Quick Start
 
 Build with the pinned nightly toolchain ([`rust-toolchain.toml`](rust-toolchain.toml)) plus `bpf-linker` and `cargo-nextest`.
@@ -19,7 +27,7 @@ make build   # the host workspace (the eBPF ELF is built and digest-checked by m
 make test    # the nextest suite
 ```
 
-On Arch Linux, [`pkg/PKGBUILD`](pkg/PKGBUILD) packages the agent, the CLI, the adapter and the exporter with their systemd units and `/etc/conf.d` files.
+On Arch Linux, [`pkg/PKGBUILD`](pkg/PKGBUILD) builds the source package, and the AUR carries `xdp-flowspec` and `xdp-flowspec-bin`.
 
 Set the interface in `/etc/conf.d/flowspec-agent` (`FLOWSPEC_IFACE=eth0`, optionally `FLOWSPEC_OPTS="--xdp-mode native --iface eth1"` and `FLOWSPEC_VRF_TABLE=/etc/flowspec/vrf-table.json`), the pairing in `/etc/conf.d/flowspec-gobgpd` (`FLOWSPEC_GOBGP=127.0.0.1:50051`, `FLOWSPEC_FAMILY=v4`, `FLOWSPEC_POLL_SECS=5`), then enable the units.
 
