@@ -740,13 +740,10 @@ mod tests {
             text.contains(&scratch.0.display().to_string()),
             "the refusal must name the contested pin root: {text}"
         );
-        // The refusal must reflect what the kernel exposes for the holder:
-        // the same /proc/locks lookup the code does, keyed by the contested
-        // directory's device and inode, is the authority. Where an entry
-        // matches (a transparent filesystem) the refusal must carry that pid;
-        // where none does (an overlayfs-backed tempdir in a container, a
-        // kernel that formats the file differently) it must carry the
-        // documented no-name answer instead of a guessed pid.
+        // The refusal must reflect what the kernel exposes for the holder,
+        // by the same /proc/locks lookup the code does: where an entry
+        // matches, its pid; where none does (an overlayfs-backed tempdir in
+        // a container), the documented no-name answer.
         let dir = fs::File::open(&scratch.0).expect("the pin root opens");
         let (dev, ino) = dir
             .metadata()
