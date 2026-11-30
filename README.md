@@ -109,28 +109,14 @@ journalctl -u flowspec-agent -g 'FLOWSPEC_ELF_MD5|flowspec-agent running'
 journalctl -u flowspec-gobgpd-adapter -g 'flowspec rule installed|a FlowSpec rule is NOT enforced'
 ```
 
-## Capacity and limits
+> [!IMPORTANT] Limits
+> - The kernel verifies each program at load against a 1,000,000-instruction budget, and the release ELF's digest is `d547f0d740020754fe24d95eca2fd829`; the load-only probe re-measures the budgets on every data-plane change.
+> - Rate limiting is a per-CPU token bucket, so an N-CPU host can pass up to N times a rule's configured rate.
+> - Run one adapter per agent, family and SAFI table: the adapter withdraws only rules its ownership state file proves it installed.
 
-- The rule table holds 16,384 slots; a rule carries at most 4 flattened match slots and 4 actions, and a rule with an empty action list (match-and-count) stops the evaluation scan for matching traffic.
-- Each commit partitions the published rules by first-component destination prefix into a longest-prefix trie with a 64-candidate cap, and a packet past the cap (or the 8-prefix chain depth) tail-calls the full 16-tier interpreter walk, so the worst case stays correct while the count scales with the tier count.
-- The measured floors: the fallback tier drains 500,000 packets through all 16,384 slots at ~2,500 pps, and the containment fast path absorbs a 100,000-pps offer at candidate counts 1, 16 and 64 (the receipts are referenced in [`docs/OPERATIONS.md`](docs/OPERATIONS.md)), so the table is a policy-capacity boundary, not a line-rate claim.
-- The kernel verifies each program at load against a 1,000,000-instruction budget, and the release ELF's digest is `d547f0d740020754fe24d95eca2fd829`: the containment entry measures 769,734 and the fallback tier 668,298 processed instructions, re-measured by the load-only probe on every data-plane change because the counts drift with the ELF layout.
-- Rate limiting is a per-CPU token bucket, so an N-CPU host can pass up to N times a rule's configured rate.
-- Each VRF instance is one full eBPF object load with its own pinned map set under `/sys/fs/bpf/flowspec/<vrf>`, and a global (SAFI 133) rule is never merged into named VRFs.
-
-> [!IMPORTANT] Requirements
-> - The agent needs root or CAP_BPF plus CAP_NET_ADMIN, `/sys/fs/bpf` mounted as bpffs, and Linux 6.6 or newer for TCX egress.
-> - The build needs the pinned nightly toolchain with `rust-src`, plus `bpf-linker` and `cargo-nextest`.
-
-> [!IMPORTANT] Operational semantics
-> - Enforcement is fail-open by design: packets the parser does not model (three or more VLAN tags, MPLS multicast and multi-label stacks, PPPoE discovery, non-IP payloads) pass unfiltered, and a crashed agent stops enforcing instead of dropping traffic.
-> - The adapter withdraws only rules its ownership state file (`/run/flowspec/installed-<family>.json`) proves it installed, so run one adapter per agent, family and SAFI table.
-> - An upgrade whose map layout changed parks the old pin directory under a versioned name and starts with an empty rule set, which the adapter republishes at its next poll.
-
-## Documentation
-
-- [`docs/OPERATIONS.md`](docs/OPERATIONS.md) — the unit-to-fragment deployment mapping, the deploy-verification checks, and the capacity receipts.
-- [`docs/rfc/rfc8955.txt`](docs/rfc/rfc8955.txt) and [`docs/rfc/rfc8956.txt`](docs/rfc/rfc8956.txt) — the FlowSpec specifications this data plane implements.
+> [!CAUTION] Upgrade and failure behavior
+> - Enforcement is fail-open: packets the parser does not model pass unfiltered, and a crashed agent stops enforcing.
+> - An upgrade whose map layout changed starts with an empty rule set; the adapter republishes at its next poll.
 
 ## License
 
