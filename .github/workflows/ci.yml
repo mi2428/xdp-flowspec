@@ -7,7 +7,7 @@ name: CI
   workflow_dispatch:
   push:
     branches: [main, develop]
-    paths: &paths
+    paths:
       - 'crates/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -17,7 +17,15 @@ name: CI
       - '.github/workflows/ci.yml'
       - '.github/workflows/actions.lock'
   pull_request:
-    paths: *paths
+    paths:
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'scripts/gate.sh'
+      - 'qa/**'
+      - '.github/workflows/ci.yml'
+      - '.github/workflows/actions.lock'
   schedule:
     # The weekly battery is what the qa job below exists for: the VM scenarios
     # only otherwise run on pull requests, so a shape they stop exercising (a
