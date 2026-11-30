@@ -3,37 +3,12 @@
 A BGP FlowSpec data plane for Linux, built to RFC 8955 and RFC 8956.
 FlowSpec routes learned from GoBGP are enforced by XDP and TC eBPF programs, at kernel speed and without recompiling anything on a rule change.
 
-## Architecture
+- **16,384-rule table:** enforced at XDP ingress and TC egress, with a containment walk that evaluates the rules a packet can match instead of the populated table size.
+- **Multi-NIC and VRF:** one agent serves up to 8 VRF instances with per-instance eBPF objects, and SAFI 134 (VPN FlowSpec) rules install into the VRF their route distinguisher maps to.
+- **Counters and rate limiting:** per-rule counters and a per-CPU token bucket (discard, rate-limit, DSCP mark, sample, redirect), exported as Prometheus metrics.
+- **VM QA battery:** drives the real data plane with 95 forged-traffic scenarios, plus a load-only verifier probe measuring every shipped program against an 800,000-instruction guard.
 
-```mermaid
-flowchart TB
-    gobgpd["gobgpd (BGP daemon)"] -- "FlowSpec routes" --> adapter["flowspec-gobgpd"]
-    ctl["flowspecctl"] -- "NDJSON" --> agent["flowspec-agent"]
-    adapter -- "NDJSON" --> agent
-    exporter["flowspec-metrics"] -- "poll" --> agent
-
-    subgraph kernel["Kernel — data plane"]
-        direction TB
-        pin(["packets in"]) --> xdp["flowspec_xdp — XDP ingress"]
-        xdp -- "match + act" --> tc["flowspec_tc — TC egress"]
-        tc -- "pass / redirect" --> pout(["packets out"])
-        xdp -.-> fib[("FS-FIB (BPF maps)<br/>RULES0 / RULES1 + ACTIVE double-buffered,<br/>REDIR, STATS / TOKENS")]
-        tc -.-> fib
-    end
-
-    agent -- "attach hooks, stage + commit rules, pin maps" --> fib
-```
-
-Rule updates are data-only: a commit swaps between two rule buffers atomically, and the programs are never recompiled or reloaded while rules change.
-
-## Features
-
-- 16,384-rule table enforced at XDP ingress and TC egress, with a containment walk that evaluates the rules a packet can match instead of the populated table size.
-- Multi-NIC and VRF support: one agent serves up to 8 VRF instances with per-instance eBPF objects, and SAFI 134 (VPN FlowSpec) rules install into the VRF their route distinguisher maps to.
-- Per-rule counters and per-CPU token-bucket rate limiting (discard, rate-limit, DSCP mark, sample, redirect), exported as Prometheus metrics.
-- A 95-scenario VM QA battery that drives the real data plane with forged traffic, plus a load-only verifier probe measuring every shipped program against an 800,000-instruction guard.
-
-## Quick start
+## Quick Start
 
 Build with the pinned nightly toolchain ([`rust-toolchain.toml`](rust-toolchain.toml)) plus `bpf-linker` and `cargo-nextest`.
 
@@ -57,6 +32,7 @@ systemctl enable --now flowspec-agent flowspec-gobgpd-adapter flowspec-metrics
 ```console
 $ flowspecctl add-nlri --nlri 060120c0a86402 --action '[{"kind":"discard"}]' --commit
 rule 1 added in default
+
 $ flowspecctl dump
 vrf: default
 active: true
@@ -72,6 +48,7 @@ active: true
     "vrf": "default"
   }
 ]
+
 $ flowspecctl stats
 rule_id  matched  passed  sampled  dropped  marked
 1        20       0       20       0        0
@@ -91,7 +68,7 @@ flowspec-gobgpd --gobgp 127.0.0.1:50051 --agent /run/flowspec/agent.sock --famil
 `--family` takes `v4`, `v6`, `vpn-v4` or `vpn-v6`; the `vpn-*` families poll the RD-scoped table and install SAFI 134 rules into the VRF their route distinguisher maps to.
 A BGP-learned redirect needs an egress interface the route target does not carry: `--redirect-ifindex N` maps every redirect target to one interface, and the agent's `--redirect-table <FILE>` maps them per target for rules submitted over the JSON API.
 
-## Monitoring
+## Observability
 
 The exporter serves the counters as Prometheus text.
 
@@ -109,14 +86,39 @@ journalctl -u flowspec-agent -g 'FLOWSPEC_ELF_MD5|flowspec-agent running'
 journalctl -u flowspec-gobgpd-adapter -g 'flowspec rule installed|a FlowSpec rule is NOT enforced'
 ```
 
-> [!IMPORTANT] Limits
-> - The kernel verifies each program at load against a 1,000,000-instruction budget, and the release ELF's digest is `d547f0d740020754fe24d95eca2fd829`; the load-only probe re-measures the budgets on every data-plane change.
+## Development
+
+- The dev loop: `make test` runs the unit suite, `make lint` runs fmt, clippy, shellcheck and the prose rule, `make gate` runs the full gate and prints `GATE_OK`, and `make qa` boots the VM battery.
+- A single scenario: `QA_SCENARIOS=S88 bash qa/vm.sh`; the serial log and the receipts land in `qa/out/`.
+- The verifier probe: `PROBE=release bash scripts/probe-release.sh` re-measures the shipped programs after any data-plane change (the counts drift with the ELF layout), and `GATE_RELEASE=1 make gate` holds the README's digest to the built ELF.
+- Where the invariants live: the FS-FIB contract in `crates/flowspec-common/src/fib.rs`, the match evaluator and the DSCP semantics in `crates/flowspec-common/src/eval.rs` (module docs), the containment walk in `crates/flowspec-ebpf/src/engine.rs`, and the withdrawal and ownership lifecycle in `crates/flowspec-gobgp/src/sync.rs` with its tests.
+- A scenario's premise and its RFC reference sit next to its implementation in `qa/qa-scenarios.sh`, and every scenario starts from a flushed table.
+
+```mermaid
+flowchart TB
+    gobgpd["gobgpd (BGP daemon)"] -- "FlowSpec routes" --> adapter["flowspec-gobgpd"]
+    ctl["flowspecctl"] -- "NDJSON" --> agent["flowspec-agent"]
+    adapter -- "NDJSON" --> agent
+    exporter["flowspec-metrics"] -- "poll" --> agent
+
+    subgraph kernel["Kernel — data plane"]
+        direction TB
+        pin(["packets in"]) --> xdp["flowspec_xdp — XDP ingress"]
+        xdp -- "match + act" --> tc["flowspec_tc — TC egress"]
+        tc -- "pass / redirect" --> pout(["packets out"])
+        xdp -.-> fib[("FS-FIB (BPF maps)<br/>RULES0 / RULES1 + ACTIVE double-buffered,<br/>REDIR, STATS / TOKENS")]
+        tc -.-> fib
+    end
+
+    agent -- "attach hooks, stage + commit rules, pin maps" --> fib
+```
+
+Rule updates are data-only: a commit swaps between two rule buffers atomically, and the programs are never recompiled or reloaded while rules change.
+
+> [!IMPORTANT]
+> - The kernel verifies each program at load against a 1,000,000-instruction budget; the load-only probe re-measures the budgets on every data-plane change.
 > - Rate limiting is a per-CPU token bucket, so an N-CPU host can pass up to N times a rule's configured rate.
 > - Run one adapter per agent, family and SAFI table: the adapter withdraws only rules its ownership state file proves it installed.
-
-> [!CAUTION] Upgrade and failure behavior
-> - Enforcement is fail-open: packets the parser does not model pass unfiltered, and a crashed agent stops enforcing.
-> - An upgrade whose map layout changed starts with an empty rule set; the adapter republishes at its next poll.
 
 ## License
 
