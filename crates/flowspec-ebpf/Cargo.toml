@@ -1,6 +1,6 @@
 [package]
 name = "flowspec-ebpf"
-version = "0.7.0"
+version = "0.9.1"
 authors = ["mi2428"]
 edition = "2021"
 description = "XDP and TC eBPF programs of the FlowSpec data plane"
@@ -17,4 +17,4 @@ path = "src/main.rs"
 
 [target.bpfel-unknown-none.dependencies]
 aya-ebpf = "0.3"
-flowspec-common = { path = "../flowspec-common", default-features = false }
+flowspec-common = { path = "../flowspec-common", version = "0.9.1", default-features = false }

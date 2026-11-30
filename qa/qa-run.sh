@@ -306,13 +306,16 @@ stop_tracked_children() {
 SCENARIOS=${SCENARIOS:-all}
 # The kernel cmdline is the only host-to-guest carrier that survives the VM
 # boundary: vm.sh appends flowspec_scenarios=... for a single-scenario round.
+# The cmdline is one space-separated line, so splitting it into words is the
+# parser here; SC2013's line-reader rewrite would turn it into one item.
+# shellcheck disable=SC2013
 for _arg in $(cat /proc/cmdline); do
     case "$_arg" in
         flowspec_scenarios=*) _v=${_arg#flowspec_scenarios=} && [ -n "$_v" ] && SCENARIOS=$_v ;;
     esac
 done
 want_scenario() {
-    case ",$(printf '%s' "$SCENARIOS" | tr 'A-Z' 'a-z')," in
+    case ",$(printf '%s' "$SCENARIOS" | tr '[:upper:]' '[:lower:]')," in
         *,all,*|*,"${1#scenario_}",*) return 0 ;;
         *) return 1 ;;
     esac

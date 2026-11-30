@@ -12,3 +12,11 @@ Type=oneshot
 # under a dedicated syslog tag, so a log alert on that tag reaches the
 # operator instead of the failure sitting in the journal alone.
 ExecStart=/bin/sh -c 'journalctl -b -u flowspec-agent.service --no-pager | tail -n 50 | logger -t flowspec-agent-failure -p daemon.alert'
+
+# Sandbox: the hook only reads the journal and writes to the /dev/log socket
+# through logger, so it writes no file and needs no ReadWritePaths.
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK

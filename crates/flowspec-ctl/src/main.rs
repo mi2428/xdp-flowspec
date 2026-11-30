@@ -1,3 +1,12 @@
+//! `flowspecctl`: the command-line front end for the flowspec-agent's unix socket.
+//!
+//! Operators use it to add, replace, withdraw, dump and flush FlowSpec rules;
+//! each invocation builds one newline-delimited JSON request, sends it to the
+//! agent's socket and renders the reply.
+//!
+//! Invariant: the process exit status is the reply's `ok` flag — a rule the
+//! agent refused exits non-zero even when the request itself was well formed.
+
 use std::process::ExitCode;
 
 use clap::Parser;

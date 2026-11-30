@@ -740,13 +740,27 @@ mod tests {
             text.contains(&scratch.0.display().to_string()),
             "the refusal must name the contested pin root: {text}"
         );
-        // The first acquirer is this test process, and /proc/locks exposes
-        // the flock owner's pid: the refusal must carry it, because it is
-        // the only identity the kernel gives the operator.
-        assert!(
-            text.contains(&std::process::id().to_string()),
-            "the refusal must name the holder pid the kernel exposes: {text}"
-        );
+        // The refusal must reflect what the kernel exposes for the holder,
+        // by the same /proc/locks lookup the code does: where an entry
+        // matches, its pid; where none does (an overlayfs-backed tempdir in
+        // a container), the documented no-name answer.
+        let dir = fs::File::open(&scratch.0).expect("the pin root opens");
+        let (dev, ino) = dir
+            .metadata()
+            .map(|meta| (meta.dev(), meta.ino()))
+            .expect("the pin root metadata reads");
+        let dev_text = format!("{:02x}:{:02x}", (dev >> 8) & 0xfff, dev & 0xff);
+        let locks = fs::read_to_string("/proc/locks").expect("/proc/locks reads");
+        match flock_holder_pids(&locks, &dev_text, ino).first().copied() {
+            Some(holder) => assert!(
+                text.contains(&holder.to_string()),
+                "the refusal must name the holder pid the kernel exposes: {text}"
+            ),
+            None => assert!(
+                text.contains("the kernel does not name the flock holder in /proc/locks"),
+                "the refusal must say the holder is not named when /proc/locks has no matching entry: {text}"
+            ),
+        }
     }
 
     #[test]

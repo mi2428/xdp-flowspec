@@ -1,20 +1,22 @@
 [package]
 name = "flowspec-metrics"
-version = "0.7.0"
+version = "0.9.1"
 authors = ["mi2428"]
 edition = "2021"
 description = "Prometheus metrics exporter for the flowspec-agent data-plane daemon"
 license = "MIT OR GPL-2.0-or-later"
 repository = "https://github.com/mi2428/xdp-flowspec"
 keywords = ["bgp", "flowspec", "prometheus", "metrics", "networking"]
+readme = "../../README.md"
+homepage = "https://github.com/mi2428/xdp-flowspec"
 categories = ["network-programming"]
 rust-version = "1.85"
 
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
-flowspec-common = { path = "../flowspec-common" }
-flowspec-ctl = { path = "../flowspec-ctl" }
+flowspec-common = { path = "../flowspec-common", version = "0.9.1" }
+flowspec-ctl = { path = "../flowspec-ctl", version = "0.9.1" }
 serde_json = "1"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
 tracing = "0.1"

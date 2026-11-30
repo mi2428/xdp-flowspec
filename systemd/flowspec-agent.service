@@ -31,5 +31,19 @@ ExecStart=/usr/bin/flowspec-agent --iface ${FLOWSPEC_IFACE} $FLOWSPEC_OPTS
 Restart=always
 RestartSec=2
 
+# Sandbox: the daemon writes only its control socket and hook-state file under
+# /run/flowspec (RuntimeDirectory creates that directory and keeps it writable
+# under ProtectSystem=strict; RuntimeDirectoryPreserve keeps it across a
+# Restart=always cycle so a peer's state file is not removed) and the pinned
+# maps under /sys/fs/bpf. ProtectHome=yes leaves /home and /root unseen.
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RuntimeDirectory=flowspec
+RuntimeDirectoryPreserve=yes
+ReadWritePaths=/run/flowspec /sys/fs/bpf
+
 [Install]
 WantedBy=multi-user.target
