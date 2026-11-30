@@ -7,26 +7,25 @@ arch=('x86_64' 'aarch64')
 url='https://github.com/mi2428/xdp-flowspec'
 license=('MIT' 'GPL2')
 depends=('glibc' 'gcc-libs')
-makedepends=('git' 'rustup' 'clang' 'bpf-linker')
+makedepends=('git' 'rustup' 'clang' 'bpf-linker' 'protobuf')
 backup=('etc/conf.d/flowspec-agent' 'etc/conf.d/flowspec-gobgpd')
-# The agent's build script (aya-build) compiles crates/flowspec-ebpf for
-# bpfel-unknown-none with -Z build-std=core, which needs the pinned nightly
-# toolchain from rust-toolchain.toml, its rust-src component and bpf-linker.
-# git fetches the VCS source. rustup is the toolchain provider: it ships the
-# cargo/rustc shims and provides `rust`, `cargo` and `rust-src`, so the distro
-# rust, rust-src packages must not be named (they conflict with the shims and
-# their sources belong to the distro rustc, not to the nightly the manifest
-# pins). prepare() adds the component to the pinned toolchain; the first
-# cargo/rustup call downloads that toolchain, so the build needs network.
-# flowspec-gobgp-inject is built but intentionally not packaged: it is a lab
-# tool for pushing test routes into gobgpd, not part of the running system.
+# aya-build compiles crates/flowspec-ebpf with -Z build-std=core on the channel
+# in rust-toolchain.toml, so prepare installs that toolchain with rust-src.
+# rustup provides the cargo/rustc shims; do not add the distro rust packages.
+# The build needs bpf-linker, protobuf's protoc for flowspec-gobgp, and a
+# network fetch of the pinned toolchain. flowspec-gobgp-inject is a lab tool
+# and is not packaged.
 source=("git+$url.git#tag=v$pkgver")
 sha256sums=('SKIP')
 
 prepare() {
   cd "$pkgname"
   channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
-  rustup component add rust-src --toolchain "$channel"
+  if [ -z "$channel" ]; then
+    echo "no channel pinned in rust-toolchain.toml" >&2
+    return 1
+  fi
+  rustup toolchain install "$channel" --profile minimal --component rust-src
 }
 
 build() {
