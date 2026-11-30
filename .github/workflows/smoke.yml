@@ -1,0 +1,10 @@
+name: Smoke
+'on':
+  push:
+    paths:
+      - '.github/workflows/smoke.yml'
+jobs:
+  smoke:
+    runs-on: ubuntu-latest-self-hosted
+    steps:
+      - run: echo "the runner works: $(uname -m) $(date -Is)"
