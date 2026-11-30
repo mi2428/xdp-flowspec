@@ -129,7 +129,7 @@ journalctl -u flowspec-gobgpd-adapter -g 'flowspec rule installed|a FlowSpec rul
 
 ## Documentation
 
-- [`docs/OPERATIONS.md`](docs/OPERATIONS.md) — the `FLOWSPEC_*` knobs per unit, the `flowspecctl` command reference, the journal log products and the metric catalogue, with the capacity receipts.
+- [`docs/OPERATIONS.md`](docs/OPERATIONS.md) — the unit-to-fragment deployment mapping, the deploy-verification checks, and the capacity receipts.
 - [`docs/rfc/rfc8955.txt`](docs/rfc/rfc8955.txt) and [`docs/rfc/rfc8956.txt`](docs/rfc/rfc8956.txt) — the FlowSpec specifications this data plane implements.
 
 ## License

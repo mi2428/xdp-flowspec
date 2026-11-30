@@ -7,7 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
-- `docs/OPERATIONS.md`: the knobs, the `flowspecctl` reference, the log catalogue and the metrics.
+- `docs/OPERATIONS.md`: the unit-to-fragment deployment mapping, the deploy-verification checks and the capacity receipts (the command and metric references stay with `flowspecctl --help` and `/metrics`, where the code already speaks).
 - `SECURITY.md`, a `Makefile` and a pre-commit helper.
 - The gate runs shellcheck over every tracked script and holds `docs/*.md` and `SECURITY.md` to the prose rule.
 
