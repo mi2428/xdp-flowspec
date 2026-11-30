@@ -44,7 +44,7 @@ shellcheck: ## Reject shellcheck findings in the tracked scripts
 
 prose: ## Enforce the one-sentence-per-line markdown rule
 	@if [ -z "$(MD_FILES)" ]; then echo "no markdown files to check"; exit 0; fi; \
-	violations=$$(awk '/^```/ { fence = !fence; next } fence { next } /^#/ { next } /^\|/ { next } /^>/ { next } /^[[:space:]]*$$/ { next } $$0 !~ /[.。]$$/ { print FILENAME ":" FNR ": missing terminal period"; next } $$0 ~ /[.。][[:space:]]/ { print FILENAME ":" FNR ": mid-sentence period" }' $(MD_FILES)); \
+	violations=$$(awk '/^```/ { fence = !fence; next } fence { next } /^#/ { next } /^\|/ { next } /^>/ { next } /^\[!\[/ { next } /^[[:space:]]*$$/ { next } $$0 !~ /[.。]$$/ { print FILENAME ":" FNR ": missing terminal period"; next } $$0 ~ /[.。][[:space:]]/ { print FILENAME ":" FNR ": mid-sentence period" }' $(MD_FILES)); \
 	if [ -n "$$violations" ]; then echo "::error::markdown lines must end with a period:"; echo "$$violations"; exit 1; fi
 
 ##@ Help

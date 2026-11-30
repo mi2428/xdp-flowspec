@@ -1,5 +1,7 @@
 # xdp-flowspec
 
+[![CI](https://github.com/mi2428/xdp-flowspec/actions/workflows/ci.yml/badge.svg)](https://github.com/mi2428/xdp-flowspec/actions/workflows/ci.yml)
+
 A BGP FlowSpec data plane for Linux, built to RFC 8955 and RFC 8956.
 FlowSpec routes learned from GoBGP are enforced by XDP and TC eBPF programs, at kernel speed and without recompiling anything on a rule change.
 
@@ -86,11 +88,7 @@ journalctl -u flowspec-gobgpd-adapter -g 'flowspec rule installed|a FlowSpec rul
 
 ## Development
 
-- The dev loop: `make test` runs the unit suite, `make lint` runs fmt, clippy, shellcheck and the prose rule, `make gate` runs the full gate and prints `GATE_OK`, and `make qa` boots the VM battery.
-- A single scenario: `QA_SCENARIOS=S88 bash qa/vm.sh`; the serial log and the receipts land in `qa/out/`.
-- The verifier probe: `PROBE=release bash scripts/probe-release.sh` re-measures the shipped programs after any data-plane change (the counts drift with the ELF layout), and `GATE_RELEASE=1 make gate` holds the README's digest to the built ELF.
-- Where the invariants live: the FS-FIB contract in `crates/flowspec-common/src/fib.rs`, the match evaluator and the DSCP semantics in `crates/flowspec-common/src/eval.rs` (module docs), the containment walk in `crates/flowspec-ebpf/src/engine.rs`, and the withdrawal and ownership lifecycle in `crates/flowspec-gobgp/src/sync.rs` with its tests.
-- A scenario's premise and its RFC reference sit next to its implementation in `qa/qa-scenarios.sh`, and every scenario starts from a flushed table.
+Rule updates are data-only: a commit swaps between two rule buffers atomically, and the programs are never recompiled or reloaded while rules change.
 
 ```mermaid
 flowchart TB
@@ -111,9 +109,14 @@ flowchart TB
     agent -- "attach hooks, stage + commit rules, pin maps" --> fib
 ```
 
-Rule updates are data-only: a commit swaps between two rule buffers atomically, and the programs are never recompiled or reloaded while rules change.
+- The dev loop: `make test` runs the unit suite, `make lint` runs fmt, clippy, shellcheck and the prose rule, `make gate` runs the full gate and prints `GATE_OK`, and `make qa` boots the VM battery.
+- A single scenario: `QA_SCENARIOS=S88 bash qa/vm.sh`; the serial log and the receipts land in `qa/out/`.
+- The verifier probe: `PROBE=release bash scripts/probe-release.sh` re-measures the shipped programs after any data-plane change (the counts drift with the ELF layout), and `GATE_RELEASE=1 make gate` holds the README's digest to the built ELF.
+- Where the invariants live: the FS-FIB contract in `crates/flowspec-common/src/fib.rs`, the match evaluator and the DSCP semantics in `crates/flowspec-common/src/eval.rs` (module docs), the containment walk in `crates/flowspec-ebpf/src/engine.rs`, and the withdrawal and ownership lifecycle in `crates/flowspec-gobgp/src/sync.rs` with its tests.
+- A scenario's premise and its RFC reference sit next to its implementation in `qa/qa-scenarios.sh`, and every scenario starts from a flushed table.
 
 > [!IMPORTANT]
+> Note the following known limitations and boundaries:
 > - The kernel verifies each program at load against a 1,000,000-instruction budget; the load-only probe re-measures the budgets on every data-plane change.
 > - Rate limiting is a per-CPU token bucket, so an N-CPU host can pass up to N times a rule's configured rate.
 > - Run one adapter per agent, family and SAFI table: the adapter withdraws only rules its ownership state file proves it installed.

@@ -18,7 +18,7 @@ done
 if [ -f SECURITY.md ]; then
     md_files+=(SECURITY.md)
 fi
-md_violations=$(awk '/^```/ { fence = !fence; next } fence { next } /^#/ { next } /^\|/ { next } /^>/ { next } /^[[:space:]]*$/ { next } $0 !~ /[.。]$/ { print FILENAME ":" FNR ": missing terminal period"; next } $0 ~ /[.。][[:space:]]/ { print FILENAME ":" FNR ": mid-sentence period" }' "${md_files[@]}")
+md_violations=$(awk '/^```/ { fence = !fence; next } fence { next } /^#/ { next } /^\|/ { next } /^>/ { next } /^\[!\[/ { next } /^[[:space:]]*$/ { next } $0 !~ /[.。]$/ { print FILENAME ":" FNR ": missing terminal period"; next } $0 ~ /[.。][[:space:]]/ { print FILENAME ":" FNR ": mid-sentence period" }' "${md_files[@]}")
 [ -z "$md_violations" ] || { echo "::error::markdown lines must end with a period:"; echo "$md_violations"; exit 1; }
 # The QA battery and the host scripts that drive it are shell: static analysis
 # is part of the gate so a quoting or guard regression fails here, not in a VM.
