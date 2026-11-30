@@ -36,6 +36,13 @@ name: CI
 permissions:
   contents: read
 
+env:
+  # The runner's environment denies build-script warnings, but the aya-build
+  # recipe pipes the eBPF cargo output through cargo::warning lines, so a
+  # denied warning is fatal before the eBPF even links. Warn, like everywhere
+  # else.
+  CARGO_BUILD_WARNINGS: warn
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -46,7 +53,6 @@ defaults:
 
 jobs:
   gate:
-    name: Build, clippy, tests, eBPF
     runs-on: ubuntu-latest-self-hosted
     timeout-minutes: 30
     steps:
@@ -68,7 +74,6 @@ jobs:
           grep -q GATE_OK "$RUNNER_TEMP/gate.log"
 
   probe:
-    name: Verifier budget of the shipped entries
     runs-on: ubuntu-latest-self-hosted
     timeout-minutes: 45
     steps:
@@ -106,7 +111,6 @@ jobs:
         run: PROBE=flowspec_tc bash qa/probe.sh
 
   qa:
-    name: QA VM battery
     # A pull request runs the battery on the change itself, and the schedule
     # re-runs it against main weekly; a push does not, because a merged pull
     # request already ran the same tree.
