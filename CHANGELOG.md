@@ -17,7 +17,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - The README is restructured as an onboarding document (what this is, how to use it, what concrete output appears, how to observe it); the recorded corrections are applied (the Availability/RULE_RDS contradiction, the tier citation's ELF, the scenario catalogue, the pinned-map list); software cautions are condensed into `> [!IMPORTANT]` callouts and fine-grained cautions live in code comments as XXX markers.
 - This CHANGELOG is rewritten as dense short bullets in plain technical writing, covering every release through `[0.9.1]`.
-- The systemd units are hardened (`NoNewPrivileges`, `ProtectSystem=strict` with the write paths, `ProtectHome`, `RestrictAddressFamilies` across the six unit files), and the public API doc comments are reviewed for the crates.io publication.
+- The systemd units are hardened (`NoNewPrivileges`, `ProtectSystem=strict` with the write paths, `ProtectHome`, `RestrictAddressFamilies` across the four unit files), and the public API doc comments are reviewed for the crates.io publication.
 - Versions bump to 0.9.1 across the seven crate manifests, `Cargo.lock` and the PKGBUILD, and the PKGBUILD gains `backup=()` for `/etc/conf.d` so a package upgrade keeps operator edits.
 
 ## [0.9.0] - 2026-11-30
@@ -35,7 +35,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
-- This release changes `flowspec-gobgp` only: the eBPF, common, agent, ctl, metrics and qa trees are source-identical to v0.8.0, so the shipped ELF digest and the verifier budgets carry over; the battery reports `QA_RESULT pass=95 fail=0` (four batteries on one guest ELF digest) and 523 nextest tests are green at the release head.
+- This release changes `flowspec-gobgp` only: the eBPF, common, agent, ctl and metrics trees are source-identical to v0.8.0 (the QA battery gains S88), so the shipped ELF digest and the verifier budgets carry over; the battery reports `QA_RESULT pass=95 fail=0` (four batteries on one guest ELF digest) and 523 nextest tests are green at the release head.
 
 ## [0.8.0] - 2026-11-29
 
