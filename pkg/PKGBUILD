@@ -8,7 +8,7 @@ url='https://github.com/mi2428/xdp-flowspec'
 license=('MIT' 'GPL2')
 depends=('glibc' 'gcc-libs')
 makedepends=('git' 'rustup' 'clang' 'bpf-linker')
-backup=('etc/conf.d/flowspec-agent' 'etc/conf.d/flowspec-gobgpd' 'etc/conf.d/flowspec-metrics')
+backup=('etc/conf.d/flowspec-agent' 'etc/conf.d/flowspec-gobgpd')
 # The agent's build script (aya-build) compiles crates/flowspec-ebpf for
 # bpfel-unknown-none with -Z build-std=core, which needs the pinned nightly
 # toolchain from rust-toolchain.toml, its rust-src component and bpf-linker.
