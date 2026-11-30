@@ -13,10 +13,11 @@
 set -euo pipefail
 
 usage() {
+    local status=${1:-2}
     cat >&2 <<'EOF'
 usage: aur-publish.sh --version <version> --sums <SHA256SUMS> [--dry-run] [--work <dir>]
 EOF
-    exit 2
+    exit "$status"
 }
 
 version=
@@ -45,7 +46,7 @@ while [ "$#" -gt 0 ]; do
         shift 2
         ;;
     -h | --help)
-        usage
+        usage 0
         ;;
     *)
         echo "aur-publish.sh: unknown argument '$1'" >&2

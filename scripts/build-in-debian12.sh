@@ -55,6 +55,11 @@ rustup toolchain install "$channel" --profile minimal --component rust-src
 mkdir -p "$HOME/.local/bin" /tmp/bpf-linker
 curl -fsSL --retry 5 -o /tmp/bpf-linker.tar.zst \
     "https://github.com/aya-rs/bpf-linker/releases/download/v0.13.0/bpf-linker-$ARCH-unknown-linux-musl.tar.zst"
+case "$ARCH" in
+aarch64) bpf_linker_sha=248e25f5c6a7242b054bd8f705470abb7a5a79b2b7c07df347c5d7049b783452 ;;
+x86_64) bpf_linker_sha=0e9b2b30f68898177f1cb6f0ecbfa909a82479473a49a0ef66529fd088e3e410 ;;
+esac
+printf '%s  %s\n' "$bpf_linker_sha" /tmp/bpf-linker.tar.zst | sha256sum -c -
 tar --zstd -xf /tmp/bpf-linker.tar.zst -C /tmp/bpf-linker
 binary=$(find /tmp/bpf-linker -type f -name bpf-linker -print -quit)
 if [ -z "$binary" ]; then
