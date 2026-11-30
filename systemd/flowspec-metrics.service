@@ -23,5 +23,14 @@ ExecStart=/usr/bin/flowspec-metrics $FLOWSPEC_OPTS
 Restart=always
 RestartSec=2
 
+# Sandbox: the exporter only reads the agent's socket and the /run/flowspec
+# state files and binds its HTTP listener, so ProtectSystem=strict needs no
+# ReadWritePaths. PrivateTmp=yes is safe (it writes no temporary files).
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
 [Install]
 WantedBy=multi-user.target

@@ -24,5 +24,20 @@ ExecStart=/usr/bin/flowspec-gobgpd --gobgp ${FLOWSPEC_GOBGP} --agent /run/flowsp
 Restart=always
 RestartSec=2
 
+# Sandbox: the daemon writes only its unsatisfied-rule and ownership state
+# files under /run/flowspec (RuntimeDirectory creates that directory and keeps
+# it writable under ProtectSystem=strict; RuntimeDirectoryPreserve keeps it
+# across a Restart=always cycle so the agent's own runtime files are not
+# removed). It reads nothing else from the file system and talks to the agent
+# and gobgpd over unix sockets.
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RuntimeDirectory=flowspec
+RuntimeDirectoryPreserve=yes
+ReadWritePaths=/run/flowspec
+
 [Install]
 WantedBy=multi-user.target
