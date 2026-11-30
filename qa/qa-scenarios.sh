@@ -889,12 +889,12 @@ scenario_s17() {
     ctl commit >/dev/null 2>&1
 
     reason=""
-    [ "$base" = ok ] || reason="$reason echo-replies-lost:$(cat /tmp/s17-base.log 2>/dev/null | tail -1)"
-    [ "$drop" = ok ] || reason="$reason echo-request-leaked:$(cat /tmp/s17-drop.log 2>/dev/null | tail -1)"
+    [ "$base" = ok ] || reason="$reason echo-replies-lost:$(tail -1 /tmp/s17-base.log 2>/dev/null)"
+    [ "$drop" = ok ] || reason="$reason echo-request-leaked:$(tail -1 /tmp/s17-drop.log 2>/dev/null)"
     case "$dropped" in
     '' | 0) reason="$reason dropped=$dropped" ;;
     esac
-    [ "$code" = ok ] || reason="$reason code7-rule-hit-code0:$(cat /tmp/s17-code.log 2>/dev/null | tail -1)"
+    [ "$code" = ok ] || reason="$reason code7-rule-hit-code0:$(tail -1 /tmp/s17-code.log 2>/dev/null)"
     if [ -z "$reason" ]; then
         pass "$name"
     else
