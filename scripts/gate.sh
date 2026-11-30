@@ -37,7 +37,14 @@ cargo test --doc --workspace --exclude flowspec-ebpf
 # an entry verifies above the 800,000-instruction guard, and the CI probe job
 # runs it for both shipped entries whenever crates/flowspec-ebpf changes. This
 # gate stays VM-free on purpose; the QA batch that boots the VM is separate.
-cargo +nightly build -p flowspec-ebpf --target bpfel-unknown-none -Z build-std=core --release
+# The explicit build uses the channel pinned in rust-toolchain.toml, matching
+# flowspec-agent/build.rs, so the gate and the shipped ELF share one compiler.
+channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+if [ -z "$channel" ]; then
+    echo "::error::no channel pinned in rust-toolchain.toml"
+    exit 1
+fi
+cargo +"$channel" build -p flowspec-ebpf --target bpfel-unknown-none -Z build-std=core --release
 # The README's Capacity and Boundaries section quotes the digest of the ELF the
 # release agent embeds, which crates/flowspec-agent/build.rs publishes to
 # target/qa/release/flowspec-ebpf -- the same bytes qa/vm.sh holds a round's

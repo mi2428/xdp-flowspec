@@ -1,5 +1,10 @@
 //! Builds the `flowspec-ebpf` BPF binary and points the daemon at the resulting
 //! ELF, which `src/loader.rs` embeds with `include_bytes_aligned!`.
+//!
+//! The eBPF build runs on the channel pinned in `rust-toolchain.toml`, not on
+//! whatever `rustup run nightly` resolves to: a distro build installs rust-src
+//! for the pinned channel only, and a release must not drift with the latest
+//! nightly.
 
 use std::{
     env,
@@ -12,12 +17,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // embedding a stale ELF after edits under crates/flowspec-ebpf/src.
     println!("cargo:rerun-if-changed=../flowspec-ebpf/src");
     println!("cargo:rerun-if-changed=../flowspec-ebpf/Cargo.toml");
+    println!("cargo:rerun-if-changed=../../rust-toolchain.toml");
+    let channel = pinned_channel();
+    let toolchain = channel
+        .as_deref()
+        .map(aya_build::Toolchain::Custom)
+        .unwrap_or_default();
     aya_build::build_ebpf(
         [aya_build::Package {
             name: "flowspec-ebpf",
             ..Default::default()
         }],
-        aya_build::Toolchain::default(),
+        toolchain,
     )?;
 
     let elf = locate_elf()?;
@@ -45,6 +56,26 @@ fn publish_for_qa(elf: &Path) -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(&dir)?;
     std::fs::copy(elf, dir.join("flowspec-ebpf"))?;
     Ok(())
+}
+
+/// The toolchain channel pinned at the workspace root, if the build runs in a
+/// checkout. A package that carries no workspace falls back to aya-build's
+/// default (the latest `nightly`), which is why releases are built from the
+/// workspace.
+fn pinned_channel() -> Option<String> {
+    let manifest_dir = env::var_os("CARGO_MANIFEST_DIR")?;
+    let text =
+        std::fs::read_to_string(Path::new(&manifest_dir).join("../../rust-toolchain.toml")).ok()?;
+    text.lines().find_map(|line| {
+        let value = line
+            .trim()
+            .strip_prefix("channel")?
+            .trim_start()
+            .strip_prefix('=')?
+            .trim();
+        let value = value.strip_prefix('"')?.split('"').next()?;
+        (!value.is_empty()).then(|| value.to_owned())
+    })
 }
 
 /// aya-build copies every built bin target into `OUT_DIR`; the workspace gate
