@@ -4,6 +4,7 @@ name: CI
 # the mitigation is the repository's GitHub Actions allowlist policy (tightened
 # at publish time), not sandboxing here.
 'on':
+  workflow_dispatch:
   push:
     branches: [main, develop]
     paths: &paths
