@@ -740,11 +740,24 @@ mod tests {
             text.contains(&scratch.0.display().to_string()),
             "the refusal must name the contested pin root: {text}"
         );
-        // The first acquirer is this test process, and /proc/locks exposes
-        // the flock owner's pid: the refusal must carry it, because it is
-        // the only identity the kernel gives the operator.
+        // The refusal must carry the pid the kernel exposes for the holder:
+        // the same /proc/locks lookup the code does, keyed by the contested
+        // directory's device and inode, is the authority. Outside a pid
+        // namespace that pid is this process; inside one it is the host's view
+        // of it, which is what an operator would act on.
+        let dir = fs::File::open(&scratch.0).expect("the pin root opens");
+        let (dev, ino) = dir
+            .metadata()
+            .map(|meta| (meta.dev(), meta.ino()))
+            .expect("the pin root metadata reads");
+        let dev_text = format!("{:02x}:{:02x}", (dev >> 8) & 0xfff, dev & 0xff);
+        let locks = fs::read_to_string("/proc/locks").expect("/proc/locks reads");
+        let holder = flock_holder_pids(&locks, &dev_text, ino)
+            .first()
+            .copied()
+            .expect("the kernel names the flock holder in /proc/locks");
         assert!(
-            text.contains(&std::process::id().to_string()),
+            text.contains(&holder.to_string()),
             "the refusal must name the holder pid the kernel exposes: {text}"
         );
     }
