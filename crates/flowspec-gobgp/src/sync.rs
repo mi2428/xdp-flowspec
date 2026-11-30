@@ -387,6 +387,10 @@ impl Reconciler {
         family: Family,
         safi: Safi,
     ) {
+        // XXX: the paths consumed here are the BGP speaker's output: RFC 8955
+        // §6 validation (originator and more-specific checks) is gobgpd's job,
+        // and this loop installs whatever the daemon's table already accepted,
+        // so enable flowspec validation in gobgpd.
         if !self.publish_before_reconcile(agent).await {
             return;
         }
@@ -869,6 +873,11 @@ impl Reconciler {
     /// staged and arms the next poll's retry: an abandoned staged add would be
     /// rejected as a duplicate on every later install.
     async fn publish(&mut self, agent: &AgentClient, staged: &mut bool) {
+        // XXX: the agent's staging set is shared between control clients and
+        // only the staged discard is scoped: this commit publishes every
+        // staged rule of the instance, whoever staged it, so one client's
+        // commit can land another client's staged work; point one adapter per
+        // family at one agent and let it own that instance's staging.
         match agent.commit_in(DEFAULT_VRF).await {
             Ok(()) => {
                 *staged = false;
