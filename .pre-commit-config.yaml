@@ -1,0 +1,17 @@
+# Staged-change hooks for the fast static checks, routed through the same make
+# targets a contributor runs locally; scripts/gate.sh stays the full gate.
+repos:
+  - repo: local
+    hooks:
+      - id: cargo-fmt-clippy
+        name: cargo fmt and clippy
+        entry: make lint-fast
+        language: system
+        files: \.(rs|toml)$
+        pass_filenames: false
+      - id: shellcheck-markdown-prose
+        name: shellcheck and markdown prose
+        entry: make shellcheck prose
+        language: system
+        files: \.(sh|md)$
+        pass_filenames: false
