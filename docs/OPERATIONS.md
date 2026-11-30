@@ -461,3 +461,15 @@ Four properties of the served series are worth knowing ([`crates/flowspec-metric
 - While an instance is down, its last successful per-rule counters stay served next to `flowspec_vrf_up{vrf="..."} 0`, so a scrape series does not churn on an outage.
 - A family with no sample is not served at all, so `flowspec_unsatisfied*` and `flowspec_hooks_attached` appear only when the exporter has rows for them, and a scrape of an agent that answered nothing stays small.
 - `flowspec_agent_up` is a conjunction and cannot name the broken instance; alert on `flowspec_vrf_up` for that, and on `flowspec_hooks_attached` for an interface whose hooks detached while the agent itself is still up.
+
+## Capacity and limits
+
+The README carries the headline facts; the receipts behind them live here.
+
+- The rule table holds 16,384 slots (`MAX_RULES` in `../crates/flowspec-common/src/fib.rs`); a rule carries at most 4 flattened match slots and 4 actions and fails at install time past that.
+- Each commit partitions the published rules by first-component destination prefix into a longest-prefix trie with a 64-candidate cap and a depth cap of 8 containing prefixes; a packet past either cap (or in a family whose always suffix alone exceeds the cap) tail-calls the full 16-tier interpreter walk, and the tail-call budget allows up to 32 tiers.
+- The fallback tier's measured floor: 500,000 packets walked and sampled at ~2,495 pps over the send's 200,392 ms window, the offer fully absorbed with zero drops (`.omo/evidence/080-p5-s34-floor.log`).
+- The containment fast path absorbs a 100,000-pps offer at candidate counts 1, 16 and 64 (`.omo/evidence/080-p5-s66-window.log`).
+- Redirect ids cap at 16,384 with the REDIR map; rule ids are u32 and never reused, and a rule that shifts slots keeps its counters and token bucket.
+- DSCP marking defers to the end of the packet's walk, so when several marking rules match one packet the last mark in evaluation order wins and a dropped packet applies no mark (RFC 8955 section 7.3 leaves interfering marks to the implementation).
+- RFC 8955 section 6 validation (originator and more-specific checks) is the BGP speaker's job; enable flowspec validation in gobgpd.
