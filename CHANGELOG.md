@@ -170,9 +170,3 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `flowspec-gobgp`: the GoBGP v4 gRPC integration, `flowspec-gobgpd` (polls the FlowSpec table and reconciles the agent) and `flowspec-gobgp-inject` (pushes a FlowSpec route into gobgpd).
 - `flowspec-qa`: the UDP traffic generator used by the QA VM.
 - `qa/`: the virtme-ng/QEMU-based VM harness exercising the data plane with real traffic (discard, atomic commit under load, rate limiting, marking, sampling, redirect, IPv6, validation batteries, GoBGP round trip), and `scripts/gate.sh`, the one-command gate (build, clippy `-D warnings`, nextest, eBPF build).
-
-### Known boundaries
-
-- The rule table holds 2 rule slots with 4 flattened match slots per rule (the BPF verifier's explored-state budget caps the linear scan).
-- Rate limiting is a per-CPU token bucket; on an N-CPU box the aggregate rate can reach N times the configured value.
-- Route validation (RFC 8955 section 6 / RFC 8956 section 5) is delegated to the BGP speaker, and VPN FlowSpec (SAFI 134) is not implemented (the adapter speaks SAFI 133).
