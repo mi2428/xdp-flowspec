@@ -124,6 +124,10 @@ struct FakeAgent {
     fail_dels: Arc<AtomicUsize>,
     /// While set, every dump is refused (an agent that cannot answer a read).
     fail_dumps: Arc<AtomicBool>,
+    /// One-shot: after the next staged (commit=false) del is answered, restore
+    /// `staged = active` — the adopt_pinned shape an agent restart produces
+    /// between the del's acceptance and the adapter's cycle commit.
+    readopt_on_del: Arc<AtomicBool>,
     /// The `default` instance's staged set after every non-dump request: a
     /// commit by another client publishes exactly that set, which is what the
     /// ordering assertions read.
@@ -165,6 +169,7 @@ impl FakeAgent {
         let fail_commits = Arc::new(AtomicUsize::new(0));
         let fail_dels = Arc::new(AtomicUsize::new(0));
         let fail_dumps = Arc::new(AtomicBool::new(false));
+        let readopt_on_del = Arc::new(AtomicBool::new(false));
         let staged_log: Arc<Mutex<Vec<Vec<RuleJson>>>> = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&requests);
         let shared_instances = Arc::clone(&instances);
@@ -172,6 +177,7 @@ impl FakeAgent {
         let shared_fail_commits = Arc::clone(&fail_commits);
         let shared_fail_dels = Arc::clone(&fail_dels);
         let shared_fail_dumps = Arc::clone(&fail_dumps);
+        let shared_readopt = Arc::clone(&readopt_on_del);
         let shared_staged_log = Arc::clone(&staged_log);
         let server = tokio::spawn(async move {
             let mut adds = 0usize;
@@ -243,6 +249,20 @@ impl FakeAgent {
                     }
                     _ => Response::err("bad_request", "unexpected request"),
                 };
+                // The one-shot adoption knob: model an agent restart that
+                // completes after a staged del was answered but before the
+                // adapter's cycle commit reaches the store - adopt_pinned
+                // restores the published rules into the staging set,
+                // discarding the staged removals.
+                if let Request::DelRule { commit: false, .. } = &request {
+                    if shared_readopt.swap(false, Ordering::SeqCst) {
+                        let mut instances = shared_instances.lock().await;
+                        if let Some(instance) = instances.get_mut(DEFAULT_VRF) {
+                            instance.staged = instance.active.clone();
+                            instance.staged_rds = instance.active_rds.clone();
+                        }
+                    }
+                }
                 if !matches!(request, Request::Dump { .. }) {
                     let snapshot = shared_instances
                         .lock()
@@ -270,6 +290,7 @@ impl FakeAgent {
             fail_commits,
             fail_dels,
             fail_dumps,
+            readopt_on_del,
             staged_log,
             server,
         }
@@ -384,6 +405,10 @@ impl FakeAgent {
 
     fn fail_next_del(&self) {
         self.fail_dels.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn readopt_after_next_staged_del(&self) {
+        self.readopt_on_del.store(true, Ordering::SeqCst);
     }
 
     async fn break_dumps(&self) {
@@ -2215,6 +2240,65 @@ async fn a_restarted_adapter_sweeps_a_safi_133_rule_withdrawn_while_it_was_down(
     assert!(agent.published().await.is_empty());
 }
 
+// given: a SAFI-133 rule the startup sweep staged for withdrawal while the
+//        adapter was down, and the cycle's commit failing on the same poll
+// when: the adapter restarts and polls again
+// then: the failed publish kept both the proof and the installed entry, and
+//       the next poll's stale loop re-delivers the withdrawal - the proof does
+//       not outlive the rule (the loop-2 security lane's c2 edge)
+#[tokio::test]
+async fn a_sweep_withdrawal_survives_a_failed_commit_and_re_delivers() {
+    let agent = FakeAgent::start(0);
+    let client = agent.client();
+    let mut first = Reconciler::new(None);
+    let state = first.state_dir().to_path_buf();
+    first.apply(&client, &[route(1_000.0)], Family::Ipv4).await;
+    agent.requests().await;
+    drop(first);
+
+    // the rule is withdrawn from BGP while the adapter is down; the restarted
+    // adapter's startup sweep stages the removal and the commit fails
+    let mut restarted = Reconciler::new(None);
+    restarted.set_state_dir(&state);
+    agent.fail_next_commit();
+    restarted.apply(&client, &[], Family::Ipv4).await;
+    agent.requests().await;
+
+    // the proof and the installed entry both survived the failed publish
+    let file = std::fs::read_to_string(state.join("installed-ipv4.json"))
+        .expect("the ownership state file exists");
+    let hex = rule_of(&route(1_000.0))
+        .nlri_hex
+        .expect("the fixture frames its NLRI");
+    assert!(
+        file.contains(&hex),
+        "the proof survives the failed commit: {file}"
+    );
+
+    // the next poll re-delivers the withdrawal through the pending-commit
+    // retry: the agent's staged removal from the failed cycle is still there,
+    // so publish_before_reconcile publishes it before the reconcile runs
+    restarted.apply(&client, &[], Family::Ipv4).await;
+    assert_eq!(
+        agent.requests().await,
+        vec![commit()],
+        "the pending-commit retry lands the staged withdrawal"
+    );
+    assert!(agent.published().await.is_empty());
+
+    // and the ownership file no longer names the withdrawn rule: the proof
+    // dropped with the publication
+    let file = std::fs::read_to_string(state.join("installed-ipv4.json"))
+        .expect("the ownership state file exists");
+    let hex = rule_of(&route(1_000.0))
+        .nlri_hex
+        .expect("the fixture frames its NLRI");
+    assert!(
+        !file.contains(&hex),
+        "the proof went with the completed withdrawal: {file}"
+    );
+}
+
 // given: a rule an operator installed while no adapter ran, with no ownership
 //        proof anywhere
 // when: a fresh adapter's first poll runs against an empty snapshot
@@ -2270,6 +2354,271 @@ async fn a_restarted_adapter_still_withdraws_its_own_rule_when_bgp_withdraws_it(
         "the persisted ownership proof lets the restarted adapter withdraw the rule"
     );
     assert!(agent.published().await.is_empty());
+}
+
+// --- the ownership proof's lifetime vs the publication (the fresh day-2 audit's
+// P1): a staged SAFI-133 withdrawal used to revoke the durable proof on the
+// staged del's Ok, before any publish - so a failed publish or an agent death
+// in the del-to-commit window left the rule rehydrated, enforced and provable
+// by nothing, and a withdrawn route kept policing forever.
+
+// given: a rule installed and its ownership proof on disk, and the snapshot
+//        withdrawing it while the agent's commit fails
+// when: the adapter stages the removal and the cycle's publish fails
+// then: the rule still polices and the ownership file still names it - the
+//       proof outlives the failed publish
+#[tokio::test]
+async fn a_failed_publish_keeps_the_ownership_proof_of_a_staged_withdrawal() {
+    let agent = FakeAgent::start(0);
+    let client = agent.client();
+    let mut reconciler = Reconciler::new(None);
+    let state = reconciler.state_dir().to_path_buf();
+    reconciler
+        .apply(&client, &[route(1_000.0)], Family::Ipv4)
+        .await;
+    assert_eq!(agent.published().await.len(), 1);
+    agent.requests().await;
+
+    let hex = rule_of(&route(1_000.0))
+        .nlri_hex
+        .expect("the fixture frames its NLRI");
+    agent.fail_next_commit();
+    reconciler.apply(&client, &[], Family::Ipv4).await;
+
+    assert_eq!(
+        agent.published().await.len(),
+        1,
+        "a failed publish publishes nothing: the rule still polices"
+    );
+    assert_eq!(
+        agent.requests().await,
+        vec![del_rule(1), commit()],
+        "the failing poll staged the withdrawal and attempted its commit"
+    );
+    let file = std::fs::read_to_string(state.join("installed-ipv4.json"))
+        .expect("the ownership state file exists");
+    assert!(
+        file.contains(&hex),
+        "the proof survives the failed publish: {file}"
+    );
+}
+
+// given: the same staged withdrawal and the cycle's publish landing
+// when: the commit publishes the removal
+// then: the ownership file no longer names the rule - the proof goes with the
+//       publication, which is the only moment it is safe to drop
+#[tokio::test]
+async fn a_landed_publish_drops_the_ownership_proof_of_a_staged_withdrawal() {
+    let agent = FakeAgent::start(0);
+    let client = agent.client();
+    let mut reconciler = Reconciler::new(None);
+    let state = reconciler.state_dir().to_path_buf();
+    reconciler
+        .apply(&client, &[route(1_000.0)], Family::Ipv4)
+        .await;
+    agent.requests().await;
+
+    let hex = rule_of(&route(1_000.0))
+        .nlri_hex
+        .expect("the fixture frames its NLRI");
+    reconciler.apply(&client, &[], Family::Ipv4).await;
+    assert!(agent.published().await.is_empty());
+
+    let file = std::fs::read_to_string(state.join("installed-ipv4.json"))
+        .expect("the ownership state file exists");
+    assert!(
+        !file.contains(&hex),
+        "the proof went with the publication: {file}"
+    );
+}
+
+// given: the withdrawal staged, the publish failed, and the agent restarted
+//        in the window - adopt_pinned rehydrates staged from the ACTIVE pins,
+//        discarding the staged removal and restoring the rule
+// when: the restarted adapter polls against the empty snapshot
+// then: the ownership proof the failed publish preserved lets the sweep
+//       re-withdraw the rehydrated rule, so the withdrawal is durable across
+//       the restart instead of stranding the route
+#[tokio::test]
+async fn a_restart_in_the_withdraw_window_keeps_the_withdrawal_durable() {
+    let agent = FakeAgent::start(0);
+    let client = agent.client();
+    let mut first = Reconciler::new(None);
+    let state = first.state_dir().to_path_buf();
+    first.apply(&client, &[route(1_000.0)], Family::Ipv4).await;
+    agent.requests().await;
+
+    agent.fail_next_commit();
+    first.apply(&client, &[], Family::Ipv4).await;
+    agent.requests().await;
+    drop(first);
+
+    // the agent restart over its pins: the staged deletion is discarded and
+    // the rule comes back, so the restarted adapter's sweep withdraws a rule
+    // the dump really publishes
+    agent.rehydrate(DEFAULT_VRF, 1, true).await;
+
+    let mut restarted = Reconciler::new(None);
+    restarted.set_state_dir(&state);
+    restarted.apply(&client, &[], Family::Ipv4).await;
+    assert_eq!(
+        agent.requests().await,
+        vec![del_rule(1), commit()],
+        "the withdrawal re-completes across the restart: the proof survived the failed publish"
+    );
+    assert!(agent.published().await.is_empty());
+}
+
+// given: the sweep staged a withdrawal and its commit failed, and the agent
+//        restarted in the window while the adapter stayed alive - the staged
+//        removal is discarded and the rule comes back under its id
+// when: the same adapter polls again
+// then: the pending-commit retry publishes the restored rule, and the stale
+//       loop - which still holds the identity the sweep recorded - re-delivers
+//       the withdrawal through the corroboration; without the installed record
+//       no poll of this process would name the rule again
+#[tokio::test]
+async fn the_sweep_recovery_survives_an_agent_restart_under_a_live_adapter() {
+    let agent = FakeAgent::start(0);
+    let client = agent.client();
+    let mut first = Reconciler::new(None);
+    let state = first.state_dir().to_path_buf();
+    first.apply(&client, &[route(1_000.0)], Family::Ipv4).await;
+    agent.requests().await;
+    drop(first);
+
+    let mut restarted = Reconciler::new(None);
+    restarted.set_state_dir(&state);
+    agent.fail_next_commit();
+    restarted.apply(&client, &[], Family::Ipv4).await;
+    agent.requests().await;
+
+    // the agent restart over its pins: adopt_pinned discards the staged
+    // removal, so the retry commit restores the rule instead of landing it
+    agent.rehydrate(DEFAULT_VRF, 1, true).await;
+
+    restarted.apply(&client, &[], Family::Ipv4).await;
+    assert_eq!(
+        agent.requests().await,
+        vec![commit(), del_rule(1), commit()],
+        "the agent restart restores the rule and the stale loop re-delivers the withdrawal in the same poll"
+    );
+    assert!(
+        agent.published().await.is_empty(),
+        "the re-delivered withdrawal lands: the restored rule is gone"
+    );
+    let hex = rule_of(&route(1_000.0))
+        .nlri_hex
+        .expect("the fixture frames its NLRI");
+    let file = std::fs::read_to_string(state.join("installed-ipv4.json"))
+        .expect("the ownership state file exists");
+    assert!(
+        !file.contains(&hex),
+        "the proof went with the completed withdrawal: {file}"
+    );
+}
+
+// given: an installed rule whose recorded id went stale through an agent
+//        restart, and a poll whose corroboration dump cannot be read
+// when: the snapshot withdraws the route
+// then: no del is sent and the identity stays recorded - a read failure must
+//       not turn into a write (the same principle the per-path view follows);
+//       a healed dump lets the next poll withdraw the id the dump publishes
+#[tokio::test]
+async fn a_failed_corroboration_dump_holds_the_withdrawal_until_the_dump_heals() {
+    let agent = FakeAgent::start(0);
+    let client = agent.client();
+    let mut reconciler = Reconciler::new(None);
+    let state = reconciler.state_dir().to_path_buf();
+    reconciler
+        .apply(&client, &[route(1_000.0)], Family::Ipv4)
+        .await;
+    assert_eq!(agent.published().await.len(), 1);
+    agent.requests().await;
+
+    // the agent restarts and renumbers the rule (1 -> 7): the recorded id no
+    // longer names the rule, which is the state the corroboration exists for
+    agent.rehydrate(DEFAULT_VRF, 7, true).await;
+    agent.break_dumps().await;
+
+    reconciler.apply(&client, &[], Family::Ipv4).await;
+    let poll = agent.requests().await;
+    assert!(
+        !poll
+            .iter()
+            .any(|request| matches!(request, Request::DelRule { .. })),
+        "a dump that cannot be read must not turn into a del: {poll:?}"
+    );
+    let hex = rule_of(&route(1_000.0))
+        .nlri_hex
+        .expect("the fixture frames its NLRI");
+    let file = std::fs::read_to_string(state.join("installed-ipv4.json"))
+        .expect("the ownership state file exists");
+    assert!(
+        file.contains(&hex),
+        "the identity stays recorded while the withdrawal holds: {file}"
+    );
+
+    // the healed dump lets the next poll withdraw the id the dump publishes
+    agent.heal_dumps().await;
+    reconciler.apply(&client, &[], Family::Ipv4).await;
+    assert_eq!(
+        agent.requests().await,
+        vec![del_rule(7), commit()],
+        "the healed dump re-points the withdrawal at the id the dump publishes"
+    );
+    assert!(agent.published().await.is_empty());
+}
+
+// given: a staged SAFI-133 withdrawal whose agent restarts after the del was
+//        answered but before the cycle commit reaches the store - adoption
+//        restores the rule into the staging set, so the commit publishes the
+//        rule back and answers Ok
+// when: the poll's discharge runs
+// then: the discharge trusts the data plane, not the commit's answer - the
+//       identity and its proof survive (the rule is still enforced), and the
+//       next poll's stale loop re-delivers the withdrawal instead of
+//       stranding a policed route with no handle
+#[tokio::test]
+async fn the_discharge_holds_an_identity_the_restarted_agent_published_back() {
+    let agent = FakeAgent::start(0);
+    let client = agent.client();
+    let mut reconciler = Reconciler::new(None);
+    let state = reconciler.state_dir().to_path_buf();
+    reconciler
+        .apply(&client, &[route(1_000.0)], Family::Ipv4)
+        .await;
+    assert_eq!(agent.published().await.len(), 1);
+    agent.requests().await;
+
+    // the agent restart inside the del-to-commit span: adoption puts the rule
+    // back into the staging set, so the cycle's commit republishes it
+    agent.readopt_after_next_staged_del();
+    reconciler.apply(&client, &[], Family::Ipv4).await;
+    assert_eq!(
+        agent.published().await.len(),
+        1,
+        "the restarted agent's commit republished the rule"
+    );
+    let hex = rule_of(&route(1_000.0))
+        .nlri_hex
+        .expect("the fixture frames its NLRI");
+    let file = std::fs::read_to_string(state.join("installed-ipv4.json"))
+        .expect("the ownership state file exists");
+    assert!(
+        file.contains(&hex),
+        "the discharge holds the identity the data plane still enforces: {file}"
+    );
+
+    // the next poll's stale loop re-delivers the withdrawal and it lands
+    reconciler.apply(&client, &[], Family::Ipv4).await;
+    assert!(agent.published().await.is_empty());
+    let file = std::fs::read_to_string(state.join("installed-ipv4.json"))
+        .expect("the ownership state file exists");
+    assert!(
+        !file.contains(&hex),
+        "the proof went with the completed withdrawal: {file}"
+    );
 }
 
 /// The recorded-id fallback of [`Reconciler::state_for`] is what lets one

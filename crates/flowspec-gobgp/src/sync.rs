@@ -268,6 +268,12 @@ pub struct Reconciler {
     /// committed: the dump cannot show it, so publishing is the only way to
     /// adopt it.
     orphaned_stages: BTreeSet<String>,
+    /// Withdrawals staged but not yet published, as (vrf, nlri hex) pairs. The
+    /// ownership proof for each stays alive until the cycle's commit lands: a
+    /// failed publish or an agent death in the staging window must leave the
+    /// rehydrated rule provable, or a withdrawn route keeps policing with no
+    /// way to name it (the fresh day-2 audit's P1).
+    pending_withdraw: Vec<(String, String)>,
     /// Whether the one-shot startup sweep has run.
     swept: bool,
 }
@@ -286,6 +292,7 @@ impl Reconciler {
             redirect_ifindex,
             pending_commits: BTreeSet::new(),
             orphaned_stages: BTreeSet::new(),
+            pending_withdraw: Vec::new(),
             swept: false,
         }
     }
@@ -567,7 +574,17 @@ impl Reconciler {
         let stale: Vec<String> = self
             .installed
             .keys()
-            .filter(|key| !seen.contains(*key))
+            .filter(|key| {
+                !seen.contains(*key)
+                    // a withdrawal this poll already staged (an is_withdraw
+                    // path or an earlier stale hit) must not re-del: the
+                    // cycle's commit lands it and the discharge below cleans
+                    // the identity up
+                    && !self
+                        .pending_withdraw
+                        .iter()
+                        .any(|(_, hex)| hex == *key)
+            })
             .cloned()
             .collect();
         for key in stale {
@@ -582,6 +599,60 @@ impl Reconciler {
         if staged {
             self.publish(agent, &mut staged).await;
         }
+        // The cycle's commit landed: the rules it withdrew left the desired
+        // table and the data plane together, so now - and only now - their
+        // ownership proofs may go. A failed publish keeps both the proofs and
+        // the installed entries, so the next poll's stale loop re-delivers
+        // instead of forgetting the withdrawal.
+        if !staged {
+            // The cycle's commit answered Ok, but an Ok from an agent that
+            // restarted inside the del-to-commit window publishes the adopted
+            // pins instead of the staged removals: the withdrawal the pending
+            // list describes may be back in the data plane. The discharge
+            // therefore trusts the data plane, not the commit's answer - the
+            // same verify-after-acceptance idiom retry_stale_removals runs.
+            // One dump per withdrawing poll; a read failure holds every entry
+            // (the records and the proofs stay, and the next poll's stale loop
+            // re-delivers - the same principle the corroboration's hold
+            // follows).
+            let pending = std::mem::take(&mut self.pending_withdraw);
+            if !pending.is_empty() {
+                match agent.dump_vrf(DEFAULT_VRF).await {
+                    Ok(rows) => {
+                        for (vrf, hex) in pending {
+                            if rows
+                                .iter()
+                                .any(|row| row.rule.nlri_hex.as_deref() == Some(hex.as_str()))
+                            {
+                                // the rule the commit was meant to withdraw is
+                                // still enforced: keep the identity and its
+                                // proof so the next poll's stale loop
+                                // re-delivers the withdrawal
+                                tracing::warn!(
+                                    nlri_hex = %hex,
+                                    "the withdrawn flowspec rule is still enforced after the cycle commit; holding the identity for the next poll"
+                                );
+                                continue;
+                            }
+                            self.installed.remove(&hex);
+                            self.disprove(&vrf, &hex);
+                            tracing::info!(
+                                nlri_hex = %hex,
+                                "flowspec rule withdrawal landed after the cycle commit"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            count = pending.len(),
+                            %err,
+                            "reading the instance to verify the landed withdrawals failed; holding the identities for the next poll"
+                        );
+                    }
+                }
+            }
+        }
+        self.pending_withdraw.clear();
         if self.ownership_dirty {
             self.ownership_dirty = false;
             let path = ownership_path(&self.state_dir, family_name);
@@ -1077,7 +1148,26 @@ impl Reconciler {
                 Ok(()) => {
                     swept += 1;
                     *staged = true;
-                    self.disprove(&row.vrf, hex);
+                    // The removal is staged, not published: the identity stays
+                    // installed and provable until the cycle's commit lands.
+                    // Recording the installed entry is what makes the failed
+                    // publish recoverable - without it a failed commit drops
+                    // the pending list and leaves the proof outliving the
+                    // rule, which would let a later poll prove an identity
+                    // this adapter no longer holds and delete an operator's
+                    // re-stated rule (the loop-2 security lane's c2 edge).
+                    self.installed.insert(
+                        hex.to_owned(),
+                        Installed {
+                            vrf: row.vrf.clone(),
+                            rule_id: row.rule_id,
+                            rd: None,
+                            own: true,
+                            unowned_ids: Vec::new(),
+                        },
+                    );
+                    self.pending_withdraw
+                        .push((row.vrf.clone(), hex.to_owned()));
                     tracing::info!(
                         vrf = %row.vrf,
                         rule_id = row.rule_id,
@@ -1849,9 +1939,88 @@ impl Reconciler {
             return Ok(false);
         }
         let vrf = recorded.vrf.clone();
-        let rule_id = recorded.rule_id;
+        let mut rule_id = recorded.rule_id;
         let rd = recorded.rd.clone();
         let commit = rd.is_some();
+        // The recorded id is process-local: an agent restart renumbers every
+        // published rule from 1 in buffer-slot order, and the store's del
+        // resolves by id alone - a stale id can name another identity's rule
+        // and strand this identity's own. Corroborate against the dump before
+        // deling: the row that currently publishes this identity's NLRI names
+        // the id to withdraw, a dump that publishes no row for it means the
+        // rule is not in the data plane (the withdrawal is already true), and
+        // a dump that cannot be read holds the withdrawal for the next poll -
+        // the same principle the per-path view follows (a read failure must
+        // not turn into a write): deling the recorded id here would delete
+        // whatever rule the renumbered id now names and strand this
+        // identity's own, so the identity stays recorded and the next poll
+        // retries.
+        match agent.dump_vrf(&vrf).await {
+            Ok(rows) => {
+                match rows.iter().find(|row| {
+                    match row.rule.nlri_hex.as_deref() {
+                        Some(row_hex) => {
+                            row_hex == nlri_hex
+                                // two RDs over one instance state one policy,
+                                // and the dump frames it with the first RD
+                                // only: the second RD's identity recognises
+                                // its row by the body after the frame (the
+                                // same comparison state_for uses)
+                                || (recorded.rd.is_some()
+                                    && (same_policy_body(nlri_hex, row_hex)
+                                        // a coverage-less rehydration re-encodes
+                                        // the rule SAFI-133-shaped: the row is
+                                        // [len][body] and its body is the
+                                        // recorded framed identity's body
+                                        || (nlri_hex.len()
+                                            > VPN_FRAME_PREFIX_HEX
+                                            && row_hex.len() >= 2
+                                            && row_hex[2..]
+                                                == nlri_hex[VPN_FRAME_PREFIX_HEX..])))
+                        }
+                        None => false,
+                    }
+                }) {
+                    Some(row) => {
+                        if row.rule_id != rule_id {
+                            tracing::info!(
+                                nlri_hex,
+                                vrf = %vrf,
+                                recorded_rule_id = rule_id,
+                                current_rule_id = row.rule_id,
+                                "the recorded rule id no longer names this identity's policy; the withdrawal targets the id the dump publishes"
+                            );
+                            rule_id = row.rule_id;
+                            if let Some(entry) = self.installed.get_mut(nlri_hex) {
+                                entry.rule_id = row.rule_id;
+                            }
+                        }
+                    }
+                    None => {
+                        // the data plane holds no rule for this identity: the
+                        // withdrawal is already true wherever it matters, so the
+                        // record and the proof can go without a del
+                        tracing::info!(
+                            nlri_hex,
+                            vrf = %vrf,
+                            "the dump publishes no rule for this identity; the withdrawal is already true"
+                        );
+                        self.installed.remove(nlri_hex);
+                        self.disprove(&vrf, nlri_hex);
+                        return Ok(false);
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    nlri_hex,
+                    vrf = %vrf,
+                    %err,
+                    "reading the instance to corroborate the recorded rule id failed; holding the withdrawal for the next poll"
+                );
+                return Err(err.to_string());
+            }
+        }
         let mut outcome = agent
             .del_rule_in(&vrf, rule_id, rd.as_deref(), commit)
             .await;
@@ -1872,9 +2041,11 @@ impl Reconciler {
         }
         match outcome {
             Ok(()) => {
-                self.installed.remove(nlri_hex);
-                self.disprove(&vrf, nlri_hex);
                 if commit {
+                    // the del was committed: the rule left the data plane and
+                    // the desired table in one step, so the proof goes with it
+                    self.installed.remove(nlri_hex);
+                    self.disprove(&vrf, nlri_hex);
                     tracing::info!(
                         nlri_hex,
                         vrf = %vrf,
@@ -1883,8 +2054,18 @@ impl Reconciler {
                         "vpn flowspec rule withdrawn from the instance that enforced it"
                     );
                 } else {
+                    // the removal is staged, not published: the rule still
+                    // enforces from the ACTIVE generation and stays installed
+                    // and provable until the cycle's commit lands. Revoking the
+                    // proof here would strand it if the commit failed or the
+                    // agent restarted before the publish - a withdrawn route
+                    // would keep policing with no way to name it (the fresh
+                    // day-2 audit's P1). The proof is dropped when the publish
+                    // lands (the pending_withdraw discharge at the poll end).
+                    self.pending_withdraw
+                        .push((vrf.to_owned(), nlri_hex.to_owned()));
                     *staged = true;
-                    tracing::info!(nlri_hex, vrf = %vrf, rule_id, "flowspec rule withdrawn");
+                    tracing::info!(nlri_hex, vrf = %vrf, rule_id, "flowspec rule withdrawal staged; the ownership proof stays until the commit lands");
                 }
                 Ok(true)
             }

@@ -7679,3 +7679,148 @@ scenario_s87() {
         fail "$name" "$reason"
     fi
 }
+
+# --- S88: the ownership proof outlives a kill anywhere in the withdrawal
+# window. The adapter stages a SAFI-133 withdrawal and publishes it at the
+# poll's end, and the fresh day-2 audit's P1 was the window between them: a
+# crash there used to revoke the durable ownership proof while the rule stayed
+# rehydrated and enforcing, so a withdrawn route kept policing forever. The
+# fix defers the proof's revocation to the cycle's commit, and this scenario
+# samples the whole window with a kill storm: three SIGKILLs of the agent at
+# different offsets after the BGP withdrawal (before, inside and after the
+# staged-del-to-commit span), each followed by a restart. Whatever phase each
+# kill lands in, the withdrawal must eventually complete - the route stops
+# being policed, the dump holds no rule, and the agent does not crash-loop. ---
+
+# The IPv4 FlowSpec NLRI S88 rides: S86's, [type 06][plen 0x20][192.168.100.2]
+# - the destination the discard rule polices and the blue-bypass flow targets.
+S88_NLRI=060120c0a86402
+
+scenario_s88() {
+    name="S88 withdraw-window-kill-durability"
+    write_gobgpd_conf
+    "$GOBGPD" -f /tmp/gobgpd.conf --api-hosts 127.0.0.1:50051 --pprof-disable \
+        --metrics-path= >/tmp/s88-gobgpd.log 2>&1 &
+    gobgpd_pid=$!
+    ready=no
+    tries=0
+    while [ "$tries" -lt 15 ]; do
+        if "$INJECT" --gobgp 127.0.0.1:50051 --family v4 list >/tmp/s88-list.log 2>&1; then
+            ready=yes
+            break
+        fi
+        kill -0 "$gobgpd_pid" 2>/dev/null || break
+        tries=$((tries + 1))
+        sleep 1
+    done
+    if [ "$ready" != yes ]; then
+        fail "$name" "the gobgpd API never answered: $(tail -1 /tmp/s88-gobgpd.log)"
+        return
+    fi
+
+    "$ADAPTER" --gobgp 127.0.0.1:50051 --agent "$SOCK" --family v4 --poll-secs 1 \
+        >/tmp/s88-adapter.log 2>&1 &
+    adapter_pid=$!
+
+    "$INJECT" --gobgp 127.0.0.1:50051 --family v4 add --nlri "$S88_NLRI" \
+        --action '[{"kind":"discard"}]' >/tmp/s88-inject.log 2>&1
+    injected=$?
+    installed=no
+    tries=0
+    while [ "$tries" -lt 15 ]; do
+        ctl dump 2>/dev/null | sed -n '1,/^staged:$/p' >/tmp/s88-active-1.txt
+        if grep -q '"type": "dst-prefix"' /tmp/s88-active-1.txt 2>/dev/null; then
+            installed=yes
+            break
+        fi
+        kill -0 "$adapter_pid" 2>/dev/null || break
+        tries=$((tries + 1))
+        sleep 1
+    done
+
+    # Positive control: the discard really blocks this flow.
+    recv_in_netns --port 9940 --timeout 4 >/tmp/s88-before-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 9940 --count 20 --size 200 --pps 20 >/tmp/s88-before-send.log 2>&1
+    wait "$recv_pid"
+    received_before=$(sed -n 's/^RECV count=\([0-9][0-9]*\) .*/\1/p' /tmp/s88-before-recv.log)
+
+    # The BGP withdrawal, then the kill storm: three SIGKILLs of the agent at
+    # increasing offsets, each followed by a restart. The offsets sample the
+    # withdrawal window: before the staged del, inside it, and after the
+    # cycle's commit.
+    "$INJECT" --gobgp 127.0.0.1:50051 --family v4 del --nlri "$S88_NLRI" \
+        --action '[{"kind":"discard"}]' >/tmp/s88-del.log 2>&1
+    withdrawn=$?
+    kills=0
+    for offset in 0.1 0.4 0.9; do
+        sleep "$offset"
+        if kill -0 "$adapter_pid" 2>/dev/null; then
+            kill -9 "$adapter_pid" 2>/dev/null || true
+            wait "$adapter_pid" 2>/dev/null || true
+            kills=$((kills + 1))
+            if ! restart_agent; then
+                fail "$name" "the agent did not come back after kill $kills: $(tail -2 "$AGENT_LOG")"
+                return
+            fi
+            "$ADAPTER" --gobgp 127.0.0.1:50051 --agent "$SOCK" --family v4 --poll-secs 1 \
+                >>/tmp/s88-adapter.log 2>&1 &
+            adapter_pid=$!
+        fi
+    done
+
+    # The settle: enough polls for the withdrawal to complete across whatever
+    # phase the kills landed in, then the durability assertions.
+    sleep 4
+    ctl dump 2>/dev/null | sed -n '1,/^staged:$/p' >/tmp/s88-active-2.txt
+    rows=$(grep -c '"rule_id"' /tmp/s88-active-2.txt 2>/dev/null || true)
+
+    # The durability proof: the withdrawn route is no longer policed.
+    recv_in_netns --port 9941 --timeout 4 >/tmp/s88-after-recv.log 2>&1 &
+    recv_pid=$!
+    sleep 1
+    send_flow --port 9941 --count 20 --size 200 --pps 20 >/tmp/s88-after-send.log 2>&1
+    wait "$recv_pid"
+    received_after=$(sed -n 's/^RECV count=\([0-9][0-9]*\) .*/\1/p' /tmp/s88-after-recv.log)
+
+    # The agent is up and stays up (no crash-loop from the kill storm): the
+    # control socket answering a dump is the liveness probe.
+    agent_up=no
+    tries=0
+    while [ "$tries" -lt 8 ]; do
+        if ctl dump >/dev/null 2>&1; then
+            agent_up=yes
+            break
+        fi
+        tries=$((tries + 1))
+        sleep 1
+    done
+
+    kill "$adapter_pid" 2>/dev/null
+    wait "$adapter_pid" 2>/dev/null
+    kill "$gobgpd_pid" 2>/dev/null
+    wait "$gobgpd_pid" 2>/dev/null
+    ctl flush >/dev/null 2>&1
+    ctl commit >/dev/null 2>&1
+
+    reason=""
+    [ "$injected" -eq 0 ] || reason="$reason inject-failed:$(tail -1 /tmp/s88-inject.log)"
+    [ "$installed" = yes ] ||
+        reason="$reason the-discard-rule-never-installed:[$(tail -1 /tmp/s88-adapter.log 2>/dev/null)]"
+    [ -n "$received_before" ] && [ "$received_before" -eq 0 ] 2>/dev/null ||
+        reason="$reason the-discard-never-policed:received=$received_before $(last_recv /tmp/s88-before-recv.log)"
+    [ "$withdrawn" -eq 0 ] || reason="$reason the-withdrawal-inject-failed:$(tail -1 /tmp/s88-del.log)"
+    [ "$kills" -ge 1 ] 2>/dev/null ||
+        reason="$reason the-kill-storm-never-ran (the adapter died before any kill)"
+    [ "$agent_up" = yes ] ||
+        reason="$reason the-agent-crash-looped-after-the-kill-storm"
+    [ "$rows" = 0 ] || reason="$reason the-withdrawn-rule-still-shows-in-the-dump:$rows row(s)"
+    [ -n "$received_after" ] && [ "$received_after" -eq 20 ] 2>/dev/null ||
+        reason="$reason the-withdrawn-route-still-policed-after-the-settle:received=$received_after $(last_recv /tmp/s88-after-recv.log)"
+    if [ -z "$reason" ]; then
+        pass "$name"
+    else
+        fail "$name" "$reason"
+    fi
+}
