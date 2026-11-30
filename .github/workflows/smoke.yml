@@ -7,4 +7,4 @@ jobs:
   smoke:
     runs-on: ubuntu-latest-self-hosted
     steps:
-      - run: echo "the runner works: $(uname -m) $(date -Is)"
+      - run: 'echo "the runner works: $(uname -m) $(date -Is)"'
