@@ -1,6 +1,6 @@
 [package]
 name = "flowspec-gobgp"
-version = "0.9.1"
+version = "0.9.2"
 authors = ["mi2428"]
 edition = "2021"
 description = "GoBGP gRPC integration for the xdp-flowspec data plane"
@@ -19,7 +19,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
-flowspec-common = { path = "../flowspec-common", version = "0.9.1" }
+flowspec-common = { path = "../flowspec-common", version = "0.9.2" }
 prost = "0.13"
 prost-types = "0.13"
 serde_json = "1"

@@ -1,6 +1,6 @@
 [package]
 name = "flowspec-ctl"
-version = "0.9.1"
+version = "0.9.2"
 authors = ["mi2428"]
 edition = "2021"
 description = "Control CLI for the flowspec-agent data-plane daemon"
@@ -15,7 +15,7 @@ rust-version = "1.85"
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
-flowspec-common = { path = "../flowspec-common", version = "0.9.1" }
+flowspec-common = { path = "../flowspec-common", version = "0.9.2" }
 serde_json = "1"
 
 [[bin]]

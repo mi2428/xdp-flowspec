@@ -3,6 +3,26 @@
 All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.2] - 2026-11-30
+
+### Added
+
+- A tag-triggered release workflow that builds x86_64 and aarch64 on GitHub-hosted runners inside Debian 12 containers, publishes both AUR packages, and then publishes the GitHub Release.
+- `xdp-flowspec-bin` on the AUR, plus `scripts/aur-publish.sh` to fill its checksums from a release and push both AUR repositories.
+- A `pkg/deb/build-deb.sh` builder for the release `.deb`, and a Debian 12 install smoke test in `scripts/build-in-debian12.sh`.
+
+### Fixed
+
+- The gRPC bindings build with the protoc and well-known includes from `protoc-bin-vendored`, so Debian 12's protoc 3.21 no longer rejects `debug_redact` and a clean chroot needs no distro protobuf.
+- The agent's eBPF build uses the channel pinned in `rust-toolchain.toml` instead of whatever `rustup run nightly` resolves to, so a distro build installs rust-src once and stays on the validated compiler.
+
+### Changed
+
+- Version 0.9.2; the data plane sources are unchanged from 0.9.1.
+- The release binaries are built in Debian 12 containers and require glibc 2.34 or newer.
+- The release workflow requires a public repository, because AUR and release assets are fetched anonymously.
+- The README documents the AUR, `.deb` and tarball install channels.
+
 ## [0.9.1] - 2026-11-30
 
 ### Added
