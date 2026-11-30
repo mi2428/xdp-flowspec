@@ -1480,7 +1480,6 @@ scenario_s27() {
         fail "$name" "the agent rejected the loopback redirect rule"
         return
     }
-    fsb_ifindex=$("$IP" netns exec "$NETNS" cat /sys/class/net/fs-b/ifindex 2>/dev/null)
     recv_in_netns --port 7351 --timeout 4 --expect 50 >/tmp/s27.log 2>&1 &
     recv_pid=$!
     sleep 1
@@ -2204,7 +2203,7 @@ scenario_s37() {
         fail "$name" "cannot move fs-s into $NETNS"
         return
     }
-    $IP netns exec "$NETNS" $IP link set fs-s up
+    "$IP" netns exec "$NETNS" "$IP" link set fs-s up
     FS_R_IFINDEX=$(cat /sys/class/net/fs-r/ifindex 2>/dev/null)
     FS_S_IFINDEX=$($IP netns exec "$NETNS" cat /sys/class/net/fs-s/ifindex 2>/dev/null)
     FS_B_IFINDEX=$($IP netns exec "$NETNS" cat /sys/class/net/fs-b/ifindex 2>/dev/null)
@@ -2865,6 +2864,9 @@ scenario_s40() {
     }
     reason=""
     for spec in "qinq 7401" "mpls 7402" "pppoe 7403"; do
+        # spec is a fixed "<encap> <port>" pair; splitting it into the two
+        # positional parameters the next lines read is the intent.
+        # shellcheck disable=SC2086
         set -- $spec
         encap=$1
         port=$2
@@ -2878,10 +2880,10 @@ scenario_s40() {
         fi
         # The verdict receiver covers the whole burst: a classified frame is
         # dropped at tc egress and never reaches it.
-        recv_in_netns --bind "$B_IP" --port "$port" --timeout 4 --expect 0 >/tmp/s40-$encap-verdict.log 2>&1 &
+        recv_in_netns --bind "$B_IP" --port "$port" --timeout 4 --expect 0 >"/tmp/s40-$encap-verdict.log" 2>&1 &
         recv_pid=$!
         sleep 1
-        if ! forge_send --port "$port" --count 20 --pps 100 --encap "$encap" >/tmp/s40-$encap-send.log 2>&1; then
+        if ! forge_send --port "$port" --count 20 --pps 100 --encap "$encap" >"/tmp/s40-$encap-send.log" 2>&1; then
             # A non-zero forge exit is not fatal on its own: the per-rule
             # counters below are authoritative (a frame a drop rule consumes
             # at tc egress surfaces as ENOBUFS on the sender yet still bumps
@@ -2897,8 +2899,8 @@ scenario_s40() {
         neg_dropped=$(rule_stat "$id_neg" 5)
         ctl del "$id" >/dev/null 2>&1
         ctl commit >/dev/null 2>&1
-        [ "$verdict" = ok ] || reason="$reason $encap-verdict=$verdict (the drop rule's frames must never deliver): $(last_recv /tmp/s40-$encap-verdict.log)"
-        [ "$dropped" = 20 ] || reason="$reason $encap-dropped=$dropped-want=20(forge_rc=$forge_rc log=$(tail -1 /tmp/s40-$encap-send.log))"
+        [ "$verdict" = ok ] || reason="$reason $encap-verdict=$verdict (the drop rule's frames must never deliver): $(last_recv "/tmp/s40-$encap-verdict.log")"
+        [ "$dropped" = 20 ] || reason="$reason $encap-dropped=$dropped-want=20(forge_rc=$forge_rc log=$(tail -1 "/tmp/s40-$encap-send.log"))"
         [ "$matched" = 20 ] || reason="$reason $encap-matched=$matched-want=20(forge_rc=$forge_rc)"
         [ "$neg_dropped" = 0 ] || reason="$reason $encap-negative-control-leaked=$neg_dropped-want=0"
     done
@@ -5284,7 +5286,6 @@ scenario_s67() {
     rebound_rows=$(grep -c '"rule_id"' /tmp/s67-blue-2.txt 2>/dev/null || true)
     gone_dump=$(grep -o '"rule_id": [0-9]*\|"rds": \[[^]]*\]' /tmp/s67-blue-3.txt 2>/dev/null | tr '\n' ' ')
     adapter_tail=$(tail -12 /tmp/s67-adapter.log 2>/dev/null | sed 's/[^[:print:]]\[[0-9;]*m//g' | tr '\n' '|')
-    agent_tail=$(tail -18 "$AGENT_LOG" 2>/dev/null | sed 's/[^[:print:]]\[[0-9;]*m//g' | tr '\n' '|')
     hint "S67 re-bind: own=${rebound_own:-0} comparison=${comparison_only:-0} file-has-identity=$file_has_identity installed=$installed_lines rejected=$reject_lines rebound-rows=$rebound_rows gone-dump=[$gone_dump] tail=[$adapter_tail]"
     "$INJECT" --gobgp 127.0.0.1:50051 --family vpn-v4 del --nlri "$S39_VPN_NLRI" \
         --action '[{"kind":"discard"}]' >/tmp/s67-del.log 2>&1
@@ -5728,6 +5729,9 @@ scenario_s69() {
 
     reason=""
     [ "$stamped" = yes ] || reason="$reason no-stamp-at-first-boot"
+    # The pin root holds BPF pin names (plain identifiers) and the listing
+    # only fills a diagnostic string, so ls is safe here.
+    # shellcheck disable=SC2012
     [ "$parked" = yes ] || reason="$reason pins-not-parked:$(ls /sys/fs/bpf 2>/dev/null | tr '\n' ' ')"
     [ "$warned" -ge 1 ] || reason="$reason park-warning-missing:$(tail -1 "$AGENT_LOG")"
     [ "$restamped" = yes ] || reason="$reason fresh-boot-not-restamped"
@@ -6375,7 +6379,7 @@ scenario_s77() {
     sleep 1
     icmp6_send --type 128 --count 5 --pps 50 >/dev/null 2>&1
     wait "$recv_pid"
-    neigh=$($IP netns exec "$NETNS" $IP -6 neigh show "$A_IP6" 2>/dev/null)
+    neigh=$("$IP" netns exec "$NETNS" "$IP" -6 neigh show "$A_IP6" 2>/dev/null)
     case "$neigh" in
     *lladdr*) warmed=ok ;;
     *) warmed=bad ;;
@@ -6706,6 +6710,9 @@ scenario_s79() {
         # XDP state and the pin root as the agent left them.
         peer_diag=$(cat "$S79_PEER_LOG" 2>/dev/null)
         peer_link=$("$IP" -d link show dev "$S79_DST" 2>/dev/null | tail -3 | tr '\n' '|')
+        # The pin directory holds BPF pin names; the listing only fills the
+        # fail message below.
+        # shellcheck disable=SC2012
         peer_pins=$(ls "$S79_PEER_PIN" 2>/dev/null | tr '\n' ' ')
         s79_cleanup
         fail "$name" "the peer's pass-through program never attached in native mode (socket=$peer_ready attaches=$peer_mode) peer-log:
