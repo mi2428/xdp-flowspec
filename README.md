@@ -19,8 +19,6 @@ make test    # the nextest suite
 
 On Arch Linux, [`pkg/PKGBUILD`](pkg/PKGBUILD) packages the agent, the CLI, the adapter and the exporter with their systemd units and `/etc/conf.d` files.
 
-## Usage
-
 Set the interface in `/etc/conf.d/flowspec-agent` (`FLOWSPEC_IFACE=eth0`, optionally `FLOWSPEC_OPTS="--xdp-mode native --iface eth1"` and `FLOWSPEC_VRF_TABLE=/etc/flowspec/vrf-table.json`), the pairing in `/etc/conf.d/flowspec-gobgpd` (`FLOWSPEC_GOBGP=127.0.0.1:50051`, `FLOWSPEC_FAMILY=v4`, `FLOWSPEC_POLL_SECS=5`), then enable the units.
 
 ```sh
