@@ -11,6 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A SECURITY.md is added as the public entry point for reporting security issues.
 - A `Makefile` exposes the build/test/lint/QA targets, and a pre-commit helper runs the fast static checks locally.
 - The gate gains a shellcheck step over the nine tracked shell scripts (`qa/` and `scripts/`) and extends the markdown prose check to `docs/*.md` and `SECURITY.md`, so one gate run keeps every static check green.
+- The probe re-run measures the shipped programs on the 0.9.1 ELF, whose layout the version bump moved: flowspec_xdp 769,734, flowspec_tc 720,222 and the fallback tier 668,298 processed instructions, identical to 0.9.0, and the README carries the new release digest `d547f0d740020754fe24d95eca2fd829`.
 
 ### Changed
 

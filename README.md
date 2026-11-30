@@ -117,7 +117,7 @@ The round fails unless the agent's logged `FLOWSPEC_ELF_MD5` matches the host bu
 
 > [!IMPORTANT]
 > - The agent needs root or CAP_BPF plus CAP_NET_ADMIN, `/sys/fs/bpf` mounted as bpffs, and Linux 6.6 or newer for TCX egress (on older kernels the TC filter is a netlink attachment that survives an agent crash and is replaced by the next start).
-> - The kernel verifies each program at load against a 1,000,000-instruction budget: the shipped containment entry measures 769,734 and the fallback tier 668,298 processed instructions on kernel 7.2.11, re-measured by the load-only probe on every data-plane change because the counts drift with the ELF layout (release digest `fde4b66e59139fc311f7e506d1378b06`).
+> - The kernel verifies each program at load against a 1,000,000-instruction budget: the shipped containment entry measures 769,734 and the fallback tier 668,298 processed instructions on kernel 7.2.11, re-measured by the load-only probe on every data-plane change because the counts drift with the ELF layout (release digest `d547f0d740020754fe24d95eca2fd829`).
 
 > [!IMPORTANT]
 > - Enforcement is fail-open by design: packets the parser does not model (three or more VLAN tags, MPLS multicast and multi-label stacks, PPPoE discovery, non-IP MPLS and PPP payloads) pass unfiltered, and a crashed agent stops enforcing instead of dropping traffic.
