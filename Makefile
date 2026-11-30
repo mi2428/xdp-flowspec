@@ -1,59 +1,64 @@
-# Thin wrappers over this repository's own commands, so a contributor runs
-# exactly what the gate runs (scripts/gate.sh) without retyping its flags.
-CARGO ?= cargo
-SHELLCHECK ?= shellcheck
+SHELL                   := /bin/bash
+.SHELLFLAGS             := -eu -o pipefail -c
+.DEFAULT_GOAL           := help
 
-# The crates the gate lints and tests; flowspec-ebpf is built for its own
-# target by the gate and is not part of these host checks.
-PKGS = -p flowspec-common -p flowspec-agent -p flowspec-ctl -p flowspec-gobgp -p flowspec-qa -p flowspec-metrics
+CARGO                   ?= cargo
+CARGO_FLAGS             ?= --locked
+TARGET_DIR              ?= target
+SHELLCHECK              ?= shellcheck
+PKGS                    := -p flowspec-common -p flowspec-agent -p flowspec-ctl -p flowspec-gobgp -p flowspec-qa -p flowspec-metrics
+MD_FILES                := $(wildcard README.md CHANGELOG.md docs/*.md SECURITY.md)
+HELP_NAME_WIDTH         := 12
 
-# Prose files the gate holds to the one-sentence-per-line rule. Only files that
-# exist are checked, so the rule extends to docs/*.md and SECURITY.md once
-# they are present and never fails on their absence.
-MD_FILES := $(wildcard README.md CHANGELOG.md docs/*.md SECURITY.md)
+##@ Development
 
-# The rule scripts/gate.sh enforces, kept identical so a local run and the gate
-# agree: fences, headings, table rows, blockquotes and blank lines are exempt,
-# every other line ends in a period and carries no mid-sentence period.
-MD_PROSE_AWK = /^```/ { fence = !fence; next } fence { next } /^\#/ { next } /^\|/ { next } /^>/ { next } /^[[:space:]]*$$/ { next } $$0 !~ /[.。]$$/ { print FILENAME ":" FNR ": missing terminal period"; next } $$0 ~ /[.。][[:space:]]/ { print FILENAME ":" FNR ": mid-sentence period" }
+.PHONY: build test lint gate qa clean
+build: ## Build the host workspace in release mode (the eBPF ELF is built and digest-checked by make gate)
+	$(CARGO) build $(CARGO_FLAGS) --release --workspace --exclude flowspec-ebpf --target-dir "$(TARGET_DIR)"
 
-.PHONY: build test lint lint-fast fmt-check clippy shellcheck prose gate qa clean
+test: ## Run the unit suites with nextest
+	$(CARGO) nextest run --no-tests=pass $(PKGS) --target-dir "$(TARGET_DIR)"
 
-build:
-	$(CARGO) build --release --workspace --exclude flowspec-ebpf
+lint: fmt-check clippy shellcheck prose ## Run every fast static check
 
-test:
-	$(CARGO) nextest run --no-tests=pass $(PKGS)
-
-fmt-check:
-	$(CARGO) fmt --all --check
-
-clippy:
-	$(CARGO) clippy $(PKGS) --all-targets -- -D warnings
-
-shellcheck:
-	$(SHELLCHECK) qa/*.sh scripts/*.sh
-
-prose:
-	@files="$(MD_FILES)"; \
-	if [ -z "$$files" ]; then echo "no markdown files to check"; exit 0; fi; \
-	violations=$$(awk '$(MD_PROSE_AWK)' $$files); \
-	if [ -n "$$violations" ]; then \
-	echo "::error::markdown lines must end with a period:"; \
-	echo "$$violations"; \
-	exit 1; \
-	fi
-
-# Fast subset for a pre-commit hook: formatting plus the compiler's lints.
-lint-fast: fmt-check clippy
-
-lint: fmt-check clippy shellcheck prose
-
-gate:
+gate: ## Run the full gate (scripts/gate.sh); prints GATE_OK when everything passes
 	bash scripts/gate.sh
 
-qa:
+qa: ## Boot the QA VM and run the 95-scenario battery
 	bash qa/vm.sh
 
-clean:
-	$(CARGO) clean
+clean: ## Remove the build output
+	$(CARGO) clean --target-dir "$(TARGET_DIR)"
+
+##@ Static checks
+
+.PHONY: fmt-check clippy shellcheck prose
+fmt-check: ## Check formatting without writing
+	$(CARGO) fmt --all --check
+
+clippy: ## Reject clippy warnings
+	$(CARGO) clippy $(PKGS) --all-targets --target-dir "$(TARGET_DIR)" -- -D warnings
+
+shellcheck: ## Reject shellcheck findings in the tracked scripts
+	$(SHELLCHECK) qa/*.sh scripts/*.sh
+
+prose: ## Enforce the one-sentence-per-line markdown rule
+	@if [ -z "$(MD_FILES)" ]; then echo "no markdown files to check"; exit 0; fi; \
+	violations=$$(awk '/^```/ { fence = !fence; next } fence { next } /^#/ { next } /^\|/ { next } /^>/ { next } /^[[:space:]]*$$/ { next } $$0 !~ /[.。]$$/ { print FILENAME ":" FNR ": missing terminal period"; next } $$0 ~ /[.。][[:space:]]/ { print FILENAME ":" FNR ": mid-sentence period" }' $(MD_FILES)); \
+	if [ -n "$$violations" ]; then echo "::error::markdown lines must end with a period:"; echo "$$violations"; exit 1; fi
+
+##@ Help
+
+.PHONY: help
+help: ## Show this help message
+	@awk -v width="$(HELP_NAME_WIDTH)" 'BEGIN { FS = ":.*##" } \
+		/^##@/ { printf "\n\033[1m%s\033[0m\n", substr($$0, 5) } \
+		/^[a-zA-Z0-9_.-]+:.*##/ { \
+			sub(/^[[:space:]]+/, "", $$2); \
+			printf "  \033[36m%-*s\033[0m%s\n", width, $$1, $$2 \
+		}' $(MAKEFILE_LIST)
+	@printf "\n\033[1mVariables:\033[0m\n"
+	@printf "  \033[36m%-*s\033[0m%s\n" "$(HELP_NAME_WIDTH)" "CARGO" "Cargo executable (default: cargo)"
+	@printf "  \033[36m%-*s\033[0m%s\n" "$(HELP_NAME_WIDTH)" "CARGO_FLAGS" "Cargo policy flags (default: --locked)"
+	@printf "  \033[36m%-*s\033[0m%s\n" "$(HELP_NAME_WIDTH)" "TARGET_DIR" "Build output directory (default: target); keeps inherited CARGO_TARGET_DIR out of clean"
+	@printf "  \033[36m%-*s\033[0m%s\n" "$(HELP_NAME_WIDTH)" "SHELLCHECK" "shellcheck executable (default: shellcheck)"
