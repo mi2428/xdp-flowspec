@@ -3,6 +3,17 @@
 All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.2] - 2026-11-30
+
+### Fixed
+
+- The eBPF build uses the channel pinned in `rust-toolchain.toml` instead of whatever `rustup run nightly` resolves to.
+- The PKGBUILD installs that toolchain with rust-src and declares `protobuf`, so a clean chroot has the compiler and protoc the build needs.
+
+### Changed
+
+- Version 0.9.2; no data-plane changes.
+
 ## [0.9.1] - 2026-11-30
 
 ### Added
