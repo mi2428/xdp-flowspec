@@ -1,0 +1,10 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: xdp-flowspec
+Source: https://github.com/mi2428/xdp-flowspec
+
+Files: *
+Copyright: 2026 mi2428
+License: MIT or GPL-2.0-or-later
+ The project is dual-licensed. The full texts are installed as
+ /usr/share/doc/xdp-flowspec/LICENSE-MIT and
+ /usr/share/doc/xdp-flowspec/LICENSE-GPL-2.0.

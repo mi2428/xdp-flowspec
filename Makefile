@@ -40,7 +40,7 @@ clippy: ## Reject clippy warnings
 	$(CARGO) clippy $(PKGS) --all-targets --target-dir "$(TARGET_DIR)" -- -D warnings
 
 shellcheck: ## Reject shellcheck findings in the tracked scripts
-	$(SHELLCHECK) qa/*.sh scripts/*.sh
+	$(SHELLCHECK) qa/*.sh scripts/*.sh pkg/deb/*.sh
 
 prose: ## Enforce the one-sentence-per-line markdown rule
 	@if [ -z "$(MD_FILES)" ]; then echo "no markdown files to check"; exit 0; fi; \

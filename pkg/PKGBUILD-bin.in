@@ -1,0 +1,25 @@
+# Maintainer: mi2428 <mi2428@users.noreply.github.com>
+# This template is filled by scripts/aur-publish.sh from the release's
+# SHA256SUMS; the placeholders never reach a published PKGBUILD.
+pkgname=xdp-flowspec-bin
+pkgver=@VERSION@
+pkgrel=1
+pkgdesc='BGP FlowSpec data plane for Linux: agent, CLI, gobgpd adapter and metrics exporter (prebuilt)'
+arch=('x86_64' 'aarch64')
+url='https://github.com/mi2428/xdp-flowspec'
+license=('MIT' 'GPL2')
+depends=('glibc' 'gcc-libs')
+provides=('xdp-flowspec')
+conflicts=('xdp-flowspec')
+backup=('etc/conf.d/flowspec-agent' 'etc/conf.d/flowspec-gobgpd')
+# The release binaries are stripped in CI; skipping the second strip keeps the
+# package byte-identical to the asset the checksum names.
+options=('!strip')
+source_x86_64=("$url/releases/download/v$pkgver/xdp-flowspec-$pkgver-x86_64.tar.gz")
+source_aarch64=("$url/releases/download/v$pkgver/xdp-flowspec-$pkgver-aarch64.tar.gz")
+sha256sums_x86_64=('@SHA256_X86_64@')
+sha256sums_aarch64=('@SHA256_AARCH64@')
+
+package() {
+  cp -a "$srcdir/usr" "$srcdir/etc" "$pkgdir/"
+}

@@ -23,7 +23,7 @@ md_violations=$(awk '/^```/ { fence = !fence; next } fence { next } /^#/ { next 
 # The QA battery and the host scripts that drive it are shell: static analysis
 # is part of the gate so a quoting or guard regression fails here, not in a VM.
 echo "shellcheck: $(shellcheck --version | sed -n 's/^version: //p')"
-shellcheck qa/*.sh scripts/*.sh
+shellcheck qa/*.sh scripts/*.sh pkg/deb/*.sh
 cargo build --workspace --exclude flowspec-ebpf
 # flowspec-common is the no_std contract between the control plane and the
 # data plane; the default-feature build above does not prove it still

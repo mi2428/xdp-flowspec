@@ -1,6 +1,8 @@
 # xdp-flowspec project additions (on top of the gitignore.io template below)
 # - QA VM artifacts: initramfs, serial console, initramfs staging tree
 /qa/out
+# - release packaging output
+/dist
 # - omo working directory
 .omo/
 # - crash dumps: the agent runs as root with eBPF programs attached, so a
