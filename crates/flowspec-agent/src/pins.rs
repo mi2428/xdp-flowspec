@@ -740,11 +740,13 @@ mod tests {
             text.contains(&scratch.0.display().to_string()),
             "the refusal must name the contested pin root: {text}"
         );
-        // The refusal must carry the pid the kernel exposes for the holder:
+        // The refusal must reflect what the kernel exposes for the holder:
         // the same /proc/locks lookup the code does, keyed by the contested
-        // directory's device and inode, is the authority. Outside a pid
-        // namespace that pid is this process; inside one it is the host's view
-        // of it, which is what an operator would act on.
+        // directory's device and inode, is the authority. Where an entry
+        // matches (a transparent filesystem) the refusal must carry that pid;
+        // where none does (an overlayfs-backed tempdir in a container, a
+        // kernel that formats the file differently) it must carry the
+        // documented no-name answer instead of a guessed pid.
         let dir = fs::File::open(&scratch.0).expect("the pin root opens");
         let (dev, ino) = dir
             .metadata()
@@ -752,14 +754,16 @@ mod tests {
             .expect("the pin root metadata reads");
         let dev_text = format!("{:02x}:{:02x}", (dev >> 8) & 0xfff, dev & 0xff);
         let locks = fs::read_to_string("/proc/locks").expect("/proc/locks reads");
-        let holder = flock_holder_pids(&locks, &dev_text, ino)
-            .first()
-            .copied()
-            .expect("the kernel names the flock holder in /proc/locks");
-        assert!(
-            text.contains(&holder.to_string()),
-            "the refusal must name the holder pid the kernel exposes: {text}"
-        );
+        match flock_holder_pids(&locks, &dev_text, ino).first().copied() {
+            Some(holder) => assert!(
+                text.contains(&holder.to_string()),
+                "the refusal must name the holder pid the kernel exposes: {text}"
+            ),
+            None => assert!(
+                text.contains("the kernel does not name the flock holder in /proc/locks"),
+                "the refusal must say the holder is not named when /proc/locks has no matching entry: {text}"
+            ),
+        }
     }
 
     #[test]
