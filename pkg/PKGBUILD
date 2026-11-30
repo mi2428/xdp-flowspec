@@ -1,6 +1,6 @@
 # Maintainer: mi2428 <mi2428@users.noreply.github.com>
 pkgname=xdp-flowspec
-pkgver=0.7.0
+pkgver=0.9.1
 pkgrel=1
 pkgdesc='BGP FlowSpec data plane for Linux: agent, CLI, gobgpd adapter and metrics exporter'
 arch=('x86_64' 'aarch64')
@@ -8,6 +8,7 @@ url='https://github.com/mi2428/xdp-flowspec'
 license=('MIT' 'GPL2')
 depends=('glibc' 'gcc-libs')
 makedepends=('git' 'rustup' 'clang' 'bpf-linker')
+backup=('etc/conf.d/flowspec-agent' 'etc/conf.d/flowspec-gobgpd' 'etc/conf.d/flowspec-metrics')
 # The agent's build script (aya-build) compiles crates/flowspec-ebpf for
 # bpfel-unknown-none with -Z build-std=core, which needs the pinned nightly
 # toolchain from rust-toolchain.toml, its rust-src component and bpf-linker.
